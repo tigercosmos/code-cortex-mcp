@@ -18249,6 +18249,343 @@ TEST(pipeline_c_bare_ref_never_binds_field_parallel) {
     return run_c_bare_field_case("/tmp/cbm_c_barep_XXXXXX", 52);
 }
 
+/* ── GoogleTest bodies: CALLS start at the test node (upstream 29d8a641,
+ * e17059f6, 1b64aaf6) ─────────────────────────────────────────────────── */
+
+/* Edges of `type` from a node whose QN ends in `src_suffix` to one whose QN
+ * ends in `tgt_suffix` (start each with '.' to anchor it at a segment), and
+ * whose properties contain `props` when that is not NULL. */
+static int gt_edges_between(cbm_store_t *s, const char *project, const char *type,
+                            const char *src_suffix, const char *tgt_suffix, const char *props) {
+    cbm_edge_t *edges = NULL;
+    int edge_count = 0;
+    cbm_store_find_edges_by_type(s, project, type, &edges, &edge_count);
+    int hits = 0;
+    size_t cs = strlen(src_suffix);
+    size_t ts = strlen(tgt_suffix);
+    for (int i = 0; i < edge_count; i++) {
+        cbm_node_t src = {0};
+        cbm_node_t tgt = {0};
+        if (cbm_store_find_node_by_id(s, edges[i].source_id, &src) == CBM_STORE_OK &&
+            cbm_store_find_node_by_id(s, edges[i].target_id, &tgt) == CBM_STORE_OK) {
+            size_t sl = strlen(src.qualified_name);
+            size_t tl = strlen(tgt.qualified_name);
+            const char *pj = edges[i].properties_json ? edges[i].properties_json : "";
+            if (sl >= cs && tl >= ts && strcmp(src.qualified_name + sl - cs, src_suffix) == 0 &&
+                strcmp(tgt.qualified_name + tl - ts, tgt_suffix) == 0 &&
+                (!props || strstr(pj, props))) {
+                hits++;
+            }
+        }
+        cbm_node_free_fields(&src);
+        cbm_node_free_fields(&tgt);
+    }
+    if (edges)
+        cbm_store_free_edges(edges, edge_count);
+    return hits;
+}
+
+static void gt_write_padding(const char *tmp, int pad_files) {
+    for (int i = 0; i < pad_files; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "pad/filler%d.cc", i);
+        snprintf(body, sizeof(body), "int filler%d() { return %d; }\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+}
+
+/* Index the fixture `write` makes, sequentially (no padding) or in parallel
+ * (52 filler files, CBM_WORKERS=4), and hand the store to `check`: 0 when every
+ * edge it checks holds, -1 when the run failed. */
+static int gt_run_fixture(const char *tmpl, void (*write)(const char *tmp), bool parallel,
+                          int (*check)(cbm_store_t *s, const char *project, bool parallel)) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s", tmpl);
+    if (!cbm_mkdtemp(tmp)) {
+        return -1;
+    }
+    write(tmp);
+    gt_write_padding(tmp, parallel ? 52 : 0);
+    const char *old_workers = getenv("CBM_WORKERS");
+    char *saved = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", parallel ? "4" : "1", 1);
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/gtest.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    int run = p ? cbm_pipeline_run(p) : -1;
+    cbm_store_t *s = run == 0 ? cbm_store_open_path(db_path) : NULL;
+    int verdict = s ? check(s, cbm_pipeline_project_name(p), parallel) : -1;
+    if (s) {
+        cbm_store_close(s);
+    }
+    if (p) {
+        cbm_pipeline_free(p);
+    }
+    if (saved) {
+        cbm_setenv("CBM_WORKERS", saved, 1);
+        free(saved);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    th_rmtree(tmp);
+    return verdict;
+}
+
+/* The CALLS edges of a call written in a TEST or TEST_F body start at the
+ * test's own node (TEST_Suite_Case, #1266), not at the File node. local_helper
+ * is bound by the C/C++ engine in the file's own pass, so its lsp_ strategy
+ * also proves the engine and the text path name the same caller (they join by
+ * exact caller QN); cross_helper lives in another file. */
+static void write_cpp_gtest_caller_fixture(const char *tmp) {
+    write_temp_file(tmp, "lib/helper.h", "int cross_helper(int v);\n");
+    write_temp_file(tmp, "lib/helper.cc",
+                    "#include \"helper.h\"\n"
+                    "int cross_helper(int v) { return v + 1; }\n");
+    write_temp_file(tmp, "test/widget_test.cc",
+                    "#include \"../lib/helper.h\"\n"
+                    "static int local_helper(int v) { return v * 2; }\n"
+                    "class WidgetFixture {\n"
+                    " public:\n"
+                    "  int Prepare() { return 1; }\n"
+                    "};\n"
+                    "TEST(WidgetSuite, Adds) {\n"
+                    "  local_helper(1);\n"
+                    "  cross_helper(2);\n"
+                    "}\n"
+                    "TEST_F(WidgetFixture, Runs) {\n"
+                    "  local_helper(3);\n"
+                    "  cross_helper(4);\n"
+                    "}\n");
+}
+
+static int check_cpp_gtest_caller_edges(cbm_store_t *s, const char *project, bool parallel) {
+    static const char *const tests[] = {".test.widget_test.TEST_WidgetSuite_Adds",
+                                        ".test.widget_test.TEST_F_WidgetFixture_Runs"};
+    const char *mode = parallel ? "parallel" : "sequential";
+    int bad = 0;
+    for (int i = 0; i < 2; i++) {
+        int local = gt_edges_between(s, project, "CALLS", tests[i],
+                                     ".test.widget_test.local_helper", "\"strategy\":\"lsp_");
+        int cross =
+            gt_edges_between(s, project, "CALLS", tests[i], ".lib.helper.cross_helper", NULL);
+        if (local != 1 || cross != 1) {
+            printf("  [%s] %s: local_helper %d (lsp), cross_helper %d\n", mode, tests[i], local,
+                   cross);
+            bad++;
+        }
+    }
+    /* The File node keeps no copy (the rows above are the positive partner;
+     * its DEFINES edge proves the File node's name). */
+    const char *file_qn = ".test.widget_test.cc.__file__";
+    int file_defines =
+        gt_edges_between(s, project, "DEFINES", file_qn, ".test.widget_test.local_helper", NULL);
+    int file_local =
+        gt_edges_between(s, project, "CALLS", file_qn, ".test.widget_test.local_helper", NULL);
+    int file_cross =
+        gt_edges_between(s, project, "CALLS", file_qn, ".lib.helper.cross_helper", NULL);
+    if (file_defines != 1 || file_local != 0 || file_cross != 0) {
+        printf("  [%s] File node: DEFINES %d, local_helper %d, cross_helper %d\n", mode,
+               file_defines, file_local, file_cross);
+        bad++;
+    }
+    return bad; /* RED before: every call sourced at the File node */
+}
+
+TEST(pipeline_cpp_gtest_body_calls_start_at_test_node) {
+    ASSERT_EQ(gt_run_fixture("/tmp/cbm_cpp_gtest_caller_XXXXXX", write_cpp_gtest_caller_fixture,
+                             false, check_cpp_gtest_caller_edges),
+              0);
+    ASSERT_EQ(gt_run_fixture("/tmp/cbm_cpp_gtest_callerp_XXXXXX", write_cpp_gtest_caller_fixture,
+                             true, check_cpp_gtest_caller_edges),
+              0);
+    PASS();
+}
+
+/* The preprocessed second view of a file spells the head differently from the
+ * raw view (a project macro in the arguments, comments, a project's own TEST
+ * macro). Each call written in such a body has one source, the test's node;
+ * the File keeps none. */
+static void write_cpp_gtest_pp_view_fixture(const char *tmp) {
+    write_temp_file(tmp, "lib/sites.h",
+                    "int s01();\nint s02();\nint s09();\nint s10();\nint s11();\nint s17();\n");
+    write_temp_file(
+        tmp, "lib/sites.cc",
+        "#include \"sites.h\"\n"
+        "int s01() { return 1; }\nint s02() { return 2; }\nint s09() { return 9; }\n"
+        "int s10() { return 10; }\nint s11() { return 11; }\nint s17() { return 17; }\n");
+    write_temp_file(tmp, "test/misc_test.cc",
+                    "#include \"../lib/sites.h\"\n"
+                    "#define MY_SUITE RealSuite\n"
+                    "TEST(MY_SUITE, ViaMacro) { s09(); }\n"
+                    "TEST(CommentSuite, /* why */ Commented) { s10(); }\n"
+                    "TEST(LineCommentSuite,  // why\n"
+                    "     LineCommented) {\n"
+                    "  s11();\n"
+                    "}\n"
+                    "TEST(BlockSuite /* c */, Commented) { s17(); }\n");
+    write_temp_file(tmp, "test/own_test_macro.cc",
+                    "#include \"../lib/sites.h\"\n"
+                    "#define TEST(name) void test_##name()\n"
+                    "TEST(alpha) { s01(); }\n"
+                    "TEST(beta) { s02(); }\n");
+}
+
+static int check_cpp_gtest_pp_view_edges(cbm_store_t *s, const char *project, bool parallel) {
+    static const struct {
+        const char *file;
+        const char *test;
+        const char *callee;
+    } rows[] = {
+        {".test.misc_test.cc.__file__", ".test.misc_test.TEST_MY_SUITE_ViaMacro", ".lib.sites.s09"},
+        {".test.misc_test.cc.__file__", ".test.misc_test.TEST_CommentSuite_Commented",
+         ".lib.sites.s10"},
+        {".test.misc_test.cc.__file__", ".test.misc_test.TEST_LineCommentSuite_LineCommented",
+         ".lib.sites.s11"},
+        {".test.misc_test.cc.__file__", ".test.misc_test.TEST_BlockSuite_Commented",
+         ".lib.sites.s17"},
+        {".test.own_test_macro.cc.__file__", ".test.own_test_macro.TEST_alpha", ".lib.sites.s01"},
+        {".test.own_test_macro.cc.__file__", ".test.own_test_macro.TEST_beta", ".lib.sites.s02"},
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        int defines = gt_edges_between(s, project, "DEFINES", rows[i].file, rows[i].test, NULL);
+        int from_test = gt_edges_between(s, project, "CALLS", rows[i].test, rows[i].callee, NULL);
+        int from_file = gt_edges_between(s, project, "CALLS", rows[i].file, rows[i].callee, NULL);
+        if (defines != 1 || from_test != 1 || from_file != 0) {
+            printf("  [%s] %s -> %s: DEFINES %d, from the test %d, from the File %d\n",
+                   parallel ? "parallel" : "sequential", rows[i].test, rows[i].callee, defines,
+                   from_test, from_file);
+            bad++;
+        }
+    }
+    return bad; /* RED without the span map: the File keeps a second edge */
+}
+
+TEST(pipeline_cpp_gtest_preprocessed_view_one_source) {
+    ASSERT_EQ(gt_run_fixture("/tmp/cbm_cpp_gtest_ppview_XXXXXX", write_cpp_gtest_pp_view_fixture,
+                             false, check_cpp_gtest_pp_view_edges),
+              0);
+    ASSERT_EQ(gt_run_fixture("/tmp/cbm_cpp_gtest_ppviewp_XXXXXX", write_cpp_gtest_pp_view_fixture,
+                             true, check_cpp_gtest_pp_view_edges),
+              0);
+    PASS();
+}
+
+/* Which definitions of the second view are matched to a raw test: only a
+ * top-level one, and none when two top-level definitions of that view cover
+ * one raw span. The answers come from compiling this file with gtest's TEST
+ * expansion, each site printing where it runs: s01 and s02 in L::f, s03 in
+ * helper3, s04 and helper3 in Pair_Helper, s05 in RealSuite2_A, s06 in
+ * Other2_B, s07 in Plain_One. */
+static void write_cpp_gtest_view_guard_fixture(const char *tmp) {
+    write_temp_file(tmp, "lib/sites.h",
+                    "int s01();\nint s02();\nint s03();\nint s04();\nint s05();\nint s06();\n"
+                    "int s07();\n");
+    write_temp_file(tmp, "lib/sites.cc",
+                    "#include \"sites.h\"\n"
+                    "int s01() { return 1; }\nint s02() { return 2; }\nint s03() { return 3; }\n"
+                    "int s04() { return 4; }\nint s05() { return 5; }\nint s06() { return 6; }\n"
+                    "int s07() { return 7; }\n");
+    write_temp_file(
+        tmp, "test/views_test.cc",
+        "#include \"../lib/sites.h\"\n"
+        "TEST(OneLine, Local) { struct L { int f() { return s01(); } }; L().f(); }\n"
+        "TEST(Span, Local) { struct L { int f() {\n"
+        "  return s02();\n"
+        "} }; L().f(); }\n"
+        "static int helper3() { return s03(); } TEST(Pair, Helper) { s04(); helper3(); }\n"
+        "#define MY_SUITE2 RealSuite2\n"
+        "TEST(MY_SUITE2, A) { s05(); } TEST(Other2, B) { s06(); }\n"
+        "TEST(Plain, One) { s07(); }\n");
+}
+
+typedef struct {
+    const char *caller; /* QN suffix of the source node */
+    const char *callee; /* QN suffix of the target */
+    int want;           /* CALLS edges */
+} ViewGuardEdge;
+
+#define VG_FILE ".test.views_test.cc.__file__"
+#define VG_TEST(name) ".test.views_test.TEST_" name
+
+static const ViewGuardEdge *g_view_guard_edges;
+static size_t g_view_guard_count;
+
+static int check_view_guard_edges(cbm_store_t *s, const char *project, bool parallel) {
+    int bad = 0;
+    for (size_t i = 0; i < g_view_guard_count; i++) {
+        const ViewGuardEdge *e = &g_view_guard_edges[i];
+        int got = gt_edges_between(s, project, "CALLS", e->caller, e->callee, NULL);
+        if (got != e->want) {
+            printf("  [%s] %s -> %s: %d, want %d\n", parallel ? "parallel" : "sequential",
+                   e->caller, e->callee, got, e->want);
+            bad++;
+        }
+    }
+    return bad;
+}
+
+/* Index the fixture sequentially and in parallel; every edge is checked and
+ * reported before the verdict: the number of edges that differ (-1: a run
+ * failed). */
+static int view_guard_edges(const ViewGuardEdge *edges, size_t n) {
+    g_view_guard_edges = edges;
+    g_view_guard_count = n;
+    int seq = gt_run_fixture("/tmp/cbm_cpp_gtest_vguard_XXXXXX", write_cpp_gtest_view_guard_fixture,
+                             false, check_view_guard_edges);
+    int par = gt_run_fixture("/tmp/cbm_cpp_gtest_vguardp_XXXXXX",
+                             write_cpp_gtest_view_guard_fixture, true, check_view_guard_edges);
+    return seq < 0 || par < 0 ? -1 : seq + par;
+}
+
+/* (a) A method of a local class whose lines are the test's lines (one line,
+ * or head line to closing line). The raw view draws its call from the File
+ * (the rule for local-class methods); the second view must not name the
+ * method's body as the test, or the call has two sources. Partner: a plain
+ * one-line test's call is still at the test. */
+TEST(pipeline_cpp_gtest_view_guard_local_class_method) {
+    static const ViewGuardEdge edges[] = {
+        {VG_TEST("OneLine_Local"), ".lib.sites.s01", 0}, {VG_FILE, ".lib.sites.s01", 1},
+        {VG_TEST("Span_Local"), ".lib.sites.s02", 0},    {VG_FILE, ".lib.sites.s02", 1},
+        {VG_TEST("Plain_One"), ".lib.sites.s07", 1},     {VG_FILE, ".lib.sites.s07", 0},
+    };
+    ASSERT_EQ(view_guard_edges(edges, sizeof(edges) / sizeof(edges[0])), 0);
+    PASS();
+}
+
+/* (b) A function defined on the line of a one-line test: two top-level
+ * definitions of the second view cover the test's span, so neither is the
+ * test. The helper's call stays the helper's (no TEST_Pair_Helper -> s03);
+ * the test's own calls stay the test's (partner). */
+TEST(pipeline_cpp_gtest_view_guard_helper_on_test_line) {
+    static const ViewGuardEdge edges[] = {
+        {VG_TEST("Pair_Helper"), ".lib.sites.s03", 0},
+        {".test.views_test.helper3", ".lib.sites.s03", 1},
+        {VG_TEST("Pair_Helper"), ".lib.sites.s04", 1},
+        {VG_TEST("Pair_Helper"), ".test.views_test.helper3", 1},
+    };
+    ASSERT_EQ(view_guard_edges(edges, sizeof(edges) / sizeof(edges[0])), 0);
+    PASS();
+}
+
+/* (c) Two tests on one line, one head spelled through a project macro: the
+ * span is shared, so the rule gives no answer and the second view names each
+ * body from its own expanded head. TEST(MY_SUITE2, A) becomes
+ * TEST_RealSuite2_A there, a name no node carries, so its call is drawn from
+ * the test (raw view) and from the File: two sources, one target, the right
+ * one. A known limit (upstream's too); this pins what the graph draws. The
+ * other test's call is at its test only (partner). */
+TEST(pipeline_cpp_gtest_view_guard_shared_line_macro_head) {
+    static const ViewGuardEdge edges[] = {
+        {VG_TEST("MY_SUITE2_A"), ".lib.sites.s05", 1},
+        {VG_FILE, ".lib.sites.s05", 1},
+        {VG_TEST("Other2_B"), ".lib.sites.s06", 1},
+        {VG_FILE, ".lib.sites.s06", 0},
+    };
+    ASSERT_EQ(view_guard_edges(edges, sizeof(edges) / sizeof(edges[0])), 0);
+    PASS();
+}
 
 /* Number of `label` nodes whose file_path starts with `prefix`, or -1. */
 static int count_nodes_with_path_prefix(cbm_store_t *s, const char *project, const char *label,
@@ -19242,6 +19579,11 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_d_dep_info_leaves_no_nodes);
     RUN_TEST(pipeline_c_bare_ref_never_binds_field);
     RUN_TEST(pipeline_c_bare_ref_never_binds_field_parallel);
+    RUN_TEST(pipeline_cpp_gtest_body_calls_start_at_test_node);
+    RUN_TEST(pipeline_cpp_gtest_preprocessed_view_one_source);
+    RUN_TEST(pipeline_cpp_gtest_view_guard_local_class_method);
+    RUN_TEST(pipeline_cpp_gtest_view_guard_helper_on_test_line);
+    RUN_TEST(pipeline_cpp_gtest_view_guard_shared_line_macro_head);
     RUN_TEST(pipeline_c_call_reaches_header_function_beside_field);
     RUN_TEST(pipeline_c_call_reaches_header_function_beside_field_parallel);
 }

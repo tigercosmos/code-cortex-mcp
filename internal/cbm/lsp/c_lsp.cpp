@@ -4792,77 +4792,89 @@ static void c_process_function(CLSPContext* ctx, TSNode func_node) {
     // the def extractor mints no node for it, so no caller QN may name it either.
     if (!func_name || !func_name[0] || cbm_c_reserved_func_name(func_name)) return;
 
-    // Build enclosing function QN
-    const char* func_qn = c_build_qn(ctx, func_name);
-    // For a method defined INLINE inside its class body, func_name is a bare
-    // identifier ("compute") and enclosing_class_qn was inherited from
-    // c_process_class (saved_class_qn == enclosing_class_qn). The textual
-    // extractor and the registry qualify the method as module.Class.method, so
-    // building func_qn as module.method here (no class) made the LSP-resolved
-    // call's caller_qn disagree with the textual call's enclosing_func_qn and
-    // cbm_pipeline_find_lsp_resolution never joined them — every in-method call
-    // (e.g. lsp_implicit_this) silently lost its type-aware strategy. Prepend
-    // the enclosing class, mirroring the Go receiver-QN fix. Out-of-line
-    // definitions (Widget::compute) already carry the class in func_name (a
-    // qualified_identifier), so c_build_qn produces module.Class.method and the
-    // enclosing_class_qn was set HERE (saved_class_qn != enclosing_class_qn);
-    // skip those, and skip names that already contain the class scope.
-    if (ctx->enclosing_class_qn && saved_class_qn == ctx->enclosing_class_qn &&
-        !strchr(func_qn, '.')) {
-        func_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->enclosing_class_qn, func_qn);
-    } else if (ctx->enclosing_class_qn && saved_class_qn != ctx->enclosing_class_qn &&
-               strchr(func_qn, '.')) {
-        /* Out-of-line method `Class::method`: c_build_qn yields the bare
-         * "Class.method" (no module) — the class scope was resolved HERE to the
-         * full module-qualified class QN (saved_class_qn != enclosing_class_qn).
-         * Rebuild as <class QN>.<method short name> so the caller_qn matches the
-         * def walk and call-scope QN, which qualify out-of-line methods the same
-         * way. Without this the caller_qn stays "Class.method", the exact-equality
-         * lsp_resolve join misses, and the LSP rescue is discarded (gap #5a). */
-        const char* dot = strrchr(func_qn, '.');
-        func_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->enclosing_class_qn, dot + 1);
-    } else if (!strchr(func_qn, '.')) {
-        /* A free function in a namespace is qualified by the namespace scope
-         * (current_namespace is module_qn.ns), matching the def QN the extractor
-         * now produces; outside any namespace this falls back to the file module
-         * so non-namespaced free functions are unchanged. */
-        const char* scope = ctx->current_namespace ? ctx->current_namespace : ctx->module_qn;
-        if (scope) {
-            func_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", scope, func_qn);
+    /* The preprocessed view: a raw GoogleTest definition's body is that test,
+     * whatever its expanded head reads (cbm_test_span_owner_qn). */
+    const char* func_qn =
+        ctx->pp_test_spans ? cbm_test_span_owner_qn(ctx->pp_test_spans, func_node) : nullptr;
+    if (!func_qn) {
+        /* GoogleTest `TEST(Suite, Case)`: the definition is TEST_Suite_Case
+         * (#1266), named by the same helper as the def walk and the call
+         * scope; the pipeline joins this caller with theirs by exact QN.
+         * cpp_mode is the gate: the engine runs it for C++ and CUDA only. */
+        const char* test_name =
+            cbm_cpp_test_macro_name(ctx->arena, ctx->cpp_mode, func_name, func_node, ctx->source);
+        // Build enclosing function QN
+        func_qn = c_build_qn(ctx, test_name ? test_name : func_name);
+        // For a method defined INLINE inside its class body, func_name is a bare
+        // identifier ("compute") and enclosing_class_qn was inherited from
+        // c_process_class (saved_class_qn == enclosing_class_qn). The textual
+        // extractor and the registry qualify the method as module.Class.method, so
+        // building func_qn as module.method here (no class) made the LSP-resolved
+        // call's caller_qn disagree with the textual call's enclosing_func_qn and
+        // cbm_pipeline_find_lsp_resolution never joined them — every in-method call
+        // (e.g. lsp_implicit_this) silently lost its type-aware strategy. Prepend
+        // the enclosing class, mirroring the Go receiver-QN fix. Out-of-line
+        // definitions (Widget::compute) already carry the class in func_name (a
+        // qualified_identifier), so c_build_qn produces module.Class.method and the
+        // enclosing_class_qn was set HERE (saved_class_qn != enclosing_class_qn);
+        // skip those, and skip names that already contain the class scope.
+        if (ctx->enclosing_class_qn && saved_class_qn == ctx->enclosing_class_qn &&
+            !strchr(func_qn, '.')) {
+            func_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->enclosing_class_qn, func_qn);
+        } else if (ctx->enclosing_class_qn && saved_class_qn != ctx->enclosing_class_qn &&
+                   strchr(func_qn, '.')) {
+            /* Out-of-line method `Class::method`: c_build_qn yields the bare
+             * "Class.method" (no module) — the class scope was resolved HERE to the
+             * full module-qualified class QN (saved_class_qn != enclosing_class_qn).
+             * Rebuild as <class QN>.<method short name> so the caller_qn matches the
+             * def walk and call-scope QN, which qualify out-of-line methods the same
+             * way. Without this the caller_qn stays "Class.method", the exact-equality
+             * lsp_resolve join misses, and the LSP rescue is discarded (gap #5a). */
+            const char* dot = strrchr(func_qn, '.');
+            func_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->enclosing_class_qn, dot + 1);
+        } else if (!strchr(func_qn, '.')) {
+            /* A free function in a namespace is qualified by the namespace scope
+             * (current_namespace is module_qn.ns), matching the def QN the extractor
+             * now produces; outside any namespace this falls back to the file module
+             * so non-namespaced free functions are unchanged. */
+            const char* scope = ctx->current_namespace ? ctx->current_namespace : ctx->module_qn;
+            if (scope) {
+                func_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", scope, func_qn);
+            }
         }
-    }
-    // Changing the receiver identity must not change the caller graph node.
-    if (ctx->module_qn && strstr(func_name, "::")) {
-        const char *authored = c_build_qn(ctx, func_name);
-        const char *local_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, authored);
-        if (const auto *local = cbm_registry_lookup_func(ctx->registry, local_qn))
-            func_qn = local->qualified_name;
-    }
-    // Preprocessing can insert whitespace into punctuation operator names
-    // (operator+ -> operator +). Prefer the existing registry identity when
-    // that compact spelling exists; preserve authored names otherwise.
-    const char *method_leaf = strrchr(func_qn, '.');
-    method_leaf = method_leaf ? method_leaf + 1 : func_qn;
-    if (ctx->enclosing_class_qn && strncmp(method_leaf, "operator", 8) == 0 &&
-        isspace((unsigned char)method_leaf[8])) {
-        const char *token = method_leaf + 8;
-        while (isspace((unsigned char)*token)) ++token;
-        if (*token && !isalnum((unsigned char)*token) && *token != '_') {
-            char *compact = cbm_arena_strdup(ctx->arena, method_leaf);
-            char *write = compact;
-            for (const char *read = method_leaf; *read; ++read)
-                if (!isspace((unsigned char)*read)) *write++ = *read;
-            *write = '\0';
-            if (const auto *method = cbm_registry_lookup_method(
-                    ctx->registry, ctx->enclosing_class_qn, compact))
-                func_qn = method->qualified_name;
+        // Changing the receiver identity must not change the caller graph node.
+        if (ctx->module_qn && strstr(func_name, "::")) {
+            const char *authored = c_build_qn(ctx, func_name);
+            const char *local_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, authored);
+            if (const auto *local = cbm_registry_lookup_func(ctx->registry, local_qn))
+                func_qn = local->qualified_name;
         }
-    }
-    if (const auto *family = cbm_registry_lookup_func(ctx->registry, func_qn);
-        family && family->lookup_qn) {
-        const char *overload_qn = cbm_overload_qn(ctx->arena, func_qn, ts_node_start_byte(func_node));
-        if (const auto *overload = cbm_registry_lookup_func(ctx->registry, overload_qn)) {
-            func_qn = overload->qualified_name;
+        // Preprocessing can insert whitespace into punctuation operator names
+        // (operator+ -> operator +). Prefer the existing registry identity when
+        // that compact spelling exists; preserve authored names otherwise.
+        const char *method_leaf = strrchr(func_qn, '.');
+        method_leaf = method_leaf ? method_leaf + 1 : func_qn;
+        if (ctx->enclosing_class_qn && strncmp(method_leaf, "operator", 8) == 0 &&
+            isspace((unsigned char)method_leaf[8])) {
+            const char *token = method_leaf + 8;
+            while (isspace((unsigned char)*token)) ++token;
+            if (*token && !isalnum((unsigned char)*token) && *token != '_') {
+                char *compact = cbm_arena_strdup(ctx->arena, method_leaf);
+                char *write = compact;
+                for (const char *read = method_leaf; *read; ++read)
+                    if (!isspace((unsigned char)*read)) *write++ = *read;
+                *write = '\0';
+                if (const auto *method = cbm_registry_lookup_method(
+                        ctx->registry, ctx->enclosing_class_qn, compact))
+                    func_qn = method->qualified_name;
+            }
+        }
+        if (const auto *family = cbm_registry_lookup_func(ctx->registry, func_qn);
+            family && family->lookup_qn) {
+            const char *overload_qn = cbm_overload_qn(ctx->arena, func_qn, ts_node_start_byte(func_node));
+            if (const auto *overload = cbm_registry_lookup_func(ctx->registry, overload_qn)) {
+                func_qn = overload->qualified_name;
+            }
         }
     }
     ctx->enclosing_func_qn = func_qn;
@@ -5685,7 +5697,8 @@ static void c_add_type_indexed(CBMTypeRegistry* reg, CTypeFirstIndex* ix, CBMAre
 }
 
 void cbm_run_c_lsp(CBMArena* arena, CBMFileResult* result,
-    const char* source, int source_len, TSNode root, bool cpp_mode) {
+    const char* source, int source_len, TSNode root, bool cpp_mode,
+    const CBMTestSpanMap* pp_test_spans) {
     /* An earlier walk of this file stopped on a memo or depth failure
      * (#1527) and is not repeated (the preprocessed re-run). */
     if (!result || result->lsp_skipped) return;
@@ -5843,6 +5856,7 @@ void cbm_run_c_lsp(CBMArena* arena, CBMFileResult* result,
     CLSPContext ctx;
     c_lsp_init(&ctx, arena, source, source_len, &reg, module_qn, cpp_mode, &result->resolved_calls);
     ctx.local_result = result;
+    ctx.pp_test_spans = pp_test_spans;
     c_memo_test_stage(&ctx, "raw");
     ctx.field_refs = &result->field_refs;
 

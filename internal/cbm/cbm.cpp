@@ -4060,6 +4060,31 @@ int cbm_test_enclosing_sweep_mismatches(const CBMFileResult *result) {
 }
 #endif
 
+/* The raw view's GoogleTest definitions (recorded by the def walk), sorted, the
+ * preprocessor's line map, and the index of the preprocessed view's top-level
+ * definitions that map onto them, for that view of the same file. NULL when
+ * the raw view named no test or the map is missing. */
+static const CBMTestSpanMap *pp_test_span_map(CBMTestSpanMap *map, CBMExtractCtx *raw,
+                                              const CBMPreprocessedSource *pp, TSNode pp_root) {
+    if (raw->test_span_count <= 0 || !pp->original_line_by_expanded_line ||
+        !pp->belongs_to_main_file) {
+        return NULL;
+    }
+    cbm_test_spans_sort(raw->test_spans, raw->test_span_count);
+#ifdef CBM_ENABLE_TEST_SEAMS
+    cbm_test_span_test_count((uint64_t)raw->test_span_count);
+#endif
+    *map = CBMTestSpanMap{raw->test_spans,
+                          raw->test_span_count,
+                          pp->original_line_by_expanded_line,
+                          pp->belongs_to_main_file,
+                          pp->expanded_line_count,
+                          NULL,
+                          0};
+    cbm_test_span_index_view(map, raw->scratch ? raw->scratch : raw->arena, pp_root);
+    return map;
+}
+
 static CBMFileResult *extract_file_impl_body(const char *source, int source_len,
                                              CBMLanguage language, const char *project,
                                              const char *rel_path, int64_t timeout_micros,
@@ -4256,6 +4281,9 @@ static CBMFileResult *extract_file_impl_body(const char *source, int source_len,
             timeout_micros > 0
                 ? cbm_thread_cpu_time_ns() + budget_ns * (uint64_t)CBM_WALK_BUDGET_FACTOR
                 : 0,
+        /* The preprocessed second view names a GoogleTest body by the raw
+         * definition's line span (cbm_test_span_owner_qn). */
+        .record_test_spans = cbm_cpp_test_macro_names_on(language),
     };
 
     // Run extractors: defs + imports use separate walks (unique recursion patterns),
@@ -4331,7 +4359,7 @@ static CBMFileResult *extract_file_impl_body(const char *source, int source_len,
             cbm_run_go_lsp(la, result, source, source_len, root, rel_path);
         }
         if (language == CBM_LANG_C || language == CBM_LANG_CPP || language == CBM_LANG_CUDA) {
-            cbm_run_c_lsp(la, result, source, source_len, root, language != CBM_LANG_C);
+            cbm_run_c_lsp(la, result, source, source_len, root, language != CBM_LANG_C, nullptr);
         }
         if (language == CBM_LANG_PHP) {
             cbm_run_php_lsp(la, result, source, source_len, root);
@@ -4431,6 +4459,13 @@ static CBMFileResult *extract_file_impl_body(const char *source, int source_len,
                 if (pp_tree) {
                     TSNode pp_root = ts_tree_root_node(pp_tree);
 
+                    /* The raw view's GoogleTest definitions, so that this
+                     * view names their bodies the same way however the
+                     * expanded head reads (cbm_test_span_owner_qn). */
+                    CBMTestSpanMap pp_map;
+                    const CBMTestSpanMap *pp_spans =
+                        pp_test_span_map(&pp_map, &ctx, preprocessed, pp_root);
+
                     // Build context for expanded source — extract only calls via unified extractor
                     CBMExtractCtx pp_ctx = {
                         .arena = a,
@@ -4449,6 +4484,7 @@ static CBMFileResult *extract_file_impl_body(const char *source, int source_len,
                          * is per FILE, and the expanded translation unit is
                          * the larger of the two trees. */
                         .walk_deadline_cpu_ns = ctx.walk_deadline_cpu_ns,
+                        .pp_test_spans = pp_spans,
                     };
                     // Re-run unified extraction on expanded source.
                     // This adds macro-expanded calls. Their locations are remapped
@@ -4492,7 +4528,7 @@ static CBMFileResult *extract_file_impl_body(const char *source, int source_len,
                         const int pp_resolved_before = result->resolved_calls.count;
                         uint64_t pp_kept_before = a->total_alloc;
                         cbm_run_c_lsp(&pp_lsp_scratch, result, expanded, expanded_len, pp_root,
-                                      language != CBM_LANG_C);
+                                      language != CBM_LANG_C, pp_spans);
                         lsp_scratch_reclaim(result, a, &pp_lsp_scratch, pp_defs_before,
                                             pp_calls_before, pp_resolved_before);
                         atomic_fetch_add(&arena_bytes_lsp, pp_lsp_scratch.total_alloc);

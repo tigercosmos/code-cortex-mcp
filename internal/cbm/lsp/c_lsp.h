@@ -78,6 +78,9 @@ typedef struct {
 
     // Output
     CBMResolvedCallArray *resolved_calls;
+    /* The preprocessed per-file run only: the raw view's GoogleTest spans and
+     * the line map (cbm_test_span_owner_qn). Borrowed; NULL otherwise. */
+    const CBMTestSpanMap *pp_test_spans;
     // C member access `a.b` / `a->b`: one row per (caller, owner field), the
     // callee_qn naming the Field `b` of the type of `a`. Kept apart from
     // resolved_calls so no call join ever sees them. NULL = do not emit.
@@ -168,8 +171,10 @@ const CBMType *c_simplify_type(CLSPContext *ctx, const CBMType *t, bool unwrap_p
 // --- Entry points ---
 
 // Single-file LSP: build registry from file defs + stdlib, run resolution.
+// pp_test_spans: for the preprocessed view, the raw GoogleTest spans and line
+// map (cbm_test_span_owner_qn); NULL otherwise.
 void cbm_run_c_lsp(CBMArena *arena, CBMFileResult *result, const char *source, int source_len,
-                   TSNode root, bool cpp_mode);
+                   TSNode root, bool cpp_mode, const CBMTestSpanMap *pp_test_spans);
 
 // Incomplete-walk reporting (#1527): a memo allocation/capacity failure or a
 // genuine expression-nesting depth overflow stops the walk; its output is

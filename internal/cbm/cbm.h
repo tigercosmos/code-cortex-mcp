@@ -686,6 +686,42 @@ typedef struct {
     int count;
 } EFCache;
 
+// --- GoogleTest bodies in the preprocessed second view ---
+
+/* The raw line span of a GoogleTest definition the def walk named with
+ * cbm_cpp_test_macro_name, and its qualified name. */
+typedef struct {
+    uint32_t start_line;
+    uint32_t end_line;
+    const char *qualified_name;
+} CBMTestSpan;
+
+/* A top-level function definition of the preprocessed view (directly in the
+ * translation unit or in a namespace body) by its bytes in that view, and the
+ * raw test span its first and last lines map onto; span -1 when another
+ * top-level definition of the view maps onto the same span. */
+typedef struct {
+    uint32_t start_byte;
+    uint32_t end_byte;
+    int span;
+} CBMTestViewDef;
+
+/* What the preprocessed second view of a C/C++ file needs to name a test body
+ * as the raw view did: the raw test definitions sorted by (start_line,
+ * end_line), the preprocessor's 1-based map from expanded lines to raw lines
+ * (0 = no raw line) with the lines that belong to the file itself, and the
+ * view's top-level definitions that map onto a raw test span, in document
+ * order (cbm_test_span_index_view). */
+typedef struct {
+    const CBMTestSpan *spans;
+    int count;
+    const uint32_t *raw_line_by_line;
+    const uint8_t *in_main_file;
+    int line_count;
+    const CBMTestViewDef *view_defs;
+    int view_def_count;
+} CBMTestSpanMap;
+
 // --- Extraction context passed to sub-extractors ---
 
 // Module-level string constant map (for constant propagation)
@@ -744,6 +780,16 @@ typedef struct {
      * discard anyway. NULL = keep every def. */
     bool (*keep_func_def)(void *arg, const CBMDefinition *def);
     void *keep_func_def_arg;
+    /* C++/CUDA raw view of a file that gets a preprocessed second view: the
+     * def walk records each GoogleTest definition it named (CBMTestSpan, in
+     * `scratch`), in walk order. Only when record_test_spans is set. */
+    bool record_test_spans;
+    CBMTestSpan *test_spans;
+    int test_span_count;
+    int test_span_cap;
+    /* The preprocessed second view only: the raw view's test definitions and
+     * the line map (cbm_test_span_owner_qn). NULL in every raw view. */
+    const CBMTestSpanMap *pp_test_spans;
 } CBMExtractCtx;
 
 // --- Public API ---
@@ -929,6 +975,48 @@ void cbm_extract_type_refs(CBMExtractCtx *ctx);
 void cbm_extract_env_accesses(CBMExtractCtx *ctx);
 void cbm_extract_type_assigns(CBMExtractCtx *ctx);
 void cbm_extract_channels(CBMExtractCtx *ctx);
+
+/* GoogleTest test-case macros (TEST, TEST_F, TEST_P, TYPED_TEST, TYPED_TEST_P)
+ * parse as function definitions named by the bare macro. In a C++/CUDA file
+ * the definition is named <MACRO>_<Suite>_<Case> (#1266), and every place that
+ * names the caller of a call in such a body names it through this one
+ * function: the def walk, the call-scope walk (compute_func_qn),
+ * cbm_enclosing_func_qn and the C/C++ engine (c_process_function).
+ * `func_node` is the function_definition. NULL when `enabled` is false, `name`
+ * is not one of the five macros, or the head carries no argument; the caller
+ * keeps its own name then. */
+char *cbm_cpp_test_macro_name(CBMArena *a, bool enabled, const char *name, TSNode func_node,
+                              const char *source);
+/* The `enabled` argument above for a file of `language`: C++ or CUDA. (Upstream
+ * also gates on its configurable gtest preset, which the fork does not have.) */
+bool cbm_cpp_test_macro_names_on(CBMLanguage language);
+/* The preprocessed view reads a head after macro expansion and without its
+ * comments, so it can spell a test differently from the raw view (a project
+ * macro among the arguments, a project's own TEST macro). A top-level function
+ * definition of that view whose first and last lines map to exactly one raw
+ * test definition's span (CBMTestSpanMap), and the only top-level definition
+ * of the view that does, is that test: its QN. Otherwise NULL and the caller
+ * names the body as usual: a method of a local class, a function written on a
+ * one-line test's line, two raw tests on one line. Used by the call scope, the
+ * enclosing-function helper and the C/C++ engine, the three places that name
+ * a caller. A binary search over the view's indexed definitions. */
+const char *cbm_test_span_owner_qn(const CBMTestSpanMap *map, TSNode function);
+/* Index the preprocessed view's top-level function definitions (directly in
+ * the translation unit, or in namespace, extern-block, template and
+ * conditional bodies; never inside a function or class body) that map onto a
+ * raw test span, into map->view_defs (allocated in `a`). One pass over those
+ * containers plus a binary search per definition. On allocation failure the
+ * index stays empty and no body is named from a span. */
+void cbm_test_span_index_view(CBMTestSpanMap *map, CBMArena *a, TSNode root);
+/* Sort the raw view's recorded test spans for cbm_test_span_owner_qn. */
+void cbm_test_spans_sort(CBMTestSpan *spans, int count);
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* Steps of the test-span searches and the view index walk plus spans indexed,
+ * since reset. */
+void cbm_test_span_test_reset(void);
+uint64_t cbm_test_span_test_work(void);
+void cbm_test_span_test_count(uint64_t work);
+#endif
 
 // Single-pass unified extraction (replaces the 7 calls above except defs+imports).
 void cbm_extract_unified(CBMExtractCtx *ctx);
