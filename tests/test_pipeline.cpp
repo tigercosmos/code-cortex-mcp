@@ -20257,6 +20257,30 @@ TEST(pipeline_go_assigned_closure_keeps_the_cross_pass) {
     return go_twins("closegate", go_closure_gate_files, go_closure_gate_check);
 }
 
+/* Two same-named calls on different receivers in one function each keep
+ * their own resolution: Go rows carry the call site (source_byte), so the
+ * parallel lookup no longer folds both onto the first (UPSTREAM_SYNC open
+ * finding 1: `d.Flush(); m.Flush()` bound only Disk.Flush). */
+static const GoTwinFile go_same_name_files[] = {
+    {"go.mod", go_twin_mod},
+    {"store/store.go",
+     "package store\n\ntype Disk struct{}\n\nfunc (*Disk) Flush() error { return nil }\n\n"
+     "type Mem struct{}\n\nfunc (*Mem) Flush() error { return nil }\n"},
+    {"app/app.go", "package app\n\nimport \"example.com/demo/store\"\n\n"
+                   "func Both(d *store.Disk, m *store.Mem) {\n\td.Flush()\n\tm.Flush()\n}\n"},
+    {nullptr, nullptr}};
+
+static int go_same_name_check(sqlite3 *db, const char *mode) {
+    int disk = go_twin_calls(db, "Both", "store.Disk.Flush", true);
+    int mem = go_twin_calls(db, "Both", "store.Mem.Flush", true);
+    printf("  go same-named calls (%s): Disk.Flush=%d Mem.Flush=%d\n", mode, disk, mem);
+    return !(disk == 1 && mem == 1);
+}
+
+TEST(pipeline_go_same_named_calls_keep_their_call_sites) {
+    return go_twins("samename", go_same_name_files, go_same_name_check);
+}
+
 SUITE(pipeline) {
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound);
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound_parallel);
@@ -20793,6 +20817,7 @@ SUITE(go_pipeline) {
     RUN_TEST(pipeline_go_local_types_shadow_only_their_block);
     RUN_TEST(pipeline_go_local_never_falls_through_to_package_var);
     RUN_TEST(pipeline_go_assigned_closure_keeps_the_cross_pass);
+    RUN_TEST(pipeline_go_same_named_calls_keep_their_call_sites);
 }
 
 /* ══════════════════════════════════════════════════════════════════

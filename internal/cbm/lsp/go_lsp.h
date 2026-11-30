@@ -31,6 +31,9 @@ typedef struct {
     // Walking a function body: a type declaration met there shadows the
     // package's type of its name in the current block (go_shadow_add).
     bool in_function;
+    // Call site of the call_expression being resolved (start byte + 1, as
+    // CBMCall.source_byte); stamped on every row it emits. 0 = none.
+    uint32_t call_source_byte;
     const char *package_qn; // module QN for this file
     const char *rel_path;   // repo-relative file path: init() QN suffix (#1910); NULL = flat
 

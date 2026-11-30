@@ -1407,6 +1407,7 @@ static void emit_resolved_call(GoLSPContext* ctx, const char* callee_qn, const c
     rc.strategy = strategy;
     rc.confidence = confidence;
     rc.reason = NULL;
+    rc.source_byte = ctx->call_source_byte;
     cbm_resolvedcall_push(ctx->resolved_calls, ctx->arena, rc);
 }
 
@@ -1420,6 +1421,7 @@ static void emit_unresolved_call(GoLSPContext* ctx, const char* expr_text, const
     rc.strategy = "lsp_unresolved";
     rc.confidence = 0.0f;
     rc.reason = reason;
+    rc.source_byte = ctx->call_source_byte;
     cbm_resolvedcall_push(ctx->resolved_calls, ctx->arena, rc);
 }
 
@@ -1446,6 +1448,10 @@ static void resolve_calls_in_node_inner(GoLSPContext* ctx, TSNode node) {
 
     // Resolve call expressions
     if (strcmp(kind, "call_expression") == 0) {
+        /* The call site, as the extractor records it (CBMCall.source_byte):
+         * the rows this call emits join to it exactly, so two same-named
+         * calls in one function keep their own resolutions. */
+        ctx->call_source_byte = ts_node_start_byte(node) + 1;
         TSNode func_node = ts_node_child_by_field_name(node, "function", 8);
         if (!ts_node_is_null(func_node)) {
             const char* fk = ts_node_type(func_node);
@@ -3931,6 +3937,7 @@ int cbm_go_fast_resolve_qualified_calls(
         rc.strategy = "lsp_strategy_cross_file";
         rc.confidence = 0.92f;
         rc.reason = NULL;
+        rc.source_byte = uc->source_byte; /* the unresolved row's call site */
         cbm_resolvedcall_push(&result->resolved_calls, &result->arena, rc);
         newly_resolved++;
     }
@@ -3982,6 +3989,7 @@ void cbm_batch_go_lsp_cross(
                 dst->strategy  = src->strategy  ? cbm_arena_strdup(arena, src->strategy)  : NULL;
                 dst->confidence = src->confidence;
                 dst->reason    = src->reason    ? cbm_arena_strdup(arena, src->reason)    : NULL;
+                dst->source_byte = src->source_byte;
             }
         }
 
