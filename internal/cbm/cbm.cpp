@@ -4220,7 +4220,31 @@ const char *cbm_c_mask_crlf_splices(CBMArena *a, const char *source, int source_
  * definitions that map onto them, for that view of the same file. NULL when
  * the raw view named no test or the map is missing. */
 static const CBMTestSpanMap *pp_test_span_map(CBMTestSpanMap *map, CBMExtractCtx *raw,
-                                              const CBMPreprocessedSource *pp, TSNode pp_root) {
+                                              const CBMPreprocessedSource *pp, TSNode pp_root,
+                                              const char (*export_cands)[CBM_EXPORT_MACRO_NAME_MAX],
+                                              int export_cand_count) {
+    if (export_cand_count > 0) {
+        /* #1989: a raw definition named after an export macro (`MOD_API`) is a
+         * misparse the rescue below replaces by the expanded definition at the
+         * same span; that span must not name the expanded body. (The rescue's
+         * other replacements -- a type for a raw callable, a flat copy for a
+         * mis-nested twin -- either own no top-level expanded function or move
+         * the calls through its requalify rules.) */
+        int kept = 0;
+        for (int i = 0; i < raw->test_span_count; i++) {
+            const CBMTestSpan *span = &raw->test_spans[i];
+            const char *dot = span->qualified_name ? strrchr(span->qualified_name, '.') : NULL;
+            const char *leaf = dot ? dot + 1 : span->qualified_name;
+            bool candidate = false;
+            for (int c = 0; !span->test && leaf && c < export_cand_count && !candidate; c++) {
+                candidate = strcmp(leaf, export_cands[c]) == 0;
+            }
+            if (!candidate) {
+                raw->test_spans[kept++] = *span;
+            }
+        }
+        raw->test_span_count = kept;
+    }
     if (raw->test_span_count <= 0 || !pp->original_line_by_expanded_line ||
         !pp->belongs_to_main_file) {
         return NULL;
@@ -4443,9 +4467,10 @@ static CBMFileResult *extract_file_impl_body(const char *source, int source_len,
             timeout_micros > 0
                 ? cbm_thread_cpu_time_ns() + budget_ns * (uint64_t)CBM_WALK_BUDGET_FACTOR
                 : 0,
-        /* The preprocessed second view names a GoogleTest body by the raw
-         * definition's line span (cbm_test_span_owner_qn). */
-        .record_test_spans = cbm_cpp_test_macro_names_on(language),
+        /* The preprocessed second view names a function body (a GoogleTest
+         * one, or one whose name a macro rewrites) by the raw definition's
+         * line span (cbm_test_span_owner_qn). */
+        .record_test_spans = language == CBM_LANG_C || cbm_cpp_test_macro_names_on(language),
     };
 
     // Run extractors: defs + imports use separate walks (unique recursion patterns),
@@ -4630,8 +4655,8 @@ static CBMFileResult *extract_file_impl_body(const char *source, int source_len,
                      * view names their bodies the same way however the
                      * expanded head reads (cbm_test_span_owner_qn). */
                     CBMTestSpanMap pp_map;
-                    const CBMTestSpanMap *pp_spans =
-                        pp_test_span_map(&pp_map, &ctx, preprocessed, pp_root);
+                    const CBMTestSpanMap *pp_spans = pp_test_span_map(
+                        &pp_map, &ctx, preprocessed, pp_root, export_cands, export_cand_count);
 
                     // Build context for expanded source — extract only calls via unified extractor
                     CBMExtractCtx pp_ctx = {

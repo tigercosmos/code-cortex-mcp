@@ -18848,6 +18848,46 @@ TEST(pipeline_cpp_namespace_callers_join_the_engine) {
     PASS();
 }
 
+/* The preprocessed view of a C file reads a function whose name a macro
+ * rewrites (`#define luaI_openlib luaL_openlib`, redis's lauxlib.c; xxhash's
+ * XXH_NAME2 renames) under the expanded name, which no node carries: every
+ * call in its body was drawn a second time from the File. A top-level
+ * function of that view whose lines are exactly one raw definition's is that
+ * definition (the GoogleTest span rule, for every C/C++/CUDA function).
+ * Sequential and parallel resolver. */
+static void write_c_renamed_function_fixture(const char *tmp) {
+    write_temp_file(tmp, "lib/target.c", "int rn_target(int x) { return x; }\n");
+    write_temp_file(tmp, "lib/open.c",
+                    "#define luaI_openlib luaL_openlib\n"
+                    "int rn_target(int x);\n"
+                    "int luaI_openlib(int x) {\n"
+                    "    return rn_target(x) + 1;\n"
+                    "}\n");
+}
+
+static int check_c_renamed_function_edges(cbm_store_t *s, const char *project, bool parallel) {
+    int from_fn = gt_edges_between(s, project, "CALLS", ".lib.open.luaI_openlib",
+                                   ".lib.target.rn_target", NULL);
+    int from_file = gt_edges_between(s, project, "CALLS", ".lib.open.c.__file__",
+                                     ".lib.target.rn_target", NULL);
+    if (from_fn != 1 || from_file != 0) {
+        printf("  [%s] luaI_openlib -> rn_target %d (want 1), File -> rn_target %d (want 0)\n",
+               parallel ? "parallel" : "sequential", from_fn, from_file);
+        return 1; /* RED before: the File keeps a second edge */
+    }
+    return 0;
+}
+
+TEST(pipeline_c_macro_renamed_function_has_one_caller) {
+    ASSERT_EQ(gt_run_fixture("/tmp/cbm_c_renamed_fn_XXXXXX", write_c_renamed_function_fixture,
+                             false, check_c_renamed_function_edges),
+              0);
+    ASSERT_EQ(gt_run_fixture("/tmp/cbm_c_renamed_fnp_XXXXXX", write_c_renamed_function_fixture,
+                             true, check_c_renamed_function_edges),
+              0);
+    PASS();
+}
+
 TEST(pipeline_cpp_crlf_string_splice_both_drivers_issue1546) {
     int verdicts[2][2] = {{-1, -1}, {-1, -1}};
     for (int crlf = 0; crlf < 2; crlf++) {
@@ -20858,6 +20898,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_cpp_gtest_view_guard_helper_on_test_line);
     RUN_TEST(pipeline_cpp_gtest_view_guard_shared_line_macro_head);
     RUN_TEST(pipeline_cpp_namespace_callers_join_the_engine);
+    RUN_TEST(pipeline_c_macro_renamed_function_has_one_caller);
     RUN_TEST(pipeline_cpp_crlf_string_splice_both_drivers_issue1546);
     RUN_TEST(pipeline_c_include_lookup_uses_repo_root);
     RUN_TEST(pipeline_c_include_error_keeps_expansion_without_includes);

@@ -4887,9 +4887,9 @@ const char *cbm_test_span_owner_qn(const CBMTestSpanMap *map, TSNode function) {
     return span >= 0 ? map->spans[span].qualified_name : NULL;
 }
 
-/* Record a raw test definition's span for the preprocessed view (in scratch;
- * amortised constant work per test). */
-static void record_test_span(CBMExtractCtx *ctx, const CBMDefinition *def) {
+/* Record a raw function definition's span for the preprocessed view (in
+ * scratch; amortised constant work per definition). */
+static void record_test_span(CBMExtractCtx *ctx, const CBMDefinition *def, bool test) {
     if (ctx->test_span_count == ctx->test_span_cap) {
         int cap = ctx->test_span_cap ? ctx->test_span_cap * 2 : 16;
         CBMArena *scratch = ctx->scratch ? ctx->scratch : ctx->arena;
@@ -4905,7 +4905,7 @@ static void record_test_span(CBMExtractCtx *ctx, const CBMDefinition *def) {
         ctx->test_span_cap = cap;
     }
     ctx->test_spans[ctx->test_span_count++] = {(uint32_t)def->start_line, (uint32_t)def->end_line,
-                                               def->qualified_name};
+                                               def->qualified_name, test};
 }
 
 /* C/C++ declarations are source facts, separate from callable definitions.
@@ -5533,8 +5533,14 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
     }
 
     cbm_defs_push(&ctx->result->defs, a, def);
-    if (is_gtest && ctx->record_test_spans && def.qualified_name) {
-        record_test_span(ctx, &def);
+    /* The preprocessed view names a body whose raw lines are this
+     * definition's by this definition's QN (cbm_test_span_owner_qn): a test
+     * whatever its expanded head reads, and any function whose name a macro
+     * rewrites (`#define luaI_openlib luaL_openlib`), whose expanded body
+     * would otherwise name no node and draw its calls a second time from the
+     * File. */
+    if (ctx->record_test_spans && def.qualified_name) {
+        record_test_span(ctx, &def, is_gtest);
     }
 }
 

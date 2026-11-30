@@ -709,12 +709,14 @@ typedef struct {
 
 // --- GoogleTest bodies in the preprocessed second view ---
 
-/* The raw line span of a GoogleTest definition the def walk named with
- * cbm_cpp_test_macro_name, and its qualified name. */
+/* The raw line span of a function definition of the raw view, and its
+ * qualified name: a GoogleTest definition the def walk named with
+ * cbm_cpp_test_macro_name (`test`), or any other C/C++/CUDA function. */
 typedef struct {
     uint32_t start_line;
     uint32_t end_line;
     const char *qualified_name;
+    bool test;
 } CBMTestSpan;
 
 /* A top-level function definition of the preprocessed view (directly in the
@@ -801,8 +803,8 @@ typedef struct {
      * discard anyway. NULL = keep every def. */
     bool (*keep_func_def)(void *arg, const CBMDefinition *def);
     void *keep_func_def_arg;
-    /* C++/CUDA raw view of a file that gets a preprocessed second view: the
-     * def walk records each GoogleTest definition it named (CBMTestSpan, in
+    /* C/C++/CUDA raw view of a file that gets a preprocessed second view: the
+     * def walk records each function definition's span (CBMTestSpan, in
      * `scratch`), in walk order. Only when record_test_spans is set. */
     bool record_test_spans;
     CBMTestSpan *test_spans;
