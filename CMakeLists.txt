@@ -451,6 +451,7 @@ set(CBM_TEST_SRCS
     tests/test_scope.cpp tests/test_type_rep.cpp
     tests/test_py_lsp.cpp tests/test_py_lsp_bench.cpp tests/test_py_lsp_stress.cpp
     tests/test_py_lsp_scale.cpp tests/test_ts_lsp.cpp
+    tests/test_complexity.cpp
     # cli / mem / security / yaml / simhash
     tests/test_cli.cpp tests/test_mem.cpp tests/test_diagnostics.cpp
     tests/test_security.cpp tests/test_yaml.cpp tests/test_simhash.cpp

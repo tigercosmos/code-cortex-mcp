@@ -212,6 +212,7 @@ extern void suite_py_lsp(void);
 extern void suite_py_lsp_bench(void);
 extern void suite_py_lsp_stress(void);
 extern void suite_py_lsp_scale(void);
+extern void suite_complexity(void);
 extern void suite_ts_lsp(void);
 extern void suite_java_lsp(void);
 extern void suite_java_lsp_coverage(void);
@@ -383,6 +384,7 @@ int main(int argc, char **argv) {
     RUN_SUITE(py_lsp_bench);
     RUN_SUITE(py_lsp_stress);
     RUN_SUITE(py_lsp_scale);
+    RUN_SUITE(complexity);
     RUN_SUITE(ts_lsp);
     RUN_SUITE(java_lsp);
     RUN_SUITE(java_lsp_coverage);
