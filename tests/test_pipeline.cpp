@@ -19735,6 +19735,185 @@ TEST(pipeline_go_closure_params_and_field_chain) {
     return go_twins("closure", go_closure_chain_files, go_closure_chain_check);
 }
 
+/* CALLS edges from `caller` whose strategy is exactly `strategy`. */
+static int go_twin_calls_strategy(sqlite3 *db, const char *caller, const char *callee_tail,
+                                  const char *strategy) {
+    sqlite3_stmt *stmt = nullptr;
+    if (sqlite3_prepare_v2(db,
+                           "SELECT t.qualified_name FROM edges e "
+                           "JOIN nodes s ON s.id=e.source_id JOIN nodes t ON t.id=e.target_id "
+                           "WHERE e.type='CALLS' AND s.name=?1 "
+                           "AND json_extract(e.properties,'$.strategy')=?2",
+                           -1, &stmt, nullptr) != SQLITE_OK) {
+        return -1;
+    }
+    sqlite3_bind_text(stmt, 1, caller, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, strategy, -1, SQLITE_TRANSIENT);
+    std::string tail = std::string(".") + callee_tail;
+    int hits = 0;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const char *qn = reinterpret_cast<const char *>(sqlite3_column_text(stmt, 0));
+        size_t n = qn ? strlen(qn) : 0;
+        hits += n >= tail.size() && strcmp(qn + n - tail.size(), tail.c_str()) == 0;
+    }
+    sqlite3_finalize(stmt);
+    return hits;
+}
+
+/* Variable nodes named `name` whose properties carry a type: a value's type
+ * crosses files through the LSP defs only, never as a graph property. */
+static int go_twin_variable_type_props(sqlite3 *db, const char *name) {
+    sqlite3_stmt *stmt = nullptr;
+    if (sqlite3_prepare_v2(db,
+                           "SELECT count(*) FROM nodes WHERE label='Variable' AND name=?1 AND "
+                           "(properties LIKE '%\"return_type\"%' OR "
+                           "properties LIKE '%\"value_type\"%')",
+                           -1, &stmt, nullptr) != SQLITE_OK) {
+        return -1;
+    }
+    sqlite3_bind_text(stmt, 1, name, -1, SQLITE_TRANSIENT);
+    int n = sqlite3_step(stmt) == SQLITE_ROW ? sqlite3_column_int(stmt, 0) : -1;
+    sqlite3_finalize(stmt);
+    return n;
+}
+
+/* Package-level values of another package typed by their declaration or
+ * initializer (`&T{}`, `T{}`, `new(T)`, a typed const and the const block's
+ * implicit repetition), the type itself from a third package (upstream
+ * dc81846a). decoy/ declares the same names. */
+#define GO_TWIN_VALUES_STORE                                                              \
+    "type Store struct{ n int }\n\nfunc (s *Store) Get(k string) string { return k }\n\n" \
+    "type Kind string\n\nfunc (k Kind) String() string { return string(k) }\n"
+static const GoTwinFile go_values_files[] = {
+    {"go.mod", go_twin_mod},
+    {"store/store.go", "package store\n\n" GO_TWIN_VALUES_STORE},
+    {"decoy/store.go", "package decoy\n\n" GO_TWIN_VALUES_STORE},
+    {"conf/conf.go", "package conf\n\nimport \"example.com/demo/store\"\n\n"
+                     "var Default = &store.Store{}\n\nvar Plain = store.Store{}\n\n"
+                     "var Fresh = new(store.Store)\n\nconst Primary store.Kind = \"primary\"\n\n"
+                     "const (\n\tFirst store.Kind = \"a\"\n\tSecond\n)\n\n"
+                     "var Local = &Own{}\n\ntype Own struct{}\n\n"
+                     "func (o *Own) Ping() string { return \"p\" }\n"},
+    {"conf/use.go",
+     "package conf\n\nfunc Bare() string { return Local.Ping() + Default.Get(\"z\") }\n"},
+    {"app/app.go", "package app\n\nimport \"example.com/demo/conf\"\n\n"
+                   "func Pointer() string { return conf.Default.Get(\"a\") }\n\n"
+                   "func Value() string { return conf.Plain.Get(\"b\") }\n\n"
+                   "func Fresh() string { return conf.Fresh.Get(\"c\") }\n\n"
+                   "func Typed() string { return conf.Primary.String() }\n\n"
+                   "func Repeated() string { return conf.Second.String() }\n\n"
+                   "func Own() string { return conf.Local.Ping() }\n"},
+    {nullptr, nullptr}};
+
+static int go_values_check(sqlite3 *db, const char *mode) {
+    int pointer = go_twin_calls(db, "Pointer", "store.Store.Get", true);
+    int value = go_twin_calls(db, "Value", "store.Store.Get", true);
+    int fresh = go_twin_calls(db, "Fresh", "store.Store.Get", true);
+    int typed = go_twin_calls(db, "Typed", "store.Kind.String", true);
+    int repeated = go_twin_calls(db, "Repeated", "store.Kind.String", true);
+    int own = go_twin_calls(db, "Own", "conf.Own.Ping", true);
+    int bare = go_twin_calls(db, "Bare", "conf.Own.Ping", true) +
+               go_twin_calls(db, "Bare", "store.Store.Get", true);
+    int decoy = go_twin_calls(db, "Pointer", "decoy.Store.Get", false) +
+                go_twin_calls(db, "Value", "decoy.Store.Get", false) +
+                go_twin_calls(db, "Fresh", "decoy.Store.Get", false) +
+                go_twin_calls(db, "Typed", "decoy.Kind.String", false) +
+                go_twin_calls(db, "Repeated", "decoy.Kind.String", false);
+    /* A value is no callee: no CALLS edge reaches a Variable node. */
+    int to_value = go_twin_calls(db, "Pointer", "conf.Default", false) +
+                   go_twin_calls(db, "Value", "conf.Plain", false);
+    int props =
+        go_twin_variable_type_props(db, "Default") + go_twin_variable_type_props(db, "Primary");
+    printf("  go values (%s): pointer=%d value=%d new=%d typed=%d repeated=%d own=%d bare=%d "
+           "decoy=%d to_value=%d type_props=%d\n",
+           mode, pointer, value, fresh, typed, repeated, own, bare, decoy, to_value, props);
+    return !(pointer == 1 && value == 1 && fresh == 1 && typed == 1 && repeated == 1 && own == 1 &&
+             bare == 2 && decoy == 0 && to_value == 0 && props == 0);
+}
+
+TEST(pipeline_go_package_values) {
+    return go_twins("values", go_values_files, go_values_check);
+}
+
+/* `package svc` and `package svc_test` in one directory declare a value of
+ * one name (svc.go: real, a_test.go: fake). Their values share a directory
+ * QN, so neither is typed, in either file order; and a function value called
+ * through `conf.Hook()` keeps its import_map edge (the value is no call
+ * target of the LSP). */
+#define GO_TWIN_TEST_PACKAGE_FILES(A_TEST, B_TEST)                                                \
+    {                                                                                             \
+        {"go.mod", go_twin_mod},                                                                  \
+            {"conf/conf.go", "package conf\n\nfunc impl() string { return \"x\" }\n\n"            \
+                             "var Hook func() string = impl\n"},                                  \
+            {"app/app.go", "package app\n\nimport \"example.com/demo/conf\"\n\n"                  \
+                           "func Run() string { return conf.Hook() }\n"},                         \
+            {"real/real.go", "package real\n\ntype Store struct{ n int }\n\n"                     \
+                             "func (s *Store) Get() string { return \"r\" }\n"},                  \
+            {"fake/fake.go", "package fake\n\ntype Store struct{ n int }\n\n"                     \
+                             "func (s *Store) Get() string { return \"f\" }\n"},                  \
+            {"svc/svc.go", "package svc\n\nimport \"example.com/demo/real\"\n\n"                  \
+                           "var defaultStore = &real.Store{}\n\n"                                 \
+                           "func Keep() *real.Store { return defaultStore }\n"},                  \
+            {"svc/use.go", "package svc\n\nfunc Use() string { return defaultStore.Get() }\n"},   \
+            {A_TEST, "package svc_test\n\nimport \"example.com/demo/fake\"\n\n"                   \
+                     "var defaultStore = &fake.Store{}\n"},                                       \
+            {B_TEST, "package svc_test\n\nfunc helper() string { return defaultStore.Get() }\n"}, \
+        {                                                                                         \
+            nullptr, nullptr                                                                      \
+        }                                                                                         \
+    }
+static const GoTwinFile go_test_pkg_first_files[] =
+    GO_TWIN_TEST_PACKAGE_FILES("svc/a_test.go", "svc/b_test.go");
+static const GoTwinFile go_test_pkg_last_files[] =
+    GO_TWIN_TEST_PACKAGE_FILES("svc/za_test.go", "svc/zb_test.go");
+
+static int go_test_pkg_check(sqlite3 *db, const char *mode) {
+    int helper_real = go_twin_calls(db, "helper", "real.Store.Get", false);
+    int helper_fake = go_twin_calls(db, "helper", "fake.Store.Get", false);
+    int use_real = go_twin_calls(db, "Use", "real.Store.Get", false);
+    int use_fake = go_twin_calls(db, "Use", "fake.Store.Get", false);
+    int hook = go_twin_calls(db, "Run", "conf.Hook", false);
+    int hook_main = go_twin_calls_strategy(db, "Run", "conf.Hook", "import_map");
+    printf("  go test package (%s): helper real=%d fake=%d, Use real=%d fake=%d, "
+           "Run->conf.Hook=%d (import_map %d)\n",
+           mode, helper_real, helper_fake, use_real, use_fake, hook, hook_main);
+    return helper_real + helper_fake + use_real + use_fake != 0 || hook != 1 || hook_main != 1;
+}
+
+TEST(pipeline_go_test_package_values_share_no_name) {
+    int first = go_twins("testpkg_a", go_test_pkg_first_files, go_test_pkg_check);
+    if (first != 0)
+        return first;
+    return go_twins("testpkg_z", go_test_pkg_last_files, go_test_pkg_check);
+}
+
+/* Build variants of one value (`//go:build linux` and `!linux` files that
+ * both declare `var Default = &store.Store{}`) give one answer, so the value
+ * stays typed. */
+static const GoTwinFile go_variant_value_files[] = {
+    {"go.mod", go_twin_mod},
+    {"store/store.go", "package store\n\ntype Store struct{ n int }\n\n"
+                       "func (s *Store) Get(k string) string { return k }\n"},
+    {"conf/conf_linux.go",
+     "//go:build linux\n\npackage conf\n\nimport \"example.com/demo/store\"\n\n"
+     "var Default = &store.Store{}\n"},
+    {"conf/conf_other.go",
+     "//go:build !linux\n\npackage conf\n\nimport \"example.com/demo/store\"\n\n"
+     "var Default = &store.Store{}\n"},
+    {"app/app.go", "package app\n\nimport \"example.com/demo/conf\"\n\n"
+                   "func Pointer() string { return conf.Default.Get(\"a\") }\n"},
+    {nullptr, nullptr}};
+
+static int go_variant_value_check(sqlite3 *db, const char *mode) {
+    int hit = go_twin_calls(db, "Pointer", "store.Store.Get", true);
+    printf("  go variant values (%s): pointer=%d\n", mode, hit);
+    return hit != 1;
+}
+
+TEST(pipeline_go_build_variant_values_stay_typed) {
+    return go_twins("variant", go_variant_value_files, go_variant_value_check);
+}
+
 SUITE(pipeline) {
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound);
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound_parallel);
@@ -20260,6 +20439,9 @@ SUITE(pipeline) {
  * result-store routes (upstream 2026-11-18 Go LSP series). */
 SUITE(go_pipeline) {
     RUN_TEST(pipeline_go_closure_params_and_field_chain);
+    RUN_TEST(pipeline_go_package_values);
+    RUN_TEST(pipeline_go_test_package_values_share_no_name);
+    RUN_TEST(pipeline_go_build_variant_values_stay_typed);
 }
 
 /* ══════════════════════════════════════════════════════════════════

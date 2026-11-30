@@ -22,6 +22,11 @@ typedef enum {
     CBM_FUNC_FLAG_ASYNC = 1 << 5,          // async def — return is Coroutine[..., T]
     CBM_FUNC_FLAG_GENERATOR = 1 << 6,      // contains yield — return is Generator[T, ...]
     CBM_FUNC_FLAG_FINAL = 1 << 7,          // @final — overrides not allowed
+    /* Go only: a package-level value (`var`/`const`), registered so `pkg.V`
+     * and a bare `V` of another file have its declared type: the signature's
+     * single result. Never a call target. Upstream's bit (dc81846a); bits 8-10
+     * are upstream flags this fork does not carry. */
+    CBM_FUNC_FLAG_VALUE = 1 << 11,
 } CBMFuncFlags;
 
 // Registered function/method with full type signature.

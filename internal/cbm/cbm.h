@@ -248,6 +248,13 @@ typedef struct {
      * pass emits HTTP_CALLS to the Route instead of HANDLES (upstream
      * a031122a). Tail field. */
     const char *client_route_path;
+    /* Go only: the type a package-level `var`/`const` declares, or the type
+     * its single initializer spells (`T{}` is T, `&T{}` and `new(T)` are *T,
+     * a const block's bare spec repeats the previous one's). It reaches the
+     * cross-file LSP as the Variable's type (go_lsp.cpp, package-level values)
+     * and is never written to the graph. NULL for anything else and in every
+     * other language (upstream dc81846a). Tail field: zero-init stays valid. */
+    const char *value_type;
 } CBMDefinition;
 
 /* Node-properties key of CBMDefinition.generated. */

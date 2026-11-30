@@ -743,6 +743,12 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
     if (!label && src->label && strcmp(src->label, "Declaration") == 0 &&
         (lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA))
         label = "Declaration";
+    /* A Go package-level value whose declaration spells its type: the Go
+     * registrars register it so `pkg.V.M()` is typed (upstream dc81846a,
+     * which passes every Variable; the fork passes only these). */
+    if (!label && lang == CBM_LANG_GO && src->label && strcmp(src->label, "Variable") == 0 &&
+        src->value_type && src->value_type[0])
+        label = "Variable";
     if (!label || !src->qualified_name || !src->name)
         return -1;
     memset(dst, 0, sizeof(*dst));
@@ -770,6 +776,11 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
                               ? pxc_go_result_list(arena, src->return_type)
                               : NULL;
     dst->return_types = go_list ? go_list : src->return_type;
+    if (lang == CBM_LANG_GO && !dst->return_types && src->value_type) {
+        /* A Go package-level value's type: the Go registrars register the
+         * Variable as a value of it (go_lsp.cpp); the graph never sees it. */
+        dst->return_types = src->value_type;
+    }
     if (lang == CBM_LANG_C || lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA)
         dst->parameter_types = src->param_types;
     dst->embedded_types =
@@ -1099,6 +1110,73 @@ static int pxc_build_import_map(const cbm_gbuf_t *gbuf, const char *project_name
                                 const char ***out_vals, int *out_count);
 static void pxc_free_import_map(const char **keys, const char **vals, int count);
 
+/* ── Go type identities (CBMLSPDef.go_type_identities) ───────────────
+ *
+ * The Go registrars qualify a cross-file type text against the DEFINING
+ * module, so `&store.Store{}` declared in package conf became
+ * "<conf>.store.Store", a type nobody registered, unless the walked file
+ * happened to import store under the same name. Upstream resolves every
+ * spelling once in the declaring file's scope (fc263770, type_scope; not
+ * taken here). The fork resolves only the spellings the ported Go features
+ * carry -- a package-level value's type (dc81846a) and a struct's embedded
+ * types (18d5f14e) -- through the declaring file's import map, the same map
+ * the walker reads for that file. One map per file, built only when a def
+ * needs one. */
+
+/* The `pkg.T` spelling inside a Go type text: past `*` and `[]`, up to a
+ * type argument list. Sets *len; NULL when the text names no qualified
+ * type. */
+static const char *pxc_go_qualified_spelling(const char *text, size_t *len) {
+    while (text && (*text == '*' || (text[0] == '[' && text[1] == ']')))
+        text += *text == '*' ? 1 : 2;
+    if (!text || !*text)
+        return NULL;
+    size_t n = strcspn(text, "[|");
+    const char *dot = (const char *)memchr(text, '.', n);
+    if (!dot || dot == text || dot + 1 >= text + n ||
+        memchr(dot + 1, '.', (size_t)(text + n - dot - 1)))
+        return NULL;
+    *len = n;
+    return text;
+}
+
+static bool pxc_go_def_needs_identities(const CBMDefinition *d) {
+    size_t len = 0;
+    if (d->value_type && pxc_go_qualified_spelling(d->value_type, &len))
+        return true;
+    return false;
+}
+
+/* Append "spelling=QN" for one spelling of `text` to *out (arena), when the
+ * declaring file imports its package. Duplicates are harmless. */
+static void pxc_go_note_identity(CBMArena *arena, const char *text, const char **imp_keys,
+                                 const char **imp_vals, int imp_count, const char **out) {
+    size_t len = 0;
+    const char *s = pxc_go_qualified_spelling(text, &len);
+    if (!s)
+        return;
+    const char *dot = (const char *)memchr(s, '.', len);
+    size_t pkg_len = (size_t)(dot - s);
+    for (int i = 0; i < imp_count; i++) {
+        if (imp_keys[i] && imp_vals[i] && strlen(imp_keys[i]) == pkg_len &&
+            strncmp(imp_keys[i], s, pkg_len) == 0) {
+            const char *entry = cbm_arena_sprintf(arena, "%.*s=%s.%.*s", (int)len, s, imp_vals[i],
+                                                  (int)(len - pkg_len - 1), dot + 1);
+            if (entry)
+                *out = *out ? cbm_arena_sprintf(arena, "%s|%s", *out, entry) : entry;
+            return;
+        }
+    }
+}
+
+static const char *pxc_go_identities(CBMArena *arena, const CBMDefinition *src,
+                                     const char **imp_keys, const char **imp_vals, int imp_count) {
+    const char *out = NULL;
+    if (src->value_type)
+        pxc_go_note_identity(arena, src->value_type, imp_keys, imp_vals, imp_count, &out);
+    return out;
+}
+
 CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMFileResult **cache,
                                     const cbm_file_info_t *files, int file_count,
                                     const char *project_name, char **def_modules, int *out_count) {
@@ -1153,15 +1231,32 @@ CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMFileResult
                                      &bs.imp_vals, &bs.imp_count);
             }
         }
+        /* Go: the declaring file's import map for the type identities its
+         * values and embedded types need (pxc_go_identities). */
+        const char **go_keys = NULL;
+        const char **go_vals = NULL;
+        int go_count = 0;
+        bool go_map_built = false;
         int first_def = idx;
         for (int di = 0; di < cache[fi]->defs.count; di++) {
-            if (pxc_build_lsp_def(&cache[fi]->arena, &cache[fi]->defs.items[di], def_modules[fi],
-                                  namespace_name, files[fi].language, &defs[idx],
-                                  bs.reg ? &bs : NULL) == 0) {
+            const CBMDefinition *src = &cache[fi]->defs.items[di];
+            if (pxc_build_lsp_def(&cache[fi]->arena, src, def_modules[fi], namespace_name,
+                                  files[fi].language, &defs[idx], bs.reg ? &bs : NULL) == 0) {
+                if (files[fi].language == CBM_LANG_GO && ctx && ctx->gbuf &&
+                    pxc_go_def_needs_identities(src)) {
+                    if (!go_map_built) {
+                        go_map_built = true;
+                        pxc_build_import_map(ctx->gbuf, project_name, files[fi].rel_path, &go_keys,
+                                             &go_vals, &go_count);
+                    }
+                    defs[idx].go_type_identities =
+                        pxc_go_identities(&cache[fi]->arena, src, go_keys, go_vals, go_count);
+                }
                 def_files.push_back(fi);
                 idx++;
             }
         }
+        pxc_free_import_map(go_keys, go_vals, go_count); /* NULL-safe */
         if (files[fi].language == CBM_LANG_PYTHON) {
             pxc_fold_py_field_types(&cache[fi]->arena, cache[fi], defs, first_def, idx, &bs,
                                     def_modules[fi]);

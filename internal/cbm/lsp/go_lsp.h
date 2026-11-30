@@ -114,6 +114,13 @@ typedef struct {
      * qualified by the registrar against def_module_qn like return_types.
      * NULL = not an identity alias. */
     const char *alias_target;
+    /* Go only (fork-side stand-in for upstream's type_scope identities):
+     * "spelling=QN|..." for the package-qualified type spellings this def's
+     * value type and embedded types write ("store.Store=proj.store.Store"),
+     * resolved through the DECLARING file's imports by the pipeline. A bare
+     * spelling is the declaring package's own type and is never listed; a
+     * spelling not listed has no identity. NULL when none. */
+    const char *go_type_identities;
 } CBMLSPDef;
 
 // Parse source, build registry from defs + stdlib, run LSP.
