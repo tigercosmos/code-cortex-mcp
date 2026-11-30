@@ -793,6 +793,86 @@ TEST(cypher_exec_where_regex_oversized_pattern_matches_nothing) {
     PASS();
 }
 
+/* issue #3022 (upstream 3f7a6f8a, 4b3fdbf9): an `=~` pattern the regex
+ * compiler rejects must not read as "no such name". An unbalanced group is
+ * invalid in every regex dialect; before the fix the compile failure became
+ * "row does not match" on every row with no sign of it: rc 0, no rows, no
+ * warning, and under NOT every row. The engine keeps answering, as it does for
+ * an oversized pattern, and the result's warning names the pattern that never
+ * ran. (Upstream's `a.name =~ b.name` row-value case is left out: this fork
+ * has no property-to-property comparison.) */
+TEST(cypher_exec_where_regex_invalid_pattern_is_reported_issue3022) {
+    cbm_store_t *s = setup_cypher_store();
+
+    cbm_cypher_result_t r = {0};
+    int rc = cbm_cypher_execute(s, "MATCH (f:Function) WHERE f.name =~ \".*Order(\" RETURN f.name",
+                                "test", 0, &r);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(r.row_count, 0);
+    ASSERT_NOT_NULL(r.warning);
+    ASSERT_NOT_NULL(strstr(r.warning, "=~ pattern '.*Order('"));
+    ASSERT_NOT_NULL(strstr(r.warning, "not a valid POSIX extended regular expression"));
+    cbm_cypher_result_free(&r);
+
+    /* Under NOT the swallowed failure turns into "every row matches": the rows
+     * are whatever the negation makes of a comparison that was never run, so
+     * only the warning is pinned here. */
+    cbm_cypher_result_t rn = {0};
+    rc = cbm_cypher_execute(s, "MATCH (f:Function) WHERE NOT f.name =~ \".*Order(\" RETURN f.name",
+                            "test", 0, &rn);
+    ASSERT_EQ(rc, 0);
+    ASSERT_NOT_NULL(rn.warning);
+    ASSERT_NOT_NULL(strstr(rn.warning, "=~ pattern '.*Order('"));
+    cbm_cypher_result_free(&rn);
+
+    /* The reporter's case: the Neo4j-style inline flag. POSIX ERE has no
+     * `(?i)` group, so regcomp refuses it and the warning names it. A regex
+     * backend that does accept the flag (the TRE build used on Windows parses
+     * `(?...)`) must then match case-insensitively. No rows and no warning is
+     * the one wrong answer. */
+    cbm_cypher_result_t ri = {0};
+    rc = cbm_cypher_execute(s, "MATCH (f:Function) WHERE f.name =~ \"(?i).*order.*\" RETURN f.name",
+                            "test", 0, &ri);
+    ASSERT_EQ(rc, 0);
+    if (ri.warning) {
+        ASSERT_EQ(ri.row_count, 0);
+        ASSERT_NOT_NULL(strstr(ri.warning, "=~ pattern '(?i).*order.*'"));
+    } else {
+        ASSERT_EQ(ri.row_count, 3);
+    }
+    cbm_cypher_result_free(&ri);
+
+    /* The warning echoes at most 127 bytes of the pattern: a longer one is cut
+     * on a code point boundary (here inside a run of two-byte "\u00e9") and
+     * marked. */
+    char longq[400];
+    char *w = longq;
+    w += snprintf(w, sizeof(longq), "MATCH (f:Function) WHERE f.name =~ \"(");
+    for (int i = 0; i < 100; i++) {
+        w += snprintf(w, (size_t)(longq + sizeof(longq) - w), "\xc3\xa9");
+    }
+    snprintf(w, (size_t)(longq + sizeof(longq) - w), "\" RETURN f.name");
+    cbm_cypher_result_t rl = {0};
+    rc = cbm_cypher_execute(s, longq, "test", 0, &rl);
+    ASSERT_EQ(rc, 0);
+    ASSERT_NOT_NULL(rl.warning);
+    ASSERT_NOT_NULL(strstr(rl.warning, "\xc3\xa9...' is not a valid"));
+    ASSERT_NULL(strstr(rl.warning, "\xc3...")); /* no half code point before the mark */
+    cbm_cypher_result_free(&rl);
+
+    /* A pattern that compiles is unaffected, and the previous queries' warning
+     * does not leak into this one. */
+    cbm_cypher_result_t ok = {0};
+    rc = cbm_cypher_execute(s, "MATCH (f:Function) WHERE f.name =~ \".*Order.*\"", "test", 0, &ok);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(ok.row_count, 3);
+    ASSERT_NULL(ok.warning);
+    cbm_cypher_result_free(&ok);
+
+    cbm_store_close(s);
+    PASS();
+}
+
 TEST(cypher_exec_where_contains) {
     cbm_store_t *s = setup_cypher_store();
     cbm_cypher_result_t r = {0};
@@ -4997,6 +5077,72 @@ static bool stream_matches_single_pass(cbm_store_t *s, const char *query, int ma
  * grouped aggregates (groups fed from many chunks), DISTINCT, late WHERE,
  * collect, WITH aggregation and WITH sorting, RETURN * with and without a
  * WITH, the default projection, edge variables and variable-length hops. */
+/* Upstream 296f2134: WITH and RETURN must agree on nullable node, edge and
+ * property counts, while COUNT(*) still counts the OPTIONAL MATCH fallback
+ * row. This fork's with_agg_accumulate already skipped unbound values for
+ * every aggregate; these pin it. */
+TEST(cypher_with_count_optional_nulls) {
+    cbm_store_t *s = setup_cypher_store();
+    const char *queries[] = {
+        "MATCH (f:Function) OPTIONAL MATCH (x)-[r:CALLS]->(f) "
+        "RETURN f.name, count(x), count(r), count(x.name), count(DISTINCT x.name), count(*) "
+        "ORDER BY f.name",
+        "MATCH (f:Function) OPTIONAL MATCH (x)-[r:CALLS]->(f) "
+        "WITH f, count(x) AS c, count(r) AS edges, count(x.name) AS names, "
+        "count(DISTINCT x.name) AS unique_names, count(*) AS rows "
+        "RETURN f.name, c, edges, names, unique_names, rows ORDER BY f.name",
+    };
+    for (size_t qi = 0; qi < sizeof(queries) / sizeof(queries[0]); qi++) {
+        cbm_cypher_result_t r = {0};
+        ASSERT_EQ(cbm_cypher_execute(s, queries[qi], "test", 0, &r), 0);
+        ASSERT_EQ(r.row_count, 4);
+        ASSERT_STR_EQ(r.rows[0][0], "HandleOrder");
+        for (int row = 0; row < r.row_count; row++) {
+            for (int col = 1; col <= 4; col++) {
+                ASSERT_STR_EQ(r.rows[row][col], row == 0 ? "0" : "1");
+            }
+            ASSERT_STR_EQ(r.rows[row][5], "1");
+        }
+        cbm_cypher_result_free(&r);
+    }
+    cbm_store_close(s);
+    PASS();
+}
+
+TEST(cypher_with_count_zero_callers) {
+    cbm_store_t *s = setup_cypher_store();
+    cbm_cypher_result_t r = {0};
+    ASSERT_EQ(cbm_cypher_execute(s,
+                                 "MATCH (f:Function) OPTIONAL MATCH (x)-[:CALLS]->(f) "
+                                 "WITH f, count(x) AS c WHERE c = 0 RETURN f.name, c",
+                                 "test", 0, &r),
+              0);
+    ASSERT_EQ(r.row_count, 1);
+    ASSERT_STR_EQ(r.rows[0][0], "HandleOrder");
+    ASSERT_STR_EQ(r.rows[0][1], "0");
+    cbm_cypher_result_free(&r);
+    cbm_store_close(s);
+    PASS();
+}
+
+TEST(cypher_with_count_global_optional_null) {
+    cbm_store_t *s = setup_cypher_store();
+    cbm_cypher_result_t r = {0};
+    ASSERT_EQ(
+        cbm_cypher_execute(s,
+                           "MATCH (f:Function) WHERE f.name = 'HandleOrder' "
+                           "OPTIONAL MATCH (x)-[:CALLS]->(f) WITH count(x) AS c, count(*) AS rows "
+                           "RETURN c, rows",
+                           "test", 0, &r),
+        0);
+    ASSERT_EQ(r.row_count, 1);
+    ASSERT_STR_EQ(r.rows[0][0], "0");
+    ASSERT_STR_EQ(r.rows[0][1], "1");
+    cbm_cypher_result_free(&r);
+    cbm_store_close(s);
+    PASS();
+}
+
 TEST(cypher_stream_chunks_match_single_pass) {
     static const char *const queries[] = {
         "MATCH (a)-[:CALLS]->(b) RETURN a.name, b.qualified_name",
@@ -5241,6 +5387,7 @@ SUITE(cypher) {
     RUN_TEST(cypher_exec_varlength_path_semantics_issue797);
     RUN_TEST(cypher_exec_where_regex);
     RUN_TEST(cypher_exec_where_regex_oversized_pattern_matches_nothing);
+    RUN_TEST(cypher_exec_where_regex_invalid_pattern_is_reported_issue3022);
     RUN_TEST(cypher_exec_where_contains);
     RUN_TEST(cypher_exec_where_starts_with);
     RUN_TEST(cypher_exec_return_properties);
@@ -5420,6 +5567,9 @@ SUITE(cypher) {
     RUN_TEST(cypher_exec_max_rows_above_ceiling_is_clamped);
 #ifdef CBM_ENABLE_TEST_SEAMS
     RUN_TEST(cypher_stream_chunks_match_single_pass);
+    RUN_TEST(cypher_with_count_optional_nulls);
+    RUN_TEST(cypher_with_count_zero_callers);
+    RUN_TEST(cypher_with_count_global_optional_null);
     RUN_TEST(cypher_stream_optional_across_chunks);
     RUN_TEST(cypher_stream_limit_and_max_rows_across_chunks);
     RUN_TEST(cypher_stream_default_chunk_boundary);

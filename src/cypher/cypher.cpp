@@ -11,6 +11,7 @@
 #include "foundation/limits.h"
 #include "foundation/log.h"
 #include "foundation/platform.h"
+#include "foundation/str_util.h"
 
 enum {
     CYP_BUF_16 = 16,
@@ -2497,6 +2498,34 @@ static const char *resolve_condition_value(const cbm_condition_t *c, binding_t *
  * name". Reset at the start of every execution. */
 static thread_local bool g_cypher_regex_refused = false;
 
+/* The first `=~` pattern the platform regex compiler rejected during the
+ * CURRENT execution: an unbalanced group, or syntax POSIX ERE does not have
+ * such as the `(?i)` flag. The comparison still evaluates to false on every
+ * row; cbm_cypher_execute names the pattern in result->warning, because an
+ * empty result (or, under NOT, a full one) would otherwise read as an answer
+ * about the graph (upstream #3022). A flag next to the text: the empty pattern
+ * is itself rejected by some compilers. Reset at the start of every execution.
+ * The only caller passes a pattern written in the query (this fork has no
+ * property-to-property `=~`), so echoing it repeats no graph data. */
+static thread_local bool g_cypher_regex_invalid = false;
+static thread_local char g_cypher_regex_invalid_pattern[CBM_SZ_128];
+
+static void cypher_note_invalid_regex(const char *pattern) {
+    if (g_cypher_regex_invalid) {
+        return;
+    }
+    g_cypher_regex_invalid = true;
+    char *buf = g_cypher_regex_invalid_pattern;
+    const size_t cap = sizeof(g_cypher_regex_invalid_pattern);
+    if (snprintf(buf, cap, "%s", pattern) >= (int)cap) {
+        /* Too long to echo whole: cut on a code point boundary and mark it. */
+        static const char ellipsis[] = "...";
+        buf[cap - sizeof(ellipsis)] = '\0';
+        int len = cbm_utf8_trim_partial(buf);
+        snprintf(buf + len, cap - (size_t)len, "%s", ellipsis);
+    }
+}
+
 /* Evaluate a comparison operator between actual and expected strings. */
 static bool eval_comparison_op(const char *op, const char *actual, const char *expected) {
     if (strcmp(op, "=") == 0) {
@@ -2511,6 +2540,8 @@ static bool eval_comparison_op(const char *op, const char *actual, const char *e
         if (comp_rc != 0) {
             if (comp_rc == CBM_REG_ETOOBIG) {
                 g_cypher_regex_refused = true;
+            } else {
+                cypher_note_invalid_regex(expected);
             }
             return false;
         }
@@ -6175,6 +6206,8 @@ int cbm_cypher_execute(cbm_store_t *store, const char *query, const char *projec
     g_cypher_depth_clamped = 0;
     g_cypher_trail_truncated = 0;
     g_cypher_regex_refused = false;
+    g_cypher_regex_invalid = false;
+    g_cypher_regex_invalid_pattern[0] = '\0';
     g_cypher_scan_error[0] = '\0';
     cypher_deadline_arm(); /* #601: start the wall-clock budget for this query */
     /* Non-positive means the ceiling, and nothing above the ceiling is ever
@@ -6258,7 +6291,7 @@ int cbm_cypher_execute(cbm_store_t *store, const char *query, const char *projec
     out->col_count = rb.col_count;
     out->rows = rb.rows;
     out->row_count = rb.row_count;
-    char wbuf[CBM_SZ_512] = "";
+    char wbuf[CBM_SZ_1K] = "";
     if (g_cypher_depth_clamped > 0 || g_cypher_trail_truncated) {
         if (g_cypher_depth_clamped > 0 && g_cypher_trail_truncated) {
             snprintf(wbuf, sizeof(wbuf),
@@ -6282,6 +6315,15 @@ int cbm_cypher_execute(cbm_store_t *store, const char *query, const char *projec
         snprintf(wbuf + used, sizeof(wbuf) - used,
                  "%sa =~ or property " CBM_REG_ETOOBIG_REASON " — the comparison matched nothing",
                  used ? "; " : "");
+    }
+    /* An `=~` pattern that did not compile: the rows answer a comparison that
+     * was false everywhere, so name the pattern (upstream #3022). */
+    if (g_cypher_regex_invalid) {
+        size_t used = strlen(wbuf);
+        snprintf(wbuf + used, sizeof(wbuf) - used,
+                 "%s=~ pattern '%s' is not a valid POSIX extended regular expression — the "
+                 "comparison evaluated to false on every row",
+                 used ? "; " : "", g_cypher_regex_invalid_pattern);
     }
     if (wbuf[0]) {
         out->warning = heap_strdup(wbuf);
