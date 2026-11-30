@@ -6957,6 +6957,97 @@ TEST(registry_receiver_chain_ignores_lowercase_root_issue1893) {
     PASS();
 }
 
+/* Issue #2121: unlike vm.load's lower-case value root above, C#'s built-in
+ * type keywords (int, string, bool, nint, ...) DO name a type and must get the
+ * same chain-consistency check an upper-case root gets. The check belongs to
+ * the CALLS entry point both resolvers share, for a C# file. */
+TEST(registry_receiver_chain_refuses_lowercase_type_keyword_issue2121) {
+    cbm_registry_t *reg = cbm_registry_new();
+    cbm_registry_add(reg, "TryParse", "tmp.Decoys.TsidNode.TryParse", "Method");
+
+    cbm_resolution_t r = cbm_registry_resolve_call_lang(reg, "int.TryParse", "tmp.Demo", NULL, NULL,
+                                                        0, CBM_LANG_CSHARP);
+    ASSERT_NULL(r.qualified_name);
+    /* C# 9 native-sized integers are keywords in receiver position too. */
+    r = cbm_registry_resolve_call_lang(reg, "nint.TryParse", "tmp.Demo", NULL, NULL, 0,
+                                       CBM_LANG_CSHARP);
+    ASSERT_NULL(r.qualified_name);
+
+    cbm_registry_free(reg);
+    PASS();
+}
+
+/* The true positive the new keyword check must not eat: the project really
+ * does define a type literally named "int" (or similar) and the chain shows
+ * it, so the match must still go through. Resolved as a C# call, so this
+ * exercises the keyword branch's ancestry walk, not the non-C# early return
+ * (which would pass through for the wrong reason). */
+TEST(registry_receiver_chain_keeps_type_keyword_when_chain_matches_issue2121) {
+    cbm_registry_t *reg = cbm_registry_new();
+    cbm_registry_add(reg, "TryParse", "tmp.int.TryParse", "Method");
+
+    cbm_resolution_t r = cbm_registry_resolve_call_lang(reg, "int.TryParse", "tmp.Demo", NULL, NULL,
+                                                        0, CBM_LANG_CSHARP);
+    ASSERT_STR_EQ(r.qualified_name, "tmp.int.TryParse");
+
+    cbm_registry_free(reg);
+    PASS();
+}
+
+/* The type-keyword branch above is a C#-only rule (closed list, gated on the
+ * calling file's language) and must not trade away recall in a language where
+ * the same spellings are ordinary identifiers. `object` and `string` are
+ * ordinary lower-case variable names in Python/Go; a variable named `object`
+ * calling a method (`object.TryParse`, shaped exactly like the refusal test
+ * above) must still resolve as a value root there: the negative control
+ * pinning the other side of the gate. */
+TEST(registry_receiver_chain_keyword_list_gated_to_csharp_issue2121) {
+    cbm_registry_t *reg = cbm_registry_new();
+    cbm_registry_add(reg, "TryParse", "tmp.Decoys.TsidNode.TryParse", "Method");
+
+    cbm_resolution_t r = cbm_registry_resolve_call_lang(reg, "object.TryParse", "tmp.Demo", NULL,
+                                                        NULL, 0, CBM_LANG_PYTHON);
+    ASSERT_STR_EQ(r.qualified_name, "tmp.Decoys.TsidNode.TryParse");
+    ASSERT_STR_EQ(r.strategy, "unique_name");
+
+    /* A Go call and the language-blind cbm_registry_resolve read a second
+     * keyword spelling as a value root as well. */
+    cbm_registry_t *reg2 = cbm_registry_new();
+    cbm_registry_add(reg2, "Join", "tmp.Decoys.Joiner.Join", "Method");
+    cbm_resolution_t r2 =
+        cbm_registry_resolve_call_lang(reg2, "string.Join", "tmp.Demo", NULL, NULL, 0, CBM_LANG_GO);
+    ASSERT_STR_EQ(r2.qualified_name, "tmp.Decoys.Joiner.Join");
+    ASSERT_STR_EQ(r2.strategy, "unique_name");
+    r2 = cbm_registry_resolve(reg2, "string.Join", "tmp.Demo", NULL, NULL, 0);
+    ASSERT_STR_EQ(r2.qualified_name, "tmp.Decoys.Joiner.Join");
+    ASSERT_STR_EQ(r2.strategy, "unique_name");
+
+    cbm_registry_free(reg);
+    cbm_registry_free(reg2);
+    PASS();
+}
+
+/* `dynamic` is a contextual keyword in C#, not a reserved type keyword like
+ * `int`: in receiver position (`dynamic.Invoke(...)`) it is a variable that
+ * happens to be called `dynamic`, whose type the chain does not show. In a C#
+ * file it must stay an ordinary lower-case value root, like vm.load above, so
+ * the call still binds: the control that keeps the keyword list closed to
+ * words that can only name a type. */
+TEST(registry_receiver_chain_csharp_dynamic_variable_still_binds_issue2121) {
+    cbm_registry_t *reg = cbm_registry_new();
+    cbm_registry_add(reg, "Invoke", "tmp.Handlers.Handler.Invoke", "Method");
+
+    cbm_resolution_t r = cbm_registry_resolve_call_lang(reg, "dynamic.Invoke", "tmp.Demo", NULL,
+                                                        NULL, 0, CBM_LANG_CSHARP);
+    ASSERT_STR_EQ(r.qualified_name, "tmp.Handlers.Handler.Invoke");
+    ASSERT_STR_EQ(r.strategy, "unique_name");
+
+    cbm_registry_free(reg);
+    PASS();
+}
+
+/* An unqualified callee has no chain at all and must pass through unchanged. */
+
 /* An unqualified callee has no chain at all and must pass through unchanged. */
 TEST(registry_receiver_chain_ignores_bare_name_issue1893) {
     cbm_registry_t *reg = cbm_registry_new();
@@ -11916,6 +12007,108 @@ static int jgen_calls(cbm_store_t *s, int64_t source_id, int64_t target_id,
         cbm_store_free_edges(edges, ec);
     }
     return n;
+}
+
+/* #2121, the issue's own two files: C# spells its built-in types as lower-case
+ * keywords, so `int.TryParse(...)` calls the BCL, never the project's only
+ * TryParse. The LSP's answer (System.Int32.TryParse) has no graph node, so the
+ * call falls through to the registry, whose receiver chain check used to skip
+ * every lower-case root. Both resolvers must refuse the name guess (also for
+ * the C# 9 `nint`), and a real call to the project type must still bind.
+ * Fork: upstream drives the parallel resolver through test_parallel.c harness
+ * helpers this fork lacks; a padded full pipeline run reaches the same path. */
+static int csharp_keyword_receiver_case(bool parallel) {
+    static const char decoys_src[] = "namespace Contoso.App;\n"
+                                     "\n"
+                                     "public class TsidNode\n"
+                                     "{\n"
+                                     "    public static bool TryParse(string text, out TsidNode n)\n"
+                                     "    {\n"
+                                     "        n = null;\n"
+                                     "        return false;\n"
+                                     "    }\n"
+                                     "}\n";
+    static const char demo_src[] = "using Microsoft.Extensions.Options;\n"
+                                   "\n"
+                                   "namespace Contoso.App;\n"
+                                   "\n"
+                                   "public class Demo\n"
+                                   "{\n"
+                                   "    public string M(string input)\n"
+                                   "    {\n"
+                                   "        _ = int.TryParse(input, out _);\n"
+                                   "        _ = nint.TryParse(input, out _);\n"
+                                   "        return input;\n"
+                                   "    }\n"
+                                   "\n"
+                                   "    public string Control(string input)\n"
+                                   "    {\n"
+                                   "        _ = TsidNode.TryParse(input, out _);\n"
+                                   "        return input;\n"
+                                   "    }\n"
+                                   "}\n";
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_cs_2121_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return -1;
+    }
+    write_temp_file(tmp, "src/Decoys.cs", decoys_src);
+    write_temp_file(tmp, "src/Demo.cs", demo_src);
+    if (parallel) {
+        for (int i = 0; i < 52; i++) {
+            char name[64];
+            char body[128];
+            snprintf(name, sizeof(name), "pad/Filler%d.cs", i);
+            snprintf(body, sizeof(body), "namespace Pad;\nclass Filler%d { int F() { return %d; } }\n",
+                     i, i);
+            write_temp_file(tmp, name, body);
+        }
+    }
+    const char *old_workers = getenv("CBM_WORKERS");
+    std::string saved = old_workers ? old_workers : "";
+    bool had = old_workers != NULL;
+    if (parallel) {
+        cbm_setenv("CBM_WORKERS", "4", 1);
+    }
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/cs2121.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    int rc = p ? cbm_pipeline_run(p) : -1;
+    if (parallel) {
+        if (had) {
+            cbm_setenv("CBM_WORKERS", saved.c_str(), 1);
+        } else {
+            cbm_unsetenv("CBM_WORKERS");
+        }
+    }
+    int result = -1;
+    cbm_store_t *s = rc == 0 ? cbm_store_open_path(db_path) : NULL;
+    if (s) {
+        const char *project = cbm_pipeline_project_name(p);
+        int guess = java_calls_into(s, project, "M", NULL, "TryParse", "TsidNode.TryParse");
+        int control = java_calls_into(s, project, "Control", NULL, "TryParse", "TsidNode.TryParse");
+        if (guess != 0 || control != 1) {
+            printf("  #2121 %s: keyword guesses=%d control=%d\n",
+                   parallel ? "parallel" : "sequential", guess, control);
+        }
+        result = guess == 0 && control == 1 ? 0 : 1;
+        cbm_store_close(s);
+    }
+    if (p) {
+        cbm_pipeline_free(p);
+    }
+    th_rmtree(tmp);
+    return result;
+}
+
+TEST(pipeline_csharp_keyword_receiver_no_name_guess_issue2121) {
+    ASSERT_EQ(csharp_keyword_receiver_case(false), 0);
+    PASS();
+}
+
+TEST(pipeline_csharp_keyword_receiver_no_name_guess_issue2121_parallel) {
+    ASSERT_EQ(csharp_keyword_receiver_case(true), 0);
+    PASS();
 }
 
 /* Edges of `type` into `target_id`. */
@@ -18355,6 +18548,10 @@ SUITE(pipeline) {
     RUN_TEST(registry_receiver_chain_still_refuses_foreign_root_with_ancestry_rule);
     RUN_TEST(pipeline_header_include_target_is_independent_of_registration_order);
     RUN_TEST(registry_receiver_chain_ignores_lowercase_root_issue1893);
+    RUN_TEST(registry_receiver_chain_refuses_lowercase_type_keyword_issue2121);
+    RUN_TEST(registry_receiver_chain_keeps_type_keyword_when_chain_matches_issue2121);
+    RUN_TEST(registry_receiver_chain_keyword_list_gated_to_csharp_issue2121);
+    RUN_TEST(registry_receiver_chain_csharp_dynamic_variable_still_binds_issue2121);
     RUN_TEST(registry_receiver_chain_ignores_bare_name_issue1893);
     RUN_TEST(http_route_literal_guard_rejects_regex_replacement_operands);
     RUN_TEST(http_route_literal_guard_rejects_comments_keeps_wildcard);
@@ -18483,6 +18680,8 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_rust_grouped_import_resolves_assoc_call_issue2922_parallel);
     RUN_TEST(pipeline_php_receiver_suppresses_weak_method_edge);
     RUN_TEST(pipeline_php_receiver_parallel_suppresses_weak_method_edge);
+    RUN_TEST(pipeline_csharp_keyword_receiver_no_name_guess_issue2121);
+    RUN_TEST(pipeline_csharp_keyword_receiver_no_name_guess_issue2121_parallel);
     RUN_TEST(pipeline_java_record_accessor_binds_the_record);
     RUN_TEST(pipeline_java_record_accessor_binds_the_record_parallel);
     RUN_TEST(pipeline_java_static_import_does_not_call_field);
