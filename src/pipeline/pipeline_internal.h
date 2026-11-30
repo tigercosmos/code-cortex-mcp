@@ -99,8 +99,10 @@ bool cbm_stem_marks_set_changed(const char *project, const cbm_file_info_t *file
 
 /* Per-worker manifest collection entry. */
 typedef struct {
-    char *pkg_name;  /* heap: "@myorg/pkg", "github.com/foo/bar" */
-    char *entry_rel; /* heap: "packages/pkg/src/index" (no extension) */
+    char *pkg_name;   /* heap: "@myorg/pkg", "github.com/foo/bar" */
+    char *entry_rel;  /* heap: "packages/pkg/src/index" (no extension) */
+    char *source_rel; /* heap: the manifest file that yielded this entry; NULL if hand-built */
+    int source_seq;   /* position among that manifest's entries, in the parser's order */
 } cbm_pkg_entry_t;
 
 /* Growable array of package entries (per-worker, no thread contention). */
