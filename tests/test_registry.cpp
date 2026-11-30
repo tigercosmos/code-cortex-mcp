@@ -342,6 +342,27 @@ TEST(registry_test_caller_keeps_penalty_outside_its_scope) {
     PASS();
 }
 
+/* A test caller ranks only candidates of its own language when one is
+ * present: a Tcl test's `s` means tests/test_helper.tcl, not a C Field `s`
+ * (production, so outside the test scope it would outrank the helper and
+ * then be dropped as a cross-language guess). Production callers keep the
+ * language-blind ranking. */
+TEST(registry_test_caller_ranks_its_own_language) {
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add_lang_in_module(r, "s", "proj.src.stats.stat_t.s", "Field", CBM_LANG_C, 0,
+                                    false);
+    cbm_registry_add_lang_in_module(r, "s", "proj.tests.test_helper.s", "Function",
+                                    CBM_LANG_TCL, 0, true);
+    cbm_resolution_t res = cbm_registry_resolve_call_scoped(
+        r, "s", "proj.tests.unit.acl", NULL, NULL, 0, CBM_LANG_TCL, NULL, "proj.tests.unit");
+    ASSERT_STR_EQ(res.qualified_name, "proj.tests.test_helper.s");
+    res = cbm_registry_resolve_call_scoped(r, "s", "proj.tests.unit.acl", NULL, NULL, 0,
+                                           CBM_LANG_TCL, NULL, NULL);
+    ASSERT_STR_EQ(res.qualified_name, "proj.src.stats.stat_t.s");
+    cbm_registry_free(r);
+    PASS();
+}
+
 /* C++: an explicit namespace qualifier restricts the candidates when some
  * candidate spells it, and `std::` binds no project candidate that does not
  * (fmt: `std::move` -> test/mock-allocator.h allocator_ref.move,
@@ -2825,6 +2846,7 @@ SUITE(registry) {
     RUN_TEST(registry_test_caller_ranks_test_candidates_like_real_code);
     RUN_TEST(registry_test_caller_keeps_penalty_outside_its_scope);
     RUN_TEST(registry_cpp_namespace_qualifier_restricts_candidates);
+    RUN_TEST(registry_test_caller_ranks_its_own_language);
     RUN_TEST(registry_label_of);
     RUN_TEST(registry_find_by_name);
     RUN_TEST(registry_no_duplicates);

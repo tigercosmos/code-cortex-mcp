@@ -713,16 +713,19 @@ static void registry_visitor(const cbm_gbuf_node_t *node, void *userdata) {
         cbm_registry_add_qn_only(r, node->qualified_name, node->label);
         return;
     }
-    /* The language matters to a C# reference-assembly stub (a `.ref.` QN) and
-     * to a Python def's function-local detection (#1548), so only those pay
-     * for the filename lookup. */
+    /* The registry records each entry's language: a C# reference-assembly
+     * stub (a `.ref.` QN) and a Python def's function-local detection (#1548)
+     * depend on it, and a test caller's ranking skips other languages. A
+     * `.ref.` QN takes its language from the file name. */
     CBMLanguage file_lang = incr_node_language(seed, node);
     CBMLanguage lang = CBM_LANG_COUNT;
     if (node->qualified_name && strstr(node->qualified_name, ".ref.") && node->file_path) {
         const char *slash = strrchr(node->file_path, '/');
         lang = cbm_language_for_filename(slash ? slash + 1 : node->file_path);
-    } else if (file_lang == CBM_LANG_PYTHON) {
-        lang = CBM_LANG_PYTHON;
+    } else {
+        /* Every entry carries its file's language, as the full index
+         * registers it (the registry ranks a test caller's candidates by it). */
+        lang = file_lang;
     }
     /* Same per-file bound as the full index (pass_definitions.cpp). Nodes load
      * in id order and a file's defs are inserted parent first, so the enclosing

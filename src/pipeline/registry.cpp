@@ -85,6 +85,13 @@ struct cbm_registry {
      * strdup per registered definition (~8.5M strdups on the kernel). */
     char *label_pool[64];
     int label_pool_n;
+    /* The exact map's VALUES: one block per (label, language) pair actually
+     * registered, NULL until used. A block is the language byte followed by
+     * the label string, and the map stores block + 1, so the value still
+     * reads as the label (cbm_registry_label_of) and registry_entry_lang
+     * reads the byte before it -- an entry's language costs no memory per
+     * entry. */
+    char *label_lang[64][CBM_LANG_COUNT + 1];
     /* exact: qualifiedName → label string (heap-owned copies) */
     CBMHashTable *exact;
 
@@ -196,6 +203,21 @@ static bool registry_qn_is_test(const cbm_registry_t *r, const char *qn) {
     return r && r->test_qns && cbm_ht_get(r->test_qns, qn) != NULL;
 }
 
+/* The language an entry was registered with (CBM_LANG_COUNT: unknown). */
+static CBMLanguage registry_entry_lang(const cbm_registry_t *r, const char *qn) {
+    const char *label = r ? (const char *)cbm_ht_get(r->exact, qn) : NULL;
+    return label ? (CBMLanguage)(unsigned char)label[-1] : CBM_LANG_COUNT;
+}
+
+/* A reference from test or test-double code: its test scope QN
+ * (cbm_pipeline_caller_test_scope) and its file's language. */
+typedef struct {
+    const char *scope;
+    CBMLanguage lang;
+} test_caller_t;
+
+static bool same_language_family(CBMLanguage a, CBMLanguage b, bool c_cpp_is_one_family);
+
 /* Score a candidate for tiebreaking. Higher = better.
  * Layer 1: Non-test code preferred over test code (+1000)
  * Layer 2: Namespace proximity via common prefix length (+plen)
@@ -218,10 +240,10 @@ static bool candidate_in_test_scope(const char *candidate_qn, const char *scope)
 }
 
 static int candidate_score(const cbm_registry_t *r, const char *candidate_qn, const char *module_qn,
-                           const char *caller_test) {
+                           const test_caller_t *caller_test) {
     int score = 0;
     if (!registry_qn_is_test(r, candidate_qn) ||
-        (caller_test && candidate_in_test_scope(candidate_qn, caller_test))) {
+        (caller_test && candidate_in_test_scope(candidate_qn, caller_test->scope))) {
         score += REG_TEST_PENALTY;
     }
     score += common_prefix_len(candidate_qn, module_qn);
@@ -356,12 +378,32 @@ static bool candidate_outranks_on_tie(const cbm_registry_t *r, const char *candi
  * candidate_score. */
 static const char *best_by_import_distance(const cbm_registry_t *r, const char **candidates,
                                            int count, const char *module_qn,
-                                           const char *caller_test) {
+                                           const test_caller_t *caller_test) {
     const char *best = NULL;
     int best_score = CBM_NOT_FOUND;
     int best_rank = REG_RANK_UNKNOWN;
     bool best_rank_known = false;
+    /* A test caller does not rank candidates of another language when one of
+     * its own is present: they would only be vetoed after resolution
+     * (cbm_suppress_cross_language_suffix_match), and as test-penalty-free
+     * production code they outranked the test helpers the call means (redis:
+     * a Tcl test's `r` / `s` / `fail` lost tests/test_helper.tcl to C struct
+     * Fields named r and s). */
+    bool skip_foreign = false;
+    if (caller_test && caller_test->lang < CBM_LANG_COUNT) {
+        for (int i = 0; i < count && !skip_foreign; i++) {
+            CBMLanguage cl = registry_entry_lang(r, candidates[i]);
+            skip_foreign =
+                cl == CBM_LANG_COUNT || same_language_family(caller_test->lang, cl, true);
+        }
+    }
     for (int i = 0; i < count; i++) {
+        if (skip_foreign) {
+            CBMLanguage cl = registry_entry_lang(r, candidates[i]);
+            if (cl != CBM_LANG_COUNT && !same_language_family(caller_test->lang, cl, true)) {
+                continue;
+            }
+        }
         int score = candidate_score(r, candidates[i], module_qn, caller_test);
         /* Score ties break on the candidates themselves (kind, C# stub, then
          * lexicographic QN), not array position — the candidate array order
@@ -1342,6 +1384,9 @@ void cbm_registry_free(cbm_registry_t *r) {
     cbm_ht_free(r->exact);
     for (int i = 0; i < r->label_pool_n; i++) {
         free(r->label_pool[i]);
+        for (int j = 0; j <= (int)CBM_LANG_COUNT; j++) {
+            free(r->label_lang[i][j]);
+        }
     }
     free(r);
 }
@@ -1389,28 +1434,42 @@ void cbm_registry_add(cbm_registry_t *r, const char *name, const char *qualified
  * is the caller's business (cbm_registry_add_lang_in_module adds it; the
  * qualified-name-only registration and a Python function-local do not). */
 static const char *registry_add_exact(cbm_registry_t *r, const char *qualified_name,
-                                      const char *label) {
+                                      const char *label, CBMLanguage lang) {
     /* Check for duplicate */
     if (cbm_ht_get(r->exact, qualified_name)) {
         return NULL;
     }
 
-    /* Intern the label (bounded set; linear scan is fine at this size). */
-    const char *interned = NULL;
+    /* Intern the label (bounded set; linear scan is fine at this size), then
+     * its (label, language) block. */
+    int li = -1;
     for (int i = 0; i < r->label_pool_n; i++) {
         if (strcmp(r->label_pool[i], label) == 0) {
-            interned = r->label_pool[i];
+            li = i;
             break;
         }
     }
-    if (!interned && r->label_pool_n < (int)(sizeof(r->label_pool) / sizeof(r->label_pool[0]))) {
+    if (li < 0 && r->label_pool_n < (int)(sizeof(r->label_pool) / sizeof(r->label_pool[0]))) {
         r->label_pool[r->label_pool_n] = strdup(label);
-        interned = r->label_pool[r->label_pool_n];
-        r->label_pool_n++;
+        if (r->label_pool[r->label_pool_n]) {
+            li = r->label_pool_n++;
+        }
     }
-    if (!interned) {
+    if (li < 0) {
         return NULL; /* pool exhausted (cannot happen with sane label sets) */
     }
+    int lj = lang >= 0 && lang < CBM_LANG_COUNT ? (int)lang : (int)CBM_LANG_COUNT;
+    if (!r->label_lang[li][lj]) {
+        size_t n = strlen(label);
+        char *block = (char *)malloc(n + 2);
+        if (!block) {
+            return NULL;
+        }
+        block[0] = (char)(unsigned char)lj;
+        memcpy(block + 1, label, n + 1);
+        r->label_lang[li][lj] = block;
+    }
+    const char *interned = r->label_lang[li][lj] + 1;
 
     /* Store in exact map: QN → interned label. The key is the registry's ONE
      * owned copy of the QN; by_name borrows it (same lifetime) instead of a
@@ -1455,7 +1514,7 @@ void cbm_registry_add_lang_in_module(cbm_registry_t *r, const char *name,
 
     bool exact_only = lang == CBM_LANG_PYTHON &&
                       cbm_registry_qn_is_function_local(r, qualified_name, module_prefix_len);
-    const char *owned_qn = registry_add_exact(r, qualified_name, label);
+    const char *owned_qn = registry_add_exact(r, qualified_name, label, lang);
     if (!owned_qn || exact_only) {
         return; /* duplicate / no memory, or a Python function-local: exact only */
     }
@@ -1503,7 +1562,7 @@ void cbm_registry_add_qn_only(cbm_registry_t *r, const char *qualified_name, con
     if (!r || !qualified_name || !label) {
         return;
     }
-    (void)registry_add_exact(r, qualified_name, label);
+    (void)registry_add_exact(r, qualified_name, label, CBM_LANG_COUNT);
 }
 
 bool cbm_def_generated(const CBMDefinition *def) {
@@ -1753,7 +1812,8 @@ static cbm_resolution_t resolve_same_module(const cbm_registry_t *r, const char 
 /* Strategy 4: multiple candidates with import filtering. */
 static cbm_resolution_t resolve_multi_with_imports(const cbm_registry_t *r, const qn_array_t *arr,
                                                    const char *module_qn, const char **import_vals,
-                                                   int import_count, const char *caller_test) {
+                                                   int import_count,
+                                                   const test_caller_t *caller_test) {
     const char *filtered[CBM_SZ_256];
     int fcount = 0;
     for (int i = 0; i < arr->count && fcount < CBM_SZ_256; i++) {
@@ -2690,7 +2750,7 @@ static void candidates_without_members(const cbm_registry_t *r, const qn_array_t
 static cbm_resolution_t resolve_name_lookup(const cbm_registry_t *r, const char *callee_name,
                                             const char *module_qn, const char **import_vals,
                                             int import_count, bool skip_members, CBMLanguage lang,
-                                            const char *caller_test) {
+                                            const test_caller_t *caller_test) {
     gate_scope_t gate = gate_scope(lang);
     const char *lookup = simple_name(callee_name);
     qn_array_t *arr = (qn_array_t *)cbm_ht_get(r->by_name, lookup);
@@ -2785,7 +2845,7 @@ static cbm_resolution_t registry_resolve_chain(const cbm_registry_t *r, const ch
                                                const char *module_qn, const char **import_map_keys,
                                                const char **import_map_vals, int import_map_count,
                                                size_t scope_len, bool skip_members,
-                                               CBMLanguage lang, const char *caller_test) {
+                                               CBMLanguage lang, const test_caller_t *caller_test) {
     /* Split callee at the first path separator: "pkg.Func" → prefix="pkg",
      * suffix="Func".  Rust/C++ use "::" rather than ".", so honor whichever
      * separator appears first ("lib::square" → prefix="lib", suffix="square").
@@ -2836,7 +2896,8 @@ static cbm_resolution_t registry_resolve_scoped(const cbm_registry_t *r, const c
                                                 const char *module_qn, const char **import_map_keys,
                                                 const char **import_map_vals, int import_map_count,
                                                 size_t scope_len, bool skip_members,
-                                                CBMLanguage call_lang, const char *caller_test) {
+                                                CBMLanguage call_lang,
+                                                const test_caller_t *caller_test) {
     if (!r || !callee_name) {
         return empty_result();
     }
@@ -2929,15 +2990,17 @@ cbm_resolution_t cbm_registry_resolve_ref(const cbm_registry_t *r, const char *r
                                           const char *module_qn, const char **import_map_keys,
                                           const char **import_map_vals, int import_map_count,
                                           CBMLanguage lang, const char *caller_test) {
+    test_caller_t tc = {caller_test, lang};
     return registry_resolve_scoped(r, ref_name, module_qn, import_map_keys, import_map_vals,
                                    import_map_count, lang_scope_len(module_qn, lang), false,
-                                   CBM_LANG_COUNT, caller_test);
+                                   CBM_LANG_COUNT, caller_test ? &tc : NULL);
 }
 
 static cbm_resolution_t resolve_call_lang(const cbm_registry_t *r, const char *callee_name,
                                           const char *module_qn, const char **import_map_keys,
                                           const char **import_map_vals, int import_map_count,
                                           CBMLanguage lang, const char *caller_test) {
+    test_caller_t tc = {caller_test, lang};
     /* A bare C call never names a member: a struct member is reached through
      * its object (cbm_call_onto_field_policy refuses every Field it lands on)
      * and C has no methods. So its Field and Method namesakes do not compete
@@ -2946,7 +3009,7 @@ static cbm_resolution_t resolve_call_lang(const cbm_registry_t *r, const char *c
                         !strstr(callee_name, "->");
     return registry_resolve_scoped(r, callee_name, module_qn, import_map_keys, import_map_vals,
                                    import_map_count, lang_scope_len(module_qn, lang), skip_members,
-                                   lang, caller_test);
+                                   lang, caller_test ? &tc : NULL);
 }
 
 cbm_resolution_t cbm_registry_resolve_call_lang(const cbm_registry_t *r, const char *callee_name,

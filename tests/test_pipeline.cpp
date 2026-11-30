@@ -12708,7 +12708,10 @@ TEST(pipeline_unresolved_route_verb_call_is_no_self_call) {
  * B: a test caller waives the test penalty only inside its own test scope:
  * tests/admin_inlines binds QuerySet.filter, not tests/custom_managers'
  * BaseCustomManager.filter (django: ~95 test -> production edges moved), and
- * a C++ `std::move` never binds a test helper's `move` (fmt: 67). */
+ * a C++ `std::move` never binds a test helper's `move` (fmt: 67). A test
+ * caller ranks only its own language's candidates: redis' Tcl tests bind
+ * tests/test_helper.tcl's `s`, not a C struct Field `s` that the
+ * cross-language guard would then drop. */
 static const char INCL_STATUS_H[] = "include/kv/status.h";
 static const char INCL_BUILDER_H[] = "other/builder.h";
 static const char INCL_CALLER_PATH[] = "db/db_impl.cc";
@@ -12726,6 +12729,10 @@ static const char NS_CALLER_PATH[] = "test/format-test.cc";
 static const char NS_CALLER[] = "#include \"mock-allocator.h\"\n\n"
                                 "int run(int v) { int w = std::move(v); return w; }\n";
 static const char NS_MOCK[] = "test/mock-allocator.h";
+static const char TCL_HELPER[] = "tests/test_helper.tcl";
+static const char TCL_FIELD_C[] = "src/stats.c";
+static const char TCL_CALLER_PATH[] = "tests/unit/acl.tcl";
+static const char TCL_CALLER[] = "proc check_acl {} {\n    s used_memory\n}\n";
 
 static void group_c_fix_fixture(const char *tmp) {
     write_temp_file(tmp, INCL_STATUS_H,
@@ -12750,6 +12757,10 @@ static void group_c_fix_fixture(const char *tmp) {
                     "#pragma once\nstruct allocator_ref {\n"
                     "  int move(int v) { return v; }\n};\n");
     write_temp_file(tmp, NS_CALLER_PATH, NS_CALLER);
+    write_temp_file(tmp, TCL_HELPER, "proc s {field} {\n    return 1\n}\n");
+    write_temp_file(tmp, TCL_FIELD_C,
+                    "struct stat_t { int s; };\nint use(struct stat_t *p) { return p->s; }\n");
+    write_temp_file(tmp, TCL_CALLER_PATH, TCL_CALLER);
 }
 
 TEST(pipeline_group_c_bisect_fixes_full_incremental_parallel) {
@@ -12767,6 +12778,7 @@ TEST(pipeline_group_c_bisect_fixes_full_incremental_parallel) {
         {"test_inline", "filter", TSCOPE_QUERY, TSCOPE_MANAGER, TSCOPE_CALLER_PATH,
          TSCOPE_CALLER, 1},
         {"run", "move", NS_MOCK, INCL_BUILDER_H, NS_CALLER_PATH, NS_CALLER, 0},
+        {"check_acl", "s", TCL_HELPER, TCL_FIELD_C, TCL_CALLER_PATH, TCL_CALLER, 1},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         char tmp[256];
