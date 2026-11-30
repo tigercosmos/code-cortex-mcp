@@ -86,6 +86,7 @@ enum {
 #include "discover/discover.h" /* cbm_discover_count_bounded: auto_index admission (#713) */
 #include "helpers.h"           /* cbm_kind_in_set_free_cache: auto-index thread teardown */
 #include "foundation/mem.h"
+#include "foundation/dyn_array.h"
 #include "foundation/diagnostics.h"
 #include "foundation/platform.h"
 #include "foundation/compat.h"
@@ -550,7 +551,9 @@ static const tool_def_t TOOLS[] = {
      "scope trace to a specific parameter name\"},\"edge_types\":{\"type\":\"array\",\"items\":{"
      "\"type\":\"string\"}},\"risk_labels\":{\"type\":\"boolean\",\"default\":false,"
      "\"description\":\"Add risk classification (CRITICAL/HIGH/MEDIUM/LOW) based on hop distance"
-     "\"},\"include_tests\":{\"type\":\"boolean\",\"default\":false,"
+     "\"},\"include_overrides\":{\"type\":\"boolean\",\"default\":false,"
+     "\"description\":\"Outbound: list overrides of dispatched callees as possible_callees.\""
+     "},\"include_tests\":{\"type\":\"boolean\",\"default\":false,"
      "\"description\":\"Include test files in results. When false (default), test files are "
      "filtered out. When true, test nodes are included with is_test=true marker."
      "\"},\"min_confidence\":{\"type\":\"number\",\"default\":0,"
@@ -5402,25 +5405,36 @@ static const char *bfs_edge_args_for_hop(cbm_traverse_result_t *tr, int64_t hop_
     return NULL;
 }
 
+/* Whether visited row i is emitted: the include_tests and min_confidence
+ * filters (the root is always kept). Shared with possible_callees, which
+ * lists implementations for the emitted rows only. */
+static bool bfs_row_kept(const cbm_traverse_result_t *tr, int i, bool include_tests,
+                         double min_confidence) {
+    if (!include_tests && is_test_file(tr->visited[i].node.file_path)) {
+        return false;
+    }
+    /* Confidence filter: keep the root always; otherwise require at
+     * least one connecting edge with confidence >= threshold. */
+    if (min_confidence > 0.0) {
+        const char *root_name = tr->root.name;
+        const char *nname = tr->visited[i].node.name;
+        bool is_root = (root_name && nname && strcmp(nname, root_name) == 0);
+        if (!is_root && !node_has_strong_edge(tr, nname, min_confidence)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static yyjson_mut_val *bfs_to_json_array(yyjson_mut_doc *doc, cbm_traverse_result_t *tr,
                                          bool risk_labels, bool include_tests,
                                          double min_confidence, bool data_flow) {
     yyjson_mut_val *arr = yyjson_mut_arr(doc);
-    const char *root_name = tr->root.name;
     for (int i = 0; i < tr->visited_count; i++) {
         const char *fp = tr->visited[i].node.file_path;
         bool test = is_test_file(fp);
-        if (!include_tests && test) {
+        if (!bfs_row_kept(tr, i, include_tests, min_confidence)) {
             continue;
-        }
-        /* Confidence filter: keep the root always; otherwise require at
-         * least one connecting edge with confidence >= threshold. */
-        if (min_confidence > 0.0) {
-            const char *nname = tr->visited[i].node.name;
-            bool is_root = (root_name && nname && strcmp(nname, root_name) == 0);
-            if (!is_root && !node_has_strong_edge(tr, nname, min_confidence)) {
-                continue;
-            }
         }
         yyjson_mut_val *item = yyjson_mut_obj(doc);
         yyjson_mut_obj_add_str(doc, item, "name",
@@ -5916,6 +5930,271 @@ static int bfs_union_same_name(cbm_store_t *store, const cbm_node_t *nodes, int 
         cbm_store_traverse_free(&tr); /* frees only the un-moved (root + dup) fields */
     }
     return CBM_STORE_OK;
+}
+
+/* include_overrides (upstream #1271): the possible runtime callees of the
+ * outbound rows the reply emits. A callee row is a contract when an
+ * implementation overrides it. pass_semantic links each override to its
+ * nearest declaring ancestor only, so the walk follows inbound OVERRIDE edges
+ * transitively -- one store query per node reached, with a visited set -- and
+ * lists C.m for a call to A.m when C : B : A. Only callables are contracts or
+ * implementations. Nothing is written; the declared CALLS rows stay what they
+ * are. TRACE_OVERRIDE_WALK_CAP bounds the nodes one reply may reach, and
+ * hitting it is reported, never silent. */
+enum { TRACE_OVERRIDE_WALK_CAP = MCP_BFS_LIMIT_MAX };
+
+typedef struct {
+    int contract;    /* index of the contract row in the outbound traversal */
+    cbm_node_t impl; /* owned strings, released by trace_possibles_free */
+} trace_possible_t;
+
+typedef CBM_DYN_ARRAY(int64_t) trace_id_array_t;
+
+typedef struct {
+    CBM_DYN_ARRAY(trace_possible_t) items;
+    bool truncated; /* TRACE_OVERRIDE_WALK_CAP stopped the walk */
+    bool failed;    /* a store lookup failed; the list may be incomplete */
+} trace_possibles_t;
+
+static bool trace_label_is_callable(const char *label) {
+    return label && (strcmp(label, "Function") == 0 || strcmp(label, "Method") == 0);
+}
+
+static bool trace_id_seen(const trace_id_array_t *ids, int64_t id) {
+    for (int i = 0; i < ids->count; i++) {
+        if (ids->items[i] == id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static const char *trace_node_qn(const cbm_node_t *n) {
+    return n->qualified_name ? n->qualified_name : (n->name ? n->name : "");
+}
+
+/* Contract row order (the reply's own order), then implementation QN. */
+static int trace_possible_cmp(const void *pa, const void *pb) {
+    const auto *a = static_cast<const trace_possible_t *>(pa);
+    const auto *b = static_cast<const trace_possible_t *>(pb);
+    if (a->contract != b->contract) {
+        return a->contract < b->contract ? -1 : 1;
+    }
+    int c = strcmp(trace_node_qn(&a->impl), trace_node_qn(&b->impl));
+    if (c != 0) {
+        return c;
+    }
+    return (a->impl.id > b->impl.id) - (a->impl.id < b->impl.id);
+}
+
+static void trace_possibles_free(trace_possibles_t *p) {
+    for (int i = 0; i < p->items.count; i++) {
+        free_node_contents(&p->items.items[i].impl);
+    }
+    cbm_da_free(&p->items);
+}
+
+/* One reached node: recorded in `seen`; a callable is walked further and,
+ * unless it lives in a test file the trace hides, listed. */
+static void trace_possibles_visit(cbm_store_t *store, int contract, int64_t id, bool include_tests,
+                                  trace_id_array_t *seen, trace_id_array_t *frontier,
+                                  trace_possibles_t *out) {
+    cbm_da_push(seen, id);
+    cbm_node_t impl = {};
+    if (cbm_store_find_node_by_id(store, id, &impl) != CBM_STORE_OK) {
+        free_node_contents(&impl);
+        out->failed = true;
+        return;
+    }
+    if (!trace_label_is_callable(impl.label)) {
+        free_node_contents(&impl);
+        return;
+    }
+    cbm_da_push(frontier, id);
+    if (include_tests || !is_test_file(impl.file_path)) {
+        trace_possible_t item = {contract, impl};
+        int before = out->items.count;
+        cbm_da_push(&out->items, item);
+        if (out->items.count == before) { /* allocation failed: not listed */
+            free_node_contents(&impl);
+            out->failed = true;
+        }
+    } else {
+        free_node_contents(&impl);
+    }
+}
+
+/* Whether a traced call can run an override of its declared target: it goes
+ * through an instance receiver (`self.m`, `obj.m`, `p->m`, `$this->m`). A bare
+ * call (a function, or a constructor that runs its own class), any `::` path
+ * (`Cls::m`, and C++ `obj.Base::m`, which names its target), a type or
+ * constructed-object root (`Cls.m`, `Factory().m`, `new X().m`), and a
+ * super/base call (bound to the parent) run the declared target itself.
+ * Callee text the edge does not carry counts as dispatching: the list says
+ * "possible". Fork: `->` is a member separator like `.`. */
+static bool trace_call_dispatches(const char *props_json) {
+    yyjson_doc *doc = props_json ? yyjson_read(props_json, strlen(props_json), 0) : nullptr;
+    const char *callee =
+        doc ? yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(doc), "callee")) : nullptr;
+    bool dispatches = true;
+    if (callee && callee[0]) {
+        bool member = false;
+        int depth = 0;
+        for (const char *c = callee; *c && !member; c++) {
+            if (*c == '-' && c[1] == '>' && depth == 0) {
+                member = true;
+            } else if (*c == '(' || *c == '[' || *c == '<') {
+                depth++;
+            } else if ((*c == ')' || *c == ']' || *c == '>') && depth > 0) {
+                depth--;
+            } else if (*c == '.' && depth == 0) {
+                member = true;
+            }
+        }
+        const char *root = callee;
+        while (*root == '$') {
+            root++;
+        }
+        size_t root_len = 0;
+        while (root[root_len] && root[root_len] != '.' && root[root_len] != '(' &&
+               root[root_len] != '[' && root[root_len] != '<' &&
+               !(root[root_len] == '-' && root[root_len + 1] == '>')) {
+            root_len++;
+        }
+        bool super_root = (root_len == SLEN("super") && strncmp(root, "super", root_len) == 0) ||
+                          (root_len == SLEN("base") && strncmp(root, "base", root_len) == 0);
+        dispatches = member && !strstr(callee, "::") && strncmp(root, "new ", SLEN("new ")) != 0 &&
+                     !super_root && !(root[0] >= 'A' && root[0] <= 'Z');
+    }
+    if (doc) {
+        yyjson_doc_free(doc);
+    }
+    return dispatches;
+}
+
+static int trace_id_cmp(const void *pa, const void *pb) {
+    int64_t a = *static_cast<const int64_t *>(pa);
+    int64_t b = *static_cast<const int64_t *>(pb);
+    return (a > b) - (a < b);
+}
+
+static bool trace_ids_contain(const trace_id_array_t *sorted, int64_t id) {
+    return sorted->count > 0 && bsearch(&id, sorted->items, (size_t)sorted->count,
+                                        sizeof(sorted->items[0]), trace_id_cmp) != nullptr;
+}
+
+/* A contract's implementations are listed only when some call that reaches it
+ * from the traced graph (`traced`: the roots and the outbound rows, sorted)
+ * dispatches. */
+static bool trace_contract_dispatched(cbm_store_t *store, int64_t contract_id,
+                                      const trace_id_array_t *traced, trace_possibles_t *out) {
+    cbm_edge_t *edges = nullptr;
+    int edge_count = 0;
+    if (cbm_store_find_edges_by_target_type(store, contract_id, "CALLS", &edges, &edge_count) !=
+        CBM_STORE_OK) {
+        cbm_store_free_edges(edges, edge_count);
+        out->failed = true;
+        return false;
+    }
+    bool dispatched = false;
+    for (int i = 0; i < edge_count && !dispatched; i++) {
+        dispatched = trace_ids_contain(traced, edges[i].source_id) &&
+                     trace_call_dispatches(edges[i].properties_json);
+    }
+    cbm_store_free_edges(edges, edge_count);
+    return dispatched;
+}
+
+/* Every implementation below one contract, through inbound OVERRIDE edges. */
+static void trace_possibles_walk(cbm_store_t *store, int contract, int64_t contract_id,
+                                 const trace_id_array_t *traced, bool include_tests,
+                                 int *walk_budget, trace_possibles_t *out) {
+    trace_id_array_t seen = {};
+    trace_id_array_t frontier = {};
+    cbm_da_push(&seen, contract_id);
+    cbm_da_push(&frontier, contract_id);
+    for (int head = 0; head < frontier.count && !out->truncated; head++) {
+        cbm_edge_t *edges = nullptr;
+        int edge_count = 0;
+        if (cbm_store_find_edges_by_target_type(store, frontier.items[head], "OVERRIDE", &edges,
+                                                &edge_count) != CBM_STORE_OK) {
+            cbm_store_free_edges(edges, edge_count);
+            out->failed = true;
+            break;
+        }
+        if (head == 0 && edge_count > 0 &&
+            !trace_contract_dispatched(store, contract_id, traced, out)) {
+            cbm_store_free_edges(edges, edge_count);
+            break;
+        }
+        for (int e = 0; e < edge_count; e++) {
+            if (trace_id_seen(&seen, edges[e].source_id)) {
+                continue;
+            }
+            if (*walk_budget <= 0) {
+                out->truncated = true;
+                break;
+            }
+            (*walk_budget)--;
+            trace_possibles_visit(store, contract, edges[e].source_id, include_tests, &seen,
+                                  &frontier, out);
+        }
+        cbm_store_free_edges(edges, edge_count);
+    }
+    cbm_da_free(&seen);
+    cbm_da_free(&frontier);
+}
+
+/* The possible callees of the outbound rows the reply emits (bfs_row_kept). */
+static void trace_possibles_collect(cbm_store_t *store, const cbm_node_t *roots, int root_count,
+                                    const cbm_traverse_result_t *tr, bool include_tests,
+                                    double min_confidence, trace_possibles_t *out) {
+    int walk_budget = TRACE_OVERRIDE_WALK_CAP;
+    trace_id_array_t traced = {};
+    for (int i = 0; i < root_count; i++) {
+        cbm_da_push(&traced, roots[i].id);
+    }
+    for (int i = 0; i < tr->visited_count; i++) {
+        cbm_da_push(&traced, tr->visited[i].node.id);
+    }
+    if (traced.count > 1) {
+        qsort(traced.items, (size_t)traced.count, sizeof(traced.items[0]), trace_id_cmp);
+    }
+    for (int i = 0; i < tr->visited_count && !out->truncated; i++) {
+        const cbm_node_t *contract = &tr->visited[i].node;
+        if (trace_label_is_callable(contract->label) &&
+            bfs_row_kept(tr, i, include_tests, min_confidence)) {
+            trace_possibles_walk(store, i, contract->id, &traced, include_tests, &walk_budget, out);
+        }
+    }
+    cbm_da_free(&traced);
+    if (out->items.count > 1) {
+        qsort(out->items.items, (size_t)out->items.count, sizeof(out->items.items[0]),
+              trace_possible_cmp);
+    }
+}
+
+/* JSON: [{contract, implementations: [qn, ...]}], one entry per contract. The
+ * strings are borrowed: the traversal and the list outlive serialization. */
+static yyjson_mut_val *trace_possibles_json(yyjson_mut_doc *doc, const cbm_traverse_result_t *tr,
+                                            const trace_possibles_t *p) {
+    yyjson_mut_val *arr = yyjson_mut_arr(doc);
+    yyjson_mut_val *implementations = nullptr;
+    int current = -1;
+    for (int i = 0; i < p->items.count; i++) {
+        const trace_possible_t *item = &p->items.items[i];
+        if (item->contract != current) {
+            current = item->contract;
+            yyjson_mut_val *entry = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_str(doc, entry, "contract",
+                                   trace_node_qn(&tr->visited[current].node));
+            implementations = yyjson_mut_arr(doc);
+            yyjson_mut_obj_add_val(doc, entry, "implementations", implementations);
+            yyjson_mut_arr_add_val(arr, entry);
+        }
+        yyjson_mut_arr_add_str(doc, implementations, trace_node_qn(&item->impl));
+    }
+    return arr;
 }
 
 /* A from_function query is a point-to-point problem. Walking inbound from the
@@ -6478,6 +6757,12 @@ static int clamp_mcp_depth(int depth, const char *tool) {
 static void trace_add_source(cbm_mcp_server_t *srv, const char *project, yyjson_mut_doc *doc,
                              yyjson_mut_val *root, const char *args);
 
+/* trace_path's max_bytes text budget, floored at 1500 like the wrapper's. */
+static size_t trace_max_bytes(const char *args) {
+    int budget = cbm_mcp_get_int_arg(args, "max_bytes", 24000);
+    return (size_t)(budget < 1500 ? 1500 : budget);
+}
+
 static char *handle_trace_call_path_impl(cbm_mcp_server_t *srv, const char *args) {
     char *func_name = cbm_mcp_get_string_arg(args, "function_name");
     char *project = get_project_arg_or_cwd(srv, args, true);
@@ -6489,6 +6774,7 @@ static char *handle_trace_call_path_impl(cbm_mcp_server_t *srv, const char *args
     depth = clamp_mcp_depth(depth, "trace_call_path");
     bool risk_labels = cbm_mcp_get_bool_arg(args, "risk_labels");
     bool include_tests = cbm_mcp_get_bool_arg(args, "include_tests");
+    bool include_overrides = cbm_mcp_get_bool_arg(args, "include_overrides");
     /* Filter results to edges with CALLS-edge confidence >= threshold. 0
      * (default) preserves prior behavior; ~0.8 cuts most fuzzy-tail noise. */
     double min_confidence = cbm_mcp_get_double_arg(args, "min_confidence", 0.0);
@@ -6631,6 +6917,9 @@ static char *handle_trace_call_path_impl(cbm_mcp_server_t *srv, const char *args
 
     bool data_flow = mode && strcmp(mode, "data_flow") == 0;
     bool traversal_error = false;
+    /* include_overrides: possible callees of the emitted outbound CALLS rows. */
+    trace_possibles_t possibles = {};
+    bool emit_possibles = false;
 
     (void)sel; /* union across all same-name nodes — see bfs_union_same_name (#546) */
 
@@ -6646,6 +6935,21 @@ static char *handle_trace_call_path_impl(cbm_mcp_server_t *srv, const char *args
             yyjson_mut_obj_add_val(
                 doc, root, "callee_edges",
                 bfs_edges_to_json_array(doc, &tr_out, min_confidence, include_tests));
+            for (int i = 0; i < edge_type_count && include_overrides; i++) {
+                emit_possibles = emit_possibles || strcmp(edge_types[i], "CALLS") == 0;
+            }
+        }
+    }
+    if (emit_possibles) {
+        trace_possibles_collect(store, nodes, node_count, &tr_out, include_tests, min_confidence,
+                                &possibles);
+        yyjson_mut_obj_add_val(doc, root, "possible_callees",
+                               trace_possibles_json(doc, &tr_out, &possibles));
+        if (possibles.truncated) {
+            yyjson_mut_obj_add_bool(doc, root, "possible_callees_truncated", true);
+        }
+        if (possibles.failed) {
+            yyjson_mut_obj_add_bool(doc, root, "possible_callees_incomplete", true);
         }
     }
 
@@ -6710,9 +7014,21 @@ static char *handle_trace_call_path_impl(cbm_mcp_server_t *srv, const char *args
     /* Serialize BEFORE freeing traversal results (yyjson borrows strings) */
     bool is_error = yyjson_mut_obj_get(root, "error") != nullptr;
     char *json = yy_doc_to_str(doc);
+    /* possible_callees is optional output: over max_bytes it yields before
+     * any graph row, and the reply says so. */
+    if (json && emit_possibles && possibles.items.count > 0 &&
+        strlen(json) > trace_max_bytes(args)) {
+        yyjson_mut_obj_remove_key(root, "possible_callees");
+        yyjson_mut_obj_remove_key(root, "possible_callees_truncated");
+        yyjson_mut_obj_remove_key(root, "possible_callees_incomplete");
+        yyjson_mut_obj_add_bool(doc, root, "possible_callees_omitted", true);
+        free(json);
+        json = yy_doc_to_str(doc);
+    }
     yyjson_mut_doc_free(doc);
 
     /* Now safe to free traversal data */
+    trace_possibles_free(&possibles);
     if (do_outbound) {
         cbm_store_traverse_free(&tr_out);
     }
