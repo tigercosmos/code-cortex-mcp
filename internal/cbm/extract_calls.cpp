@@ -1957,27 +1957,43 @@ static bool go_binding_add(CBMArena *a, GoBlockBindings *block, TSNode statement
     return true;
 }
 
-/* Every name a `var` statement declares, through its specs and their lists. */
+/* Every name one `var_spec` declares. */
+static bool go_var_spec_names_add(CBMArena *a, GoBlockBindings *block, TSNode statement,
+                                  TSNode spec, const char *source) {
+    uint32_t parts = ts_node_named_child_count(spec);
+    for (uint32_t p = 0; p < parts; p++) {
+        TSNode part = ts_node_named_child(spec, p);
+        const char *name =
+            strcmp(ts_node_type(part), "identifier") == 0 ? cbm_node_text(a, part, source) : NULL;
+        if (name && !go_binding_add(a, block, statement, name, source)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Every name a `var` statement declares, through its specs and a grouped
+ * `var ( ... )` list. The grammar nests a var_spec_list one level only, so two
+ * loops cover it without recursion. */
 static bool go_var_names_add(CBMArena *a, GoBlockBindings *block, TSNode statement, TSNode list,
-                             const char *source) { // NOLINT(misc-no-recursion)
+                             const char *source) {
     uint32_t count = ts_node_named_child_count(list);
     for (uint32_t i = 0; i < count; i++) {
         TSNode child = ts_node_named_child(list, i);
         const char *kind = ts_node_type(child);
         if (strcmp(kind, "var_spec") == 0) {
-            uint32_t parts = ts_node_named_child_count(child);
-            for (uint32_t p = 0; p < parts; p++) {
-                TSNode part = ts_node_named_child(child, p);
-                const char *name = strcmp(ts_node_type(part), "identifier") == 0
-                                       ? cbm_node_text(a, part, source)
-                                       : NULL;
-                if (name && !go_binding_add(a, block, statement, name, source)) {
+            if (!go_var_spec_names_add(a, block, statement, child, source)) {
+                return false;
+            }
+        } else if (strcmp(kind, "var_spec_list") == 0) {
+            uint32_t specs = ts_node_named_child_count(child);
+            for (uint32_t j = 0; j < specs; j++) {
+                TSNode spec = ts_node_named_child(child, j);
+                if (strcmp(ts_node_type(spec), "var_spec") == 0 &&
+                    !go_var_spec_names_add(a, block, statement, spec, source)) {
                     return false;
                 }
             }
-        } else if (strcmp(kind, "var_spec_list") == 0 &&
-                   !go_var_names_add(a, block, statement, child, source)) {
-            return false;
         }
     }
     return true;
