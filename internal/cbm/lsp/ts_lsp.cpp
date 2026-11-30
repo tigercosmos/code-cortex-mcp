@@ -1287,7 +1287,7 @@ static const CBMType* ts_new_bare_class_type(TSLSPContext* ctx, const char* cnam
     if (cbm_registry_lookup_type(ctx->registry, local_qn))
         return cbm_type_named(ctx->arena, local_qn);
     const char* import_module = NULL;
-    for (int i = 0; i < ctx->import_count; i++) {
+    for (int i = ts_import_first(ctx, cname); i >= 0; i = ts_import_next(ctx, cname, i)) {
         const char* lname = ctx->import_local_names ? ctx->import_local_names[i] : NULL;
         const char* mqn = ctx->import_module_qns ? ctx->import_module_qns[i] : NULL;
         if (!lname || !mqn || strcmp(lname, cname) != 0) continue;
@@ -1316,7 +1316,7 @@ static const CBMType* type_of_identifier(TSLSPContext* ctx, const char* name) {
     // and look it up in the registry. If it's a registered func, return its signature;
     // if it's a registered type, return NAMED. Falls back to NAMED(module_qn) for
     // namespace-style imports where no specific symbol matches.
-    for (int i = 0; i < ctx->import_count; i++) {
+    for (int i = ts_import_first(ctx, name); i >= 0; i = ts_import_next(ctx, name, i)) {
         const char* local = ctx->import_local_names ? ctx->import_local_names[i] : NULL;
         const char* mqn = ctx->import_module_qns ? ctx->import_module_qns[i] : NULL;
         if (!local || !mqn || strcmp(local, name) != 0) continue;
@@ -2083,7 +2083,7 @@ static const CBMType* resolve_type_with_imports(TSLSPContext* ctx, const CBMType
             if (local_rt) return cbm_type_named(ctx->arena, local_qn);
         }
 
-        for (int i = 0; i < ctx->import_count; i++) {
+        for (int i = ts_import_first(ctx, bare); i >= 0; i = ts_import_next(ctx, bare, i)) {
             const char* lname = ctx->import_local_names ? ctx->import_local_names[i] : NULL;
             const char* mqn = ctx->import_module_qns ? ctx->import_module_qns[i] : NULL;
             if (!lname || !mqn) continue;
@@ -2398,7 +2398,8 @@ static void resolve_call_at(TSLSPContext* ctx, TSNode call_node) {
                 if (node_kind_is(obj, "identifier")) {
                     char* on = node_text(ctx, obj);
                     if (on) {
-                        for (int i = 0; i < ctx->import_count; i++) {
+                        for (int i = ts_import_first(ctx, on); i >= 0;
+                             i = ts_import_next(ctx, on, i)) {
                             const char* lname = ctx->import_local_names ?
                                 ctx->import_local_names[i] : NULL;
                             const char* mqn = ctx->import_module_qns ?
@@ -2489,7 +2490,7 @@ static void resolve_call_at(TSLSPContext* ctx, TSNode call_node) {
             }
         }
         // Imported default/named function.
-        for (int i = 0; i < ctx->import_count; i++) {
+        for (int i = ts_import_first(ctx, name); i >= 0; i = ts_import_next(ctx, name, i)) {
             const char* lname = ctx->import_local_names ? ctx->import_local_names[i] : NULL;
             const char* mqn = ctx->import_module_qns ? ctx->import_module_qns[i] : NULL;
             if (lname && mqn && strcmp(lname, name) == 0) {
@@ -2805,7 +2806,7 @@ static void resolve_jsx_element(TSLSPContext* ctx, TSNode element_node) {
         }
     }
     // Try imports.
-    for (int i = 0; i < ctx->import_count; i++) {
+    for (int i = ts_import_first(ctx, tag_name); i >= 0; i = ts_import_next(ctx, tag_name, i)) {
         const char* lname = ctx->import_local_names ? ctx->import_local_names[i] : NULL;
         const char* mqn = ctx->import_module_qns ? ctx->import_module_qns[i] : NULL;
         if (lname && mqn && strcmp(lname, tag_name) == 0) {
@@ -3337,23 +3338,32 @@ void ts_lsp_init(TSLSPContext* ctx, CBMArena* arena, const char* source, int sou
     ctx->debug = (debug_env && debug_env[0]);
 }
 
+enum { TS_IMPORT_FIRST_CAPACITY = 8, TS_SCRATCH_ARENA_BLOCK = 4096 };
+
 void ts_lsp_add_import(TSLSPContext* ctx, const char* local_name, const char* module_qn) {
     if (!ctx || !ctx->arena || !local_name || !module_qn) return;
-    int new_count = ctx->import_count + 1;
-    const char** names = (const char**)cbm_arena_alloc(ctx->arena,
-                                                       (size_t)new_count * sizeof(const char*));
-    const char** qns = (const char**)cbm_arena_alloc(ctx->arena,
-                                                     (size_t)new_count * sizeof(const char*));
-    if (!names || !qns) return;
-    for (int i = 0; i < ctx->import_count; i++) {
-        names[i] = ctx->import_local_names ? ctx->import_local_names[i] : NULL;
-        qns[i] = ctx->import_module_qns ? ctx->import_module_qns[i] : NULL;
+    /* The arrays double when full (upstream 835c806d): copied on every import,
+     * a file of thousands of imports was quadratic. */
+    if (ctx->import_count == ctx->import_capacity) {
+        int capacity = ctx->import_capacity ? ctx->import_capacity * 2 : TS_IMPORT_FIRST_CAPACITY;
+        const char **names =
+            (const char **)cbm_arena_alloc(ctx->arena, (size_t)capacity * sizeof(const char *));
+        const char **qns =
+            (const char **)cbm_arena_alloc(ctx->arena, (size_t)capacity * sizeof(const char *));
+        if (!names || !qns)
+            return;
+        for (int i = 0; i < ctx->import_count; i++) {
+            CBM_LSP_WORK(1);
+            names[i] = ctx->import_local_names ? ctx->import_local_names[i] : NULL;
+            qns[i] = ctx->import_module_qns ? ctx->import_module_qns[i] : NULL;
+        }
+        ctx->import_local_names = names;
+        ctx->import_module_qns = qns;
+        ctx->import_capacity = capacity;
     }
-    names[ctx->import_count] = cbm_arena_strdup(ctx->arena, local_name);
-    qns[ctx->import_count] = cbm_arena_strdup(ctx->arena, module_qn);
-    ctx->import_local_names = names;
-    ctx->import_module_qns = qns;
-    ctx->import_count = new_count;
+    ctx->import_local_names[ctx->import_count] = cbm_arena_strdup(ctx->arena, local_name);
+    ctx->import_module_qns[ctx->import_count] = cbm_arena_strdup(ctx->arena, module_qn);
+    ctx->import_count++;
 }
 
 static void ts_lsp_add_import_alias(TSLSPContext *ctx, const char *local, const char *exported) {
@@ -3944,6 +3954,23 @@ void cbm_ts_stdlib_register(CBMTypeRegistry* reg, CBMArena* arena) {
 
 // Build a registry from result->defs: register Class/Interface as types; Function/Method
 // as funcs. Walks AST briefly for class fields/extends.
+/* The next function after `row` (-1: the first) whose receiver is `owner`, in
+ * registration order: by name over `receivers` when it could be listed, else by
+ * a scan (upstream 835c806d). */
+static int ts_receiver_row_next(const CBMTypeRegistry *reg, CBMNameRows *rows, CBMArena *arena,
+                                const char **receivers, const char *owner, int row) {
+    if (receivers) {
+        return row < 0 ? cbm_name_rows_first(rows, arena, receivers, reg->func_count, owner)
+                       : cbm_name_rows_next(rows, receivers, reg->func_count, owner, row);
+    }
+    for (int fi = row + 1; fi < reg->func_count; fi++) {
+        CBM_LSP_WORK(1);
+        if (reg->funcs[fi].receiver_type && strcmp(reg->funcs[fi].receiver_type, owner) == 0)
+            return fi;
+    }
+    return -1;
+}
+
 static void register_file_defs(CBMArena* arena, CBMTypeRegistry* reg, CBMFileResult* result,
                                const char* module_qn) {
     for (int i = 0; i < result->defs.count; i++) {
@@ -4070,17 +4097,30 @@ static void register_file_defs(CBMArena* arena, CBMTypeRegistry* reg, CBMFileRes
 
     // Second pass: attach method_names / method_qns to each registered type from
     // the registered methods. Lets dispatch find them via lookup_member_type.
+    // A type's methods are found by receiver name (lsp_name_rows.h, upstream
+    // 835c806d): a scan of every function per type made a file of classes
+    // quadratic. The functions do not change in this pass.
+    CBMArena rows_arena;
+    cbm_arena_init_sized(&rows_arena, TS_SCRATCH_ARENA_BLOCK);
+    CBMNameRows receiver_rows;
+    memset(&receiver_rows, 0, sizeof(receiver_rows));
+    const char **receivers = reg->func_count > 0
+                                 ? (const char **)cbm_arena_alloc(
+                                       &rows_arena, (size_t)reg->func_count * sizeof(*receivers))
+                                 : NULL;
+    for (int fi = 0; receivers && fi < reg->func_count; fi++)
+        receivers[fi] = reg->funcs[fi].receiver_type;
     for (int ti = 0; ti < reg->type_count; ti++) {
         CBMRegisteredType* rt = &reg->types[ti];
         if (!rt->qualified_name) continue;
+        const char *owner = rt->qualified_name;
 
         // Count methods first.
         int mcount = 0;
-        for (int fi = 0; fi < reg->func_count; fi++) {
-            const CBMRegisteredFunc* f = &reg->funcs[fi];
-            if (f->receiver_type && strcmp(f->receiver_type, rt->qualified_name) == 0) {
-                mcount++;
-            }
+        for (int fi = ts_receiver_row_next(reg, &receiver_rows, &rows_arena, receivers, owner, -1);
+             fi >= 0;
+             fi = ts_receiver_row_next(reg, &receiver_rows, &rows_arena, receivers, owner, fi)) {
+            mcount++;
         }
         if (mcount == 0) continue;
 
@@ -4090,19 +4130,20 @@ static void register_file_defs(CBMArena* arena, CBMTypeRegistry* reg, CBMFileRes
                                                           (size_t)(mcount + 1) * sizeof(const char*));
         if (!mnames || !mqns) continue;
         int idx = 0;
-        for (int fi = 0; fi < reg->func_count && idx < mcount; fi++) {
+        for (int fi = ts_receiver_row_next(reg, &receiver_rows, &rows_arena, receivers, owner, -1);
+             fi >= 0 && idx < mcount;
+             fi = ts_receiver_row_next(reg, &receiver_rows, &rows_arena, receivers, owner, fi)) {
             const CBMRegisteredFunc* f = &reg->funcs[fi];
-            if (f->receiver_type && strcmp(f->receiver_type, rt->qualified_name) == 0) {
-                mnames[idx] = f->short_name;
-                mqns[idx] = f->qualified_name;
-                idx++;
-            }
+            mnames[idx] = f->short_name;
+            mqns[idx] = f->qualified_name;
+            idx++;
         }
         mnames[mcount] = NULL;
         mqns[mcount] = NULL;
         rt->method_names = mnames;
         rt->method_qns = mqns;
     }
+    cbm_arena_destroy(&rows_arena);
 }
 
 // AST walk stacks for the passes below. The first chunk lives on the C stack, the
@@ -4705,7 +4746,9 @@ static void apply_jsdoc_signatures(TSLSPContext* ctx, TSNode root, CBMTypeRegist
         if (!fname) continue;
         const char* fqn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, fname);
 
-        for (int fi = 0; fi < reg->func_count; fi++) {
+        /* The loop patches the first registration of fqn; start there. */
+        const CBMRegisteredFunc *own = cbm_registry_first_own_func(reg, fqn);
+        for (int fi = own ? (int)(own - reg->funcs) : reg->func_count; fi < reg->func_count; fi++) {
             if (!reg->funcs[fi].qualified_name) continue;
             if (strcmp(reg->funcs[fi].qualified_name, fqn) != 0) continue;
             const CBMType* old_sig = reg->funcs[fi].signature;
@@ -4797,15 +4840,10 @@ static void infer_implicit_returns(TSLSPContext* ctx, TSNode root, CBMTypeRegist
         const CBMType* rets[2] = {inferred, NULL};
         const CBMType* new_sig = cbm_type_func(ctx->arena, param_names, param_types, rets);
 
-        // Patch the registered func in place.
-        for (int fi = 0; fi < reg->func_count; fi++) {
-            if (reg->funcs[fi].qualified_name == fqn ||
-                (reg->funcs[fi].qualified_name &&
-                 strcmp(reg->funcs[fi].qualified_name, fqn) == 0)) {
-                reg->funcs[fi].signature = new_sig;
-                break;
-            }
-        }
+        // Patch the registered func in place: its first registration.
+        CBMRegisteredFunc *patched = cbm_registry_first_own_func(reg, fqn);
+        if (patched)
+            patched->signature = new_sig;
     }
 }
 
@@ -4849,16 +4887,10 @@ static void ast_sweep_shapes(TSLSPContext* ctx, TSNode root, CBMTypeRegistry* re
                 }
             }
             // Find or insert.
-            bool found = false;
-            for (int ti = 0; ti < reg->type_count; ti++) {
-                if (reg->types[ti].qualified_name &&
-                    strcmp(reg->types[ti].qualified_name, qn) == 0) {
-                    if (alias_qn) reg->types[ti].alias_of = alias_qn;
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) {
+            CBMRegisteredType *known = cbm_registry_first_own_type(reg, qn);
+            if (known && alias_qn)
+                known->alias_of = alias_qn;
+            if (!known) {
                 CBMRegisteredType rt;
                 memset(&rt, 0, sizeof(rt));
                 rt.qualified_name = qn;
@@ -4882,14 +4914,7 @@ static void ast_sweep_shapes(TSLSPContext* ctx, TSNode root, CBMTypeRegistry* re
         const char* class_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, cname);
 
         // Find the registered type and augment with fields.
-        CBMRegisteredType* rt = NULL;
-        for (int ti = 0; ti < reg->type_count; ti++) {
-            if (reg->types[ti].qualified_name &&
-                strcmp(reg->types[ti].qualified_name, class_qn) == 0) {
-                rt = &reg->types[ti];
-                break;
-            }
-        }
+        CBMRegisteredType *rt = cbm_registry_first_own_type(reg, class_qn);
         if (!rt) continue;
 
         const char* field_names[64] = {0};
@@ -5022,6 +5047,14 @@ void cbm_run_ts_lsp(CBMArena* arena, CBMFileResult* result,
     CBMTypeRegistry reg;
     cbm_registry_init(&reg, arena);
     cbm_ts_stdlib_register(&reg, arena);
+    /* The passes below ask about every definition of the file, while it fills
+     * and after: its rows are found by name as they come (tail_arena, upstream
+     * 835c806d), with the scan's first-registered answers. Unlike upstream the
+     * registry is not finalized here: the fork's hashed overload lookups do not
+     * read a post-finalize tail, and the passes below still add functions. */
+    CBMArena idx_arena;
+    cbm_arena_init_sized(&idx_arena, TS_SCRATCH_ARENA_BLOCK);
+    reg.tail_arena = &idx_arena;
     register_file_defs(arena, &reg, result, result->module_qn);
 
     TSLSPContext ctx;
@@ -5045,6 +5078,7 @@ void cbm_run_ts_lsp(CBMArena* arena, CBMFileResult* result,
     infer_implicit_returns(&ctx, root, &reg);
 
     ts_lsp_process_file(&ctx, root);
+    cbm_arena_destroy(&idx_arena); /* the registry is not asked again */
 }
 
 // ── Cross-file entry point (Phase 3) ──────────────────────────────────────────

@@ -1,6 +1,7 @@
 #ifndef CBM_LSP_PHP_LSP_H
 #define CBM_LSP_PHP_LSP_H
 
+#include "lsp_name_rows.h"
 #include "type_rep.h"
 #include "scope.h"
 #include "type_registry.h"
@@ -37,6 +38,7 @@ typedef struct {
     CBMPhpUseKind *use_kinds;
     int use_count;
     int use_cap;
+    CBMNameRows use_rows; /* use_local_names by name; zeroed whenever use_count is reset */
 
     /* Cross-file mode: dotted targets of the file's `use` declarations that
      * the pipeline proved to lie outside the project (vendor / undeclared

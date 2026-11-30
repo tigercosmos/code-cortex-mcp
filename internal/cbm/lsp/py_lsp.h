@@ -76,6 +76,7 @@ typedef struct {
     const char **import_local_names;
     const char **import_module_qns;
     int import_count;
+    int import_capacity; // rows the two arrays hold before py_lsp_add_import grows them
 
     // Current function/class context for resolving `self`/`cls` and emitting
     // caller QNs.

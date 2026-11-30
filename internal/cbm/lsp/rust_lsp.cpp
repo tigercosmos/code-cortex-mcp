@@ -325,12 +325,11 @@ static const char *rust_resolve_use(RustLSPContext *ctx, const char *local_name)
     if (!ctx || !local_name) {
         return NULL;
     }
-    for (int i = 0; i < ctx->use_count; i++) {
-        if (strcmp(ctx->use_local_names[i], local_name) == 0) {
-            return ctx->use_module_paths[i];
-        }
-    }
-    return NULL;
+    /* The first use of this local name (lsp_name_rows.h, upstream 835c806d): a
+     * scan per use made a file of thousands of `use` items quadratic. */
+    int i = cbm_name_rows_first(&ctx->use_rows, ctx->arena, ctx->use_local_names, ctx->use_count,
+                                local_name);
+    return i >= 0 ? ctx->use_module_paths[i] : NULL;
 }
 
 /* The Rust prelude is auto-imported into every module. We map each name
@@ -4541,12 +4540,17 @@ static void rust_collect_uses(RustLSPContext *ctx, TSNode root) {
 
 /* Build the registry from the per-file `result->defs`, `result->impl_traits`,
  * and a Rust prelude seed. */
-static void rust_build_registry_from_defs(CBMArena *arena, CBMTypeRegistry *reg,
-                                          CBMFileResult *result, const char *module_qn, TSNode root,
-                                          const char *source) {
+static void rust_build_registry_from_defs_into(CBMArena *arena, CBMTypeRegistry *reg,
+                                               CBMFileResult *result, const char *module_qn,
+                                               TSNode root, const char *source,
+                                               CBMArena *tail_arena) {
 
     cbm_registry_init(reg, arena);
     cbm_rust_stdlib_register(reg, arena);
+    /* The build looks up types and functions while the registry fills: they
+     * are found by name as they come, with the scan's first-registered answers
+     * (upstream 835c806d). */
+    reg->tail_arena = tail_arena;
 
     /* Phase A: register every Class/Type/Trait/Function/Method definition. */
     for (int i = 0; i < result->defs.count; i++) {
@@ -5070,6 +5074,22 @@ static void rust_build_registry_from_defs(CBMArena *arena, CBMTypeRegistry *reg,
         new_arr[existing + 1] = NULL;
         rt->embedded_types = new_arr;
     }
+}
+
+enum { RUST_TAIL_ARENA_BLOCK = 4096 };
+
+/* The registry build with its lookups by name in a scratch memo that dies
+ * here: the caller finalizes the registry next, and nothing reads the memo. */
+static void rust_build_registry_from_defs(CBMArena *arena, CBMTypeRegistry *reg,
+                                          CBMFileResult *result, const char *module_qn, TSNode root,
+                                          const char *source) {
+    CBMArena tail_arena;
+    cbm_arena_init_sized(&tail_arena, RUST_TAIL_ARENA_BLOCK);
+    rust_build_registry_from_defs_into(arena, reg, result, module_qn, root, source, &tail_arena);
+    reg->tail_arena = NULL;
+    memset(&reg->func_tail, 0, sizeof(reg->func_tail));
+    memset(&reg->type_tail, 0, sizeof(reg->type_tail));
+    cbm_arena_destroy(&tail_arena);
 }
 
 void cbm_run_rust_lsp_with_manifest(CBMArena *arena, CBMFileResult *result, const char *source,

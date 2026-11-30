@@ -1,5 +1,7 @@
 #include "go_lsp.h"
 #include "lsp_node_iter.h"
+#include "lsp_neg_memo.h"
+#include "lsp_work.h"
 #include "../helpers.h"
 #include "../../../src/foundation/hash_table.h"
 #include <string.h>
@@ -76,13 +78,15 @@ static char* lsp_node_text(GoLSPContext* ctx, TSNode node) {
 
 // --- Helper: resolve import alias to package QN ---
 
+/* The first import of this local name. Found by name (lsp_name_rows.h,
+ * upstream 835c806d): a scan per use made a file of thousands of imports
+ * quadratic. Falls back to the scan when the index cannot be allocated. */
 static const char* resolve_import(GoLSPContext* ctx, const char* local_name) {
-    for (int i = 0; i < ctx->import_count; i++) {
-        if (strcmp(ctx->import_local_names[i], local_name) == 0) {
-            return ctx->import_package_qns[i];
-        }
-    }
-    return NULL;
+    if (!local_name)
+        return NULL;
+    int i = cbm_name_rows_first(&ctx->import_rows, ctx->arena, ctx->import_local_names,
+                                ctx->import_count, local_name);
+    return i >= 0 ? ctx->import_package_qns[i] : NULL;
 }
 
 // --- Helper: check if name is a Go builtin ---
@@ -2028,6 +2032,48 @@ const CBMType* cbm_parse_return_type_text(CBMArena* a, const char* text, const c
     return cbm_type_named(a, cbm_arena_sprintf(a, "%s.%s", module_qn, text));
 }
 
+/* The first row of each type QN in a filling registry, as a scan from the top
+ * finds it (upstream 835c806d). Registering and refining a file's types asked
+ * a scan of every type per definition, and a generated file holds thousands.
+ * A row the memo cannot take (no memory) sends every later question back to
+ * the scan, with the same answer. */
+enum { GO_MEMO_ARENA_BLOCK = 4096 };
+
+typedef struct {
+    CBMIdxMemo first;
+    CBMArena *arena;
+    bool failed;
+} GoTypeRows;
+
+static void go_type_rows_note(GoTypeRows *rows, const CBMTypeRegistry *reg, int row) {
+    const char *qn = reg->types[row].qualified_name;
+    if (rows->failed || !qn)
+        return;
+    CBM_LSP_WORK(1);
+    cbm_idxmemo_put_if_absent(&rows->first, rows->arena, qn, row);
+    if (cbm_idxmemo_get(&rows->first, qn) < 0)
+        rows->failed = true;
+}
+
+static void go_type_rows_add(CBMTypeRegistry *reg, GoTypeRows *rows, CBMRegisteredType type) {
+    int before = reg->type_count;
+    cbm_registry_add_type(reg, type);
+    if (reg->type_count > before)
+        go_type_rows_note(rows, reg, reg->type_count - 1);
+}
+
+static int go_type_rows_first(const GoTypeRows *rows, const CBMTypeRegistry *reg, const char *qn) {
+    CBM_LSP_WORK(1);
+    if (!rows->failed)
+        return cbm_idxmemo_get(&rows->first, qn);
+    for (int ti = 0; ti < reg->type_count; ti++) {
+        CBM_LSP_WORK(1);
+        if (reg->types[ti].qualified_name && strcmp(reg->types[ti].qualified_name, qn) == 0)
+            return ti;
+    }
+    return -1;
+}
+
 // --- Entry point: build registry from file defs + run LSP ---
 
 void cbm_run_go_lsp(CBMArena *arena, CBMFileResult *result, const char *source, int source_len,
@@ -2038,6 +2084,16 @@ void cbm_run_go_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
 
     // Register Go stdlib types/functions
     cbm_go_stdlib_register(&reg, arena);
+
+    /* Rows of the file's registry by QN, the stdlib's and then the types
+     * registered below; the memo dies with this call. */
+    CBMArena memo_arena;
+    cbm_arena_init_sized(&memo_arena, GO_MEMO_ARENA_BLOCK);
+    GoTypeRows own_types;
+    memset(&own_types, 0, sizeof(own_types));
+    own_types.arena = &memo_arena;
+    for (int ti = 0; ti < reg.type_count; ti++)
+        go_type_rows_note(&own_types, &reg, ti);
 
     const char* module_qn = result->module_qn;
 
@@ -2074,7 +2130,7 @@ void cbm_run_go_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
                 }
             }
 
-            cbm_registry_add_type(&reg, rt);
+            go_type_rows_add(&reg, &own_types, rt);
         }
 
         // Register Function/Method nodes
@@ -2135,15 +2191,16 @@ void cbm_run_go_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
                     char* type_name = cbm_arena_strndup(arena, r, end - r);
                     rf.receiver_type = cbm_arena_sprintf(arena, "%s.%s", module_qn, type_name);
 
-                    // Also register this method under the type
-                    const CBMRegisteredType* existing = cbm_registry_lookup_type(&reg, rf.receiver_type);
-                    if (!existing) {
+                    // Also register this method under the type. reg's own
+                    // types are all in own_types; a fallback is behind.
+                    if (go_type_rows_first(&own_types, &reg, rf.receiver_type) < 0 &&
+                        !cbm_registry_lookup_type(reg.fallback, rf.receiver_type)) {
                         // Auto-create the type entry
                         CBMRegisteredType auto_type;
                         memset(&auto_type, 0, sizeof(auto_type));
                         auto_type.qualified_name = rf.receiver_type;
                         auto_type.short_name = type_name;
-                        cbm_registry_add_type(&reg, auto_type);
+                        go_type_rows_add(&reg, &own_types, auto_type);
                     }
                 }
             }
@@ -2178,22 +2235,16 @@ void cbm_run_go_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
                         if (aname && aname[0] && atarget && atarget[0]) {
                             const char* alias_type_qn = cbm_arena_sprintf(arena, "%s.%s", module_qn, aname);
                             const char* alias_target_qn = cbm_arena_sprintf(arena, "%s.%s", module_qn, atarget);
-                            bool found_a = false;
-                            for (int ti = 0; ti < reg.type_count; ti++) {
-                                if (reg.types[ti].qualified_name &&
-                                    strcmp(reg.types[ti].qualified_name, alias_type_qn) == 0) {
-                                    reg.types[ti].alias_of = alias_target_qn;
-                                    found_a = true;
-                                    break;
-                                }
-                            }
-                            if (!found_a) {
+                            int alias_at = go_type_rows_first(&own_types, &reg, alias_type_qn);
+                            if (alias_at >= 0) {
+                                reg.types[alias_at].alias_of = alias_target_qn;
+                            } else {
                                 CBMRegisteredType alias_rt;
                                 memset(&alias_rt, 0, sizeof(alias_rt));
                                 alias_rt.qualified_name = alias_type_qn;
                                 alias_rt.short_name = aname;
                                 alias_rt.alias_of = alias_target_qn;
-                                cbm_registry_add_type(&reg, alias_rt);
+                                go_type_rows_add(&reg, &own_types, alias_rt);
                             }
                         }
                     }
@@ -2230,19 +2281,16 @@ void cbm_run_go_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
                             }
                         }
                     }
-                    if (iface_method_count > 0) {
-                        for (int ti = 0; ti < reg.type_count; ti++) {
-                            if (!reg.types[ti].qualified_name ||
-                                strcmp(reg.types[ti].qualified_name, type_qn) != 0) continue;
-                            const char** names = (const char**)cbm_arena_alloc(arena,
-                                (iface_method_count + 1) * sizeof(const char*));
-                            for (int mi = 0; mi < iface_method_count; mi++) {
-                                names[mi] = iface_methods[mi];
-                            }
-                            names[iface_method_count] = NULL;
-                            reg.types[ti].method_names = names;
-                            break;
+                    int iface_at =
+                        iface_method_count > 0 ? go_type_rows_first(&own_types, &reg, type_qn) : -1;
+                    if (iface_at >= 0) {
+                        const char **names = (const char **)cbm_arena_alloc(
+                            arena, (iface_method_count + 1) * sizeof(const char *));
+                        for (int mi = 0; mi < iface_method_count; mi++) {
+                            names[mi] = iface_methods[mi];
                         }
+                        names[iface_method_count] = NULL;
+                        reg.types[iface_at].method_names = names;
                     }
                     continue;
                 }
@@ -2323,9 +2371,8 @@ void cbm_run_go_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
                 }
 
                 // Find the registered type and update it
-                for (int ti = 0; ti < reg.type_count; ti++) {
-                    if (!reg.types[ti].qualified_name ||
-                        strcmp(reg.types[ti].qualified_name, type_qn) != 0) continue;
+                int ti = go_type_rows_first(&own_types, &reg, type_qn);
+                if (ti >= 0) {
 
                     if (embed_count > 0) {
                         const char** arr = (const char**)cbm_arena_alloc(arena,
@@ -2348,11 +2395,11 @@ void cbm_run_go_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
                         reg.types[ti].field_names = names;
                         reg.types[ti].field_types = types;
                     }
-                    break;
                 }
             }
         }
     }
+    cbm_arena_destroy(&memo_arena);
 
     // Phase 1c: Extract type parameters from generic function declarations
     extract_type_params_from_ast(arena, &reg, root, source, module_qn);
@@ -3223,8 +3270,44 @@ static const CBMType* parse_type_node_with_params(CBMArena* arena, TSNode node,
 
 // Scan AST for generic function declarations and set type_param_names + re-parse
 // return types on matching registered functions.
+/* The first registration of each function QN, listed when the first generic
+ * function asks (upstream 835c806d): each one scanned every registered
+ * function for its own. The functions do not change while they are patched.
+ * A row the memo cannot take sends every question back to the scan. */
+typedef struct {
+    CBMIdxMemo first;
+    CBMArena arena;
+    bool listed;
+    bool failed;
+} GoFuncRows;
+
+static int go_func_rows_first(GoFuncRows *rows, const CBMTypeRegistry *reg, const char *qn) {
+    for (int fi = 0; !rows->listed && !rows->failed && fi < reg->func_count; fi++) {
+        const char *name = reg->funcs[fi].qualified_name;
+        if (!name)
+            continue;
+        CBM_LSP_WORK(1);
+        cbm_idxmemo_put_if_absent(&rows->first, &rows->arena, name, fi);
+        if (cbm_idxmemo_get(&rows->first, name) < 0)
+            rows->failed = true;
+    }
+    rows->listed = true;
+    CBM_LSP_WORK(1);
+    if (!rows->failed)
+        return cbm_idxmemo_get(&rows->first, qn);
+    for (int fi = 0; fi < reg->func_count; fi++) {
+        CBM_LSP_WORK(1);
+        if (reg->funcs[fi].qualified_name && strcmp(reg->funcs[fi].qualified_name, qn) == 0)
+            return fi;
+    }
+    return -1;
+}
+
 static void extract_type_params_from_ast(CBMArena* arena, CBMTypeRegistry* reg,
     TSNode root, const char* source, const char* module_qn) {
+    GoFuncRows func_rows;
+    memset(&func_rows, 0, sizeof(func_rows));
+    cbm_arena_init_sized(&func_rows.arena, GO_MEMO_ARENA_BLOCK);
 
     // Collect top-level children once (O(n)); ts_node_child(root,i) is O(i) → O(n²).
     uint32_t rkn = 0;
@@ -3280,7 +3363,8 @@ static void extract_type_params_from_ast(CBMArena* arena, CBMTypeRegistry* reg,
 
         // Find the matching registered function and set type_param_names
         const char* func_qn = cbm_arena_sprintf(arena, "%s.%s", module_qn, func_name);
-        for (int fi = 0; fi < reg->func_count; fi++) {
+        int first_fi = go_func_rows_first(&func_rows, reg, func_qn);
+        for (int fi = first_fi >= 0 ? first_fi : reg->func_count; fi < reg->func_count; fi++) {
             if (reg->funcs[fi].qualified_name &&
                 strcmp(reg->funcs[fi].qualified_name, func_qn) == 0) {
                 reg->funcs[fi].type_param_names = tp_names;
@@ -3387,6 +3471,7 @@ static void extract_type_params_from_ast(CBMArena* arena, CBMTypeRegistry* reg,
             }
         }
     }
+    cbm_arena_destroy(&func_rows.arena);
 }
 
 // Forward: tree-sitter Go language (from lang_specs.c)
@@ -3505,6 +3590,19 @@ void cbm_run_go_lsp_cross(CBMArena *arena, const char *source, int source_len,
     // every field and every embedded type, the same answer on every route
     // (upstream a1c00342; the AST scan kept 15 embeds and 63 fields).
     {
+        /* One context parses every struct's field types, so its import rows
+         * are chained once (resolve_import), not once per struct. */
+        GoLSPContext tmp_ctx;
+        memset(&tmp_ctx, 0, sizeof(tmp_ctx));
+        tmp_ctx.arena = arena;
+        tmp_ctx.source = source;
+        tmp_ctx.source_len = source_len;
+        tmp_ctx.registry = &reg;
+        tmp_ctx.package_qn = module_qn;
+        tmp_ctx.import_local_names = import_names;
+        tmp_ctx.import_package_qns = import_qns;
+        tmp_ctx.import_count = import_count;
+
         // Collect top-level children once (O(n)); ts_node_child(root,i) is O(i) → O(n²).
         uint32_t rkn = 0;
         TSNode* rkids = cbm_lsp_collect_children(arena, root, &rkn);

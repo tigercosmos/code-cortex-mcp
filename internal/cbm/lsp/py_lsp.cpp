@@ -210,27 +210,37 @@ void py_lsp_init(PyLSPContext* ctx, CBMArena* arena, const char* source, int sou
     ctx->debug = dbg && dbg[0] && dbg[0] != '0';
 }
 
+enum { PY_IMPORT_FIRST_CAPACITY = 16 };
+
 void py_lsp_add_import(PyLSPContext* ctx, const char* local_name, const char* module_qn) {
     if (!ctx || !local_name || !module_qn) return;
 
+    /* The arrays double when full (upstream 835c806d): copied on every import,
+     * a module of thousands of imports was quadratic in time and arena bytes.
+     * Each array keeps a slot for its NULL terminator. */
     int new_count = ctx->import_count + 1;
-    const char** names = (const char**)cbm_arena_alloc(ctx->arena,
-        (size_t)(new_count + 1) * sizeof(const char*));
-    const char** qns = (const char**)cbm_arena_alloc(ctx->arena,
-        (size_t)(new_count + 1) * sizeof(const char*));
-    if (!names || !qns) return;
-
-    for (int i = 0; i < ctx->import_count; i++) {
-        names[i] = ctx->import_local_names[i];
-        qns[i] = ctx->import_module_qns[i];
+    if (new_count > ctx->import_capacity) {
+        int capacity = ctx->import_capacity ? ctx->import_capacity * 2 : PY_IMPORT_FIRST_CAPACITY;
+        const char **names = (const char **)cbm_arena_alloc(ctx->arena, (size_t)(capacity + 1) *
+                                                                            sizeof(const char *));
+        const char **qns = (const char **)cbm_arena_alloc(ctx->arena, (size_t)(capacity + 1) *
+                                                                          sizeof(const char *));
+        if (!names || !qns)
+            return;
+        for (int i = 0; i < ctx->import_count; i++) {
+            CBM_LSP_WORK(1);
+            names[i] = ctx->import_local_names[i];
+            qns[i] = ctx->import_module_qns[i];
+        }
+        ctx->import_local_names = names;
+        ctx->import_module_qns = qns;
+        ctx->import_capacity = capacity;
     }
-    names[ctx->import_count] = cbm_arena_strdup(ctx->arena, local_name);
-    qns[ctx->import_count] = cbm_arena_strdup(ctx->arena, module_qn);
-    names[new_count] = NULL;
-    qns[new_count] = NULL;
-
-    ctx->import_local_names = names;
-    ctx->import_module_qns = qns;
+    CBM_LSP_WORK(1);
+    ctx->import_local_names[ctx->import_count] = cbm_arena_strdup(ctx->arena, local_name);
+    ctx->import_module_qns[ctx->import_count] = cbm_arena_strdup(ctx->arena, module_qn);
+    ctx->import_local_names[new_count] = NULL;
+    ctx->import_module_qns[new_count] = NULL;
     ctx->import_count = new_count;
 }
 

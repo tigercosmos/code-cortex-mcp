@@ -3,6 +3,7 @@
 
 #include "type_rep.h"
 #include "../arena.h"
+#include "lsp_neg_memo.h"
 #include <stdbool.h>
 
 // Decorator-derived flags (Python). Added at struct tail so existing
@@ -89,6 +90,13 @@ typedef struct {
     int type_index;
 } CBMRegistryTypeQNEntry;
 
+// The rows of funcs[] or types[] past their QN index, by name (see tail_arena).
+typedef struct {
+    CBMIdxMemo first; // a key's first row among [start, synced)
+    int start;
+    int synced;
+} CBMRegistryTail;
+
 // Cross-file type/function registry.
 typedef struct CBMTypeRegistry {
     CBMRegisteredFunc *funcs;
@@ -119,6 +127,15 @@ typedef struct CBMTypeRegistry {
     CBMRegistryHashEntry *type_qn_entries;
     int type_qn_bucket_count;
     int type_qn_entry_count;
+
+    // Set by a caller whose lookups run while the registry fills (upstream
+    // 835c806d): the rows past the QN indexes are then found by name instead
+    // of by a scan, with the same answers. The arena must outlive those
+    // lookups. NULL keeps the scan. A row the memo could not take stays behind
+    // `synced`, where lookups scan for it.
+    CBMArena *tail_arena;
+    CBMRegistryTail func_tail; // keys: qualified_name and lookup_qn
+    CBMRegistryTail type_tail;
 
     // Methods indexed by (receiver_type, short_name) — chain holds overloads.
     int *method_buckets;
@@ -194,6 +211,19 @@ void cbm_registry_finalize(CBMTypeRegistry *reg);
 // pipeline-lifetime result arena, and per-file index allocations accumulated
 // there add GBs across a large repo (FastAPI incremental test: +1.1 GB RSS).
 void cbm_registry_finalize_into(CBMTypeRegistry *reg, CBMArena *idx_arena);
+// Indexes only the types (QN and short name), for a registry that is still
+// filling. A scan finds the first registration, so these answer with that one;
+// a later finalize replaces them. Upstream 835c806d.
+void cbm_registry_index_types_into(CBMTypeRegistry *reg, CBMArena *idx_arena);
+// The first type registered under this QN in reg itself, whichever order its
+// index answers lookups in; a fallback registry is not consulted.
+CBMRegisteredType *cbm_registry_first_own_type(CBMTypeRegistry *reg, const char *qualified_name);
+// The same for a function, matched on its qualified_name only.
+CBMRegisteredFunc *cbm_registry_first_own_func(CBMTypeRegistry *reg, const char *qualified_name);
+// The lowest row of reg itself (no fallback) whose receiver and short name
+// match, through its method index when built; reg->func_count when none.
+int cbm_registry_first_method_row(const CBMTypeRegistry *reg, const char *receiver_qn,
+                                  const char *method_name);
 
 // Rebuild the type short-name index keyed on each qualified name's final
 // '.'-segment (finalize keys it on short_name). Call immediately after
