@@ -12482,6 +12482,80 @@ TEST(pipeline_registry_receiver_gate_full_and_incremental) {
     PASS();
 }
 
+/* An unresolved route-verb call with no route path (`windows.Handle(h)` on a
+ * package the project does not hold, `cache.get(k)` the receiver gate
+ * refused) reaches the parallel resolver's callee_suffix fallback with the
+ * caller as its own target. Its plain-CALLS fall-through bound the caller to
+ * itself (fzf: 12 such self-calls); the sequential pass never did. Neither
+ * driver may emit a self-CALLS for it. */
+static int self_call_count(const char *tmp, bool parallel) {
+    char db[512];
+    snprintf(db, sizeof(db), "%s/%s", tmp, parallel ? "self_par.db" : "self_seq.db");
+    const char *old_workers = getenv("CBM_WORKERS");
+    std::string saved = old_workers ? old_workers : "";
+    bool had = old_workers != NULL;
+    if (parallel) {
+        cbm_setenv("CBM_WORKERS", "4", 1);
+    }
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    int rc = p ? cbm_pipeline_run(p) : -1;
+    if (parallel) {
+        if (had) {
+            cbm_setenv("CBM_WORKERS", saved.c_str(), 1);
+        } else {
+            cbm_unsetenv("CBM_WORKERS");
+        }
+    }
+    char project[256];
+    snprintf(project, sizeof(project), "%s", p ? cbm_pipeline_project_name(p) : "");
+    if (p) {
+        cbm_pipeline_free(p);
+    }
+    cbm_store_t *s = rc == 0 ? cbm_store_open_path(db) : NULL;
+    if (!s) {
+        return -1;
+    }
+    cbm_edge_t *edges = NULL;
+    int ec = 0;
+    int n = -1;
+    if (cbm_store_find_edges_by_type(s, project, "CALLS", &edges, &ec) == CBM_STORE_OK) {
+        n = 0;
+        for (int i = 0; i < ec; i++) {
+            if (edges[i].source_id == edges[i].target_id) {
+                n++;
+            }
+        }
+    }
+    if (edges) {
+        cbm_store_free_edges(edges, ec);
+    }
+    cbm_store_close(s);
+    return n;
+}
+
+TEST(pipeline_unresolved_route_verb_call_is_no_self_call) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_selfcall_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "go.mod", "module example.com/selfcall\n\ngo 1.22\n");
+    write_temp_file(tmp, "app/term.go",
+                    "package app\n\nimport \"golang.org/x/sys/windows\"\n\n"
+                    "func closePlatform(h uintptr) {\n\twindows.Handle(h)\n}\n");
+    int seq = self_call_count(tmp, false);
+    for (int i = 0; i < 55; i++) {
+        char path[64];
+        char body[96];
+        snprintf(path, sizeof(path), "pad/self_pad_%02d.js", i);
+        snprintf(body, sizeof(body), "function selfPad%02d() { return %d; }\n", i, i);
+        write_temp_file(tmp, path, body);
+    }
+    int par = self_call_count(tmp, true);
+    th_rmtree(tmp);
+    ASSERT_EQ(seq, 0);
+    ASSERT_EQ(par, 0);
+    PASS();
+}
+
 /* Edges of `type` into `target_id`. */
 static int jgen_edges_into(cbm_store_t *s, int64_t target_id, const char *type) {
     cbm_edge_t *edges = NULL;
@@ -19057,6 +19131,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_registry_ranks_test_file_class_last_full_and_incremental);
     RUN_TEST(pipeline_registry_test_caller_ranks_test_helpers_full_and_incremental);
     RUN_TEST(pipeline_registry_receiver_gate_full_and_incremental);
+    RUN_TEST(pipeline_unresolved_route_verb_call_is_no_self_call);
     RUN_TEST(pipeline_csharp_keyword_receiver_no_name_guess_issue2121);
     RUN_TEST(pipeline_csharp_keyword_receiver_no_name_guess_issue2121_parallel);
     RUN_TEST(pipeline_java_record_accessor_binds_the_record);

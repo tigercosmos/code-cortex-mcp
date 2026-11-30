@@ -2974,17 +2974,17 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                 cbm_resolution_t fake_res = {.qualified_name = call->callee_name,
                                              .strategy = "callee_suffix",
                                              .confidence = PP_HALF_CONF};
-                /* #2053: an LSP-external Rust call (`map.get(k)` on a std
-                 * HashMap) reaches this branch only because its registry
-                 * fallback was skipped. Without a route path the plain-CALLS
-                 * fall-through would bind source -> source, a fabricated
-                 * self-call, so it keeps only the route/service edges. A PHP
-                 * vendor call (`$r->get('id')` on a vendor Request, #1186)
-                 * skipped its registry fallback the same way. */
+                /* The target here is the SOURCE itself (nothing resolved), so
+                 * the plain-CALLS fall-through for a route-verb call without a
+                 * route path (`cache.get(key)`, `windows.Handle(h)`) would be
+                 * a fabricated self-call. That holds for every such call, not
+                 * only #2053's LSP-external Rust calls and #1186's PHP vendor
+                 * calls, and the sequential pass never emits one: suppress it
+                 * always; route / HTTP / service classification is unchanged
+                 * (upstream 42a93202's hunk). */
                 emit_service_edge(ws->local_edge_buf, source_node, source_node, call, &fake_res,
                                   module_qn, rc->project_name, rc->registry, rc->main_gbuf,
-                                  imp_keys, imp_vals, imp_count, rust_external || php_vendor_call,
-                                  lang);
+                                  imp_keys, imp_vals, imp_count, true, lang);
             } else if (cbm_service_pattern_is_global_fetch(call->callee_name)) {
                 /* Native `fetch()` (#856): only the global API once resolution
                  * has failed to find a local/imported `fetch`. Call the low-level
