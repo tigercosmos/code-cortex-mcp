@@ -2334,6 +2334,143 @@ static bool caller_declares_owner(const cbm_registry_t *r, const char *chosen,
     return cbm_label_is_type_like(cbm_registry_label_of(r, qn));
 }
 
+/* ── Per-file include closure (C/C++ receiver gate) ──────────────
+ *
+ * A C or C++ file reaches the declarations of every header it includes,
+ * directly or through other headers. The import map holds only the direct
+ * includes, as header File QNs (`proj.include.leveldb.status.h.__file__`),
+ * which never prefix a member's QN (`proj.include.leveldb.status.Status.ok`),
+ * so the gate's import evidence never fired for C++, and most targets sit
+ * behind a transitive include anyway (leveldb: 82 of 590 refusals in a
+ * directly included header). The closure is the set of files reachable from
+ * the caller's File node over IMPORTS edges, built lazily on the first gate
+ * question of the file and freed at the file's end. Thread-local: each
+ * resolve worker owns its own. */
+enum { INCLUDE_CLOSURE_MAX = 8192 };
+
+static CBM_TLS const cbm_gbuf_t *_inc_gbuf = NULL;
+static CBM_TLS int64_t _inc_file_id = 0;
+static CBM_TLS CBMHashTable *_inc_closure = NULL; /* file_path -> node; keys borrowed */
+static CBM_TLS bool _inc_built = false;
+static CBM_TLS bool _inc_unbounded = false;
+
+void cbm_registry_include_scope_begin(const cbm_gbuf_t *gb, const cbm_gbuf_node_t *file_node) {
+    cbm_registry_include_scope_end();
+    if (!gb || !file_node) {
+        return;
+    }
+    _inc_gbuf = gb;
+    _inc_file_id = file_node->id;
+}
+
+void cbm_registry_include_scope_end(void) {
+    if (_inc_closure) {
+        cbm_ht_free(_inc_closure);
+    }
+    _inc_closure = NULL;
+    _inc_gbuf = NULL;
+    _inc_file_id = 0;
+    _inc_built = false;
+    _inc_unbounded = false;
+}
+
+static void include_closure_build(void) {
+    _inc_built = true;
+    const cbm_gbuf_node_t *start = cbm_gbuf_find_by_id(_inc_gbuf, _inc_file_id);
+    if (!start || !start->file_path) {
+        return;
+    }
+    _inc_closure = cbm_ht_create(CBM_SZ_64);
+    if (!_inc_closure) {
+        _inc_unbounded = true; /* no memory: do not refuse on a closure we could not build */
+        return;
+    }
+    CBM_DYN_ARRAY(const cbm_gbuf_node_t *) stack = {};
+    cbm_ht_set(_inc_closure, start->file_path, (void *)start);
+    cbm_da_push(&stack, start);
+    while (stack.count > 0) {
+        const cbm_gbuf_node_t *n = stack.items[--stack.count];
+        const cbm_gbuf_edge_t **edges = NULL;
+        int ec = 0;
+        if (cbm_gbuf_find_edges_by_source_type(_inc_gbuf, n->id, "IMPORTS", &edges, &ec) != 0) {
+            continue;
+        }
+        for (int i = 0; i < ec; i++) {
+            const cbm_gbuf_node_t *t = cbm_gbuf_find_by_id(_inc_gbuf, edges[i]->target_id);
+            if (!t || !t->file_path || !t->label || strcmp(t->label, "File") != 0 ||
+                cbm_ht_get(_inc_closure, t->file_path)) {
+                continue;
+            }
+            if ((int)cbm_ht_count(_inc_closure) >= INCLUDE_CLOSURE_MAX) {
+                _inc_unbounded = true;
+                cbm_da_free(&stack);
+                return;
+            }
+            cbm_ht_set(_inc_closure, t->file_path, (void *)t);
+            int before = stack.count;
+            cbm_da_push(&stack, t);
+            if (stack.count == before) {
+                _inc_unbounded = true; /* no memory: stay permissive */
+                cbm_da_free(&stack);
+                return;
+            }
+        }
+    }
+    cbm_da_free(&stack);
+}
+
+/* `qn`'s graph node is defined in a file of the caller's include closure. */
+static bool include_closure_defines(const char *qn) {
+    const cbm_gbuf_node_t *n = cbm_gbuf_find_by_qn(_inc_gbuf, qn);
+    return n && n->file_path && cbm_ht_get(_inc_closure, n->file_path) != NULL;
+}
+
+/* C/C++: the chosen candidate is declared where the caller can see it -- its
+ * own node, or (for a method defined out of line in a .cc the caller does not
+ * include) a type named like its owner, lives in a file of the caller's
+ * include closure. Without an include scope (a unit-level resolve) there is
+ * no evidence either way. */
+static bool include_closure_reaches(const cbm_registry_t *r, const char *chosen) {
+    if (!_inc_gbuf) {
+        return false;
+    }
+    if (!_inc_built) {
+        include_closure_build();
+    }
+    if (_inc_unbounded) {
+        return true;
+    }
+    if (!_inc_closure) {
+        return false;
+    }
+    if (include_closure_defines(chosen)) {
+        return true;
+    }
+    const char *last = strrchr(chosen, '.');
+    if (!last || last == chosen) {
+        return false;
+    }
+    const char *owner = last;
+    while (owner > chosen && owner[-1] != '.') {
+        owner--;
+    }
+    char owner_name[CBM_SZ_256];
+    size_t olen = (size_t)(last - owner);
+    if (olen == 0 || olen >= sizeof(owner_name)) {
+        return false;
+    }
+    memcpy(owner_name, owner, olen);
+    owner_name[olen] = '\0';
+    const qn_array_t *types = (const qn_array_t *)cbm_ht_get(r->by_name, owner_name);
+    for (int i = 0; types && i < types->count && i < REG_MAX_CANDIDATES; i++) {
+        if (cbm_label_is_type_like(cbm_registry_label_of(r, types->items[i])) &&
+            include_closure_defines(types->items[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool value_receiver_blind(const cbm_registry_t *r, const qn_array_t *arr,
                                  const char *callee_name, const char *chosen, const char *module_qn,
                                  const char **import_vals, int import_count, CBMLanguage lang) {
@@ -2379,6 +2516,9 @@ static bool value_receiver_blind(const cbm_registry_t *r, const qn_array_t *arr,
             if (arr->items[i] != chosen && seg_is_hint_owner(root, arr->items[i])) {
                 return false;
             }
+        }
+        if (include_closure_reaches(r, chosen)) {
+            return false; /* declared in a header the caller includes */
         }
     }
     return true;

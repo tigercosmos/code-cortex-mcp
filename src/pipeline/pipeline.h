@@ -479,6 +479,16 @@ cbm_resolution_t cbm_registry_resolve_ref(const cbm_registry_t *r, const char *r
  * the end. The cache MUST be invalidated between files because
  * is_import_reachable's truth depends on the file's import_vals. */
 void cbm_registry_reach_cache_begin(int estimated_capacity);
+
+/* Per-file include scope for the CALLS receiver gate (C/C++): the calling
+ * file's File node in `gb`. The gate admits a name-only member call whose
+ * candidate (or a type named like its owner) is defined in a file reachable
+ * from it over IMPORTS edges -- the file's direct and transitive includes.
+ * The closure is built lazily, on the first gate question of the file, and
+ * freed by _end. Thread-local, like the caches below; NULL arguments leave no
+ * scope (no include evidence). */
+void cbm_registry_include_scope_begin(const cbm_gbuf_t *gb, const cbm_gbuf_node_t *file_node);
+void cbm_registry_include_scope_end(void);
 void cbm_registry_reach_cache_end(void);
 
 /* Per-file import-map prefix → module-QN hash. Turns the linear

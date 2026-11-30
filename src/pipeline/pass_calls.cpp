@@ -1039,6 +1039,13 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
         char *module_qn = cbm_pipeline_fqn_module_dir(ctx->project_name, rel,
                                                       pc_module_is_dir(files[i].language));
 
+        /* C/C++: the receiver gate's include evidence (registry.cpp). */
+        if (files[i].language == CBM_LANG_C || files[i].language == CBM_LANG_CPP) {
+            char *file_qn = cbm_pipeline_fqn_compute(ctx->project_name, rel, "__file__");
+            cbm_registry_include_scope_begin(ctx->gbuf, cbm_gbuf_find_by_qn(ctx->gbuf, file_qn));
+            free(file_qn);
+        }
+
         /* Resolve each call */
         CBMHashTable *lsp_idx = seq_lsp_idx_build(result);
         for (int c = 0; c < result->calls.count; c++) {
@@ -1056,6 +1063,7 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
             }
         }
         seq_lsp_idx_free(lsp_idx);
+        cbm_registry_include_scope_end();
 
         free(module_qn);
         free_import_map(imp_keys, imp_vals, imp_count);

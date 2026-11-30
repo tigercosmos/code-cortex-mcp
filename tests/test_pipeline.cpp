@@ -12686,6 +12686,72 @@ TEST(pipeline_unresolved_route_verb_call_is_no_self_call) {
     PASS();
 }
 
+/* Integration graph bisect, fork-side fix to group C (seq, incremental and
+ * parallel through rank_probe): the C++ receiver gate takes a candidate
+ * declared in the caller's include closure as evidence. leveldb's `s.ok()`
+ * binds Status::ok in include/leveldb/status.h, which db_impl.cc reaches only
+ * through include/leveldb/db.h; the gate's import test compared header File
+ * QNs with member QNs and never matched (590 refusals, ~45% right). A file
+ * whose closure holds no candidate is still refused. */
+static const char INCL_STATUS_H[] = "include/kv/status.h";
+static const char INCL_BUILDER_H[] = "other/builder.h";
+static const char INCL_CALLER_PATH[] = "db/db_impl.cc";
+static const char INCL_CALLER[] = "#include \"kv/db.h\"\n\nnamespace kv {\n"
+                                  "bool Recover(const char *name) {\n  auto s = Open(name);\n"
+                                  "  return s.ok();\n}\n}  // namespace kv\n";
+static const char INCL_LONELY_PATH[] = "db/lonely.cc";
+static const char INCL_LONELY[] = "bool Lonely(int s) { return s.ok(); }\n";
+static void group_c_fix_fixture(const char *tmp) {
+    write_temp_file(tmp, INCL_STATUS_H,
+                    "#pragma once\nnamespace kv {\nclass Status {\n public:\n"
+                    "  bool ok() const { return code_ == 0; }\n private:\n  int code_ = 0;\n};\n"
+                    "}  // namespace kv\n");
+    write_temp_file(tmp, "include/kv/db.h",
+                    "#pragma once\n#include \"kv/status.h\"\nnamespace kv {\n"
+                    "Status Open(const char *name);\n}  // namespace kv\n");
+    write_temp_file(tmp, INCL_BUILDER_H,
+                    "#pragma once\nclass TableBuilder {\n public:\n"
+                    "  bool ok() const { return true; }\n};\n");
+    write_temp_file(tmp, INCL_CALLER_PATH, INCL_CALLER);
+    write_temp_file(tmp, INCL_LONELY_PATH, INCL_LONELY);
+}
+
+TEST(pipeline_group_c_bisect_fixes_full_incremental_parallel) {
+    static const struct {
+        const char *source;
+        const char *target;
+        const char *file;
+        const char *other;
+        const char *caller_path;
+        const char *caller;
+        int expect;
+    } cases[] = {
+        {"Recover", "ok", INCL_STATUS_H, INCL_BUILDER_H, INCL_CALLER_PATH, INCL_CALLER, 1},
+        {"Lonely", "ok", INCL_STATUS_H, INCL_BUILDER_H, INCL_LONELY_PATH, INCL_LONELY, 0},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char tmp[256];
+        snprintf(tmp, sizeof(tmp), "/tmp/cbm_cfix_%zu_XXXXXX", i);
+        ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+        group_c_fix_fixture(tmp);
+        rank_probe_t r;
+        rank_probe(tmp, cases[i].caller_path, cases[i].caller, cases[i].source, cases[i].target,
+                   cases[i].file, cases[i].other, &r);
+        th_rmtree(tmp);
+        int want = cases[i].expect;
+        bool others_zero = r.other[0] == 0 && r.other[1] == 0 && r.other[2] == 0;
+        if (r.want[0] != want || r.want[1] != want || r.want[2] != want || !others_zero) {
+            char why[256];
+            snprintf(why, sizeof(why),
+                     "%s -> %s: want %d, got full %d incremental %d parallel %d, other %d %d %d",
+                     cases[i].source, cases[i].target, want, r.want[0], r.want[1], r.want[2],
+                     r.other[0], r.other[1], r.other[2]);
+            FAIL(why);
+        }
+    }
+    PASS();
+}
+
 /* Edges of `type` into `target_id`. */
 static int jgen_edges_into(cbm_store_t *s, int64_t target_id, const char *type) {
     cbm_edge_t *edges = NULL;
@@ -20782,6 +20848,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_registry_test_caller_ranks_test_helpers_full_and_incremental);
     RUN_TEST(pipeline_registry_receiver_gate_full_and_incremental);
     RUN_TEST(pipeline_unresolved_route_verb_call_is_no_self_call);
+    RUN_TEST(pipeline_group_c_bisect_fixes_full_incremental_parallel);
     RUN_TEST(pipeline_csharp_keyword_receiver_no_name_guess_issue2121);
     RUN_TEST(pipeline_csharp_keyword_receiver_no_name_guess_issue2121_parallel);
     RUN_TEST(pipeline_java_record_accessor_binds_the_record);

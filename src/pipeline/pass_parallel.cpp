@@ -3796,6 +3796,14 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
          * 98.7% hot spot in resolve_file_calls (881 of 893s CPU). */
         cbm_registry_resolve_cache_begin(result->calls.count + result->usages.count + 64);
 
+        /* C/C++: the receiver gate's include evidence. MUST match pass_calls.cpp. */
+        if (lang == CBM_LANG_C || lang == CBM_LANG_CPP) {
+            char *file_qn = cbm_pipeline_fqn_compute(rc->project_name, rel, "__file__");
+            cbm_registry_include_scope_begin(rc->main_gbuf,
+                                             cbm_gbuf_find_by_qn(rc->main_gbuf, file_qn));
+            free(file_qn);
+        }
+
         char *module_qn =
             cbm_pipeline_fqn_module_dir(rc->project_name, rel, pp_module_is_dir(lang));
 
@@ -3933,6 +3941,7 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
         cbm_registry_reach_cache_end();
         cbm_registry_import_map_cache_end();
         cbm_registry_resolve_cache_end();
+        cbm_registry_include_scope_end();
 
         free(module_qn);
         free_import_map(imp_keys, imp_vals, imp_count);
