@@ -1034,8 +1034,8 @@ static void extract_worker(int worker_id, void *ctx_ptr) {
 
         uint64_t file_t0 = extract_now_ns();
 
-        const CBMExtractOptions extract_options = {.defer_cpp_operators = true,
-                                                   .deduplicate_usages = true};
+        const CBMExtractOptions extract_options = {
+            .defer_cpp_operators = true, .deduplicate_usages = true, .repo_root = ec->repo_path};
         CBMFileResult *result = cbm_extract_file_with_options(
             source, source_len, fi->language, ec->project_name, fi->rel_path, CBM_EXTRACT_BUDGET,
             cbm_cc_index_defines(ec->cc_index, fi->rel_path),

@@ -10015,8 +10015,8 @@ TEST(preprocess_authored_line_control_preserves_expansion_without_map) {
                          "#line 1 \"calls.c\"\n"
                          "int target(int);\n"
                          "int caller(int x) { return CALL_TARGET(x); }\n";
-    CBMPreprocessedSource *pp = cbm_preprocess_with_map(
-        source, (int)strlen(source), "calls.c", NULL, NULL, 0);
+    CBMPreprocessedSource *pp =
+        cbm_preprocess_with_map(source, (int)strlen(source), "calls.c", NULL, NULL, 0, NULL);
     ASSERT_NOT_NULL(pp);
     ASSERT_NOT_NULL(pp->source);
     ASSERT_NOT_NULL(strstr(pp->source, "target"));
@@ -10083,6 +10083,39 @@ TEST(preprocess_line_control_provenance_survives_token_lifecycle) {
     PASS();
 }
 
+/* A header's authored `#line` claims the includer's name. Its tokens then carry
+ * the main file's index, so they reach the expanded buffer although upstream
+ * 0fe36012 keeps header bodies out of it; the fork's line-control guard makes
+ * the map prove nothing, and the raw calls stay. The header is resolved
+ * against the repository root (the reader), never the process working
+ * directory. */
+static char *pp_test_read_file(const void *userdata, const char *rel_path, size_t *out_len) {
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s", (const char *)userdata, rel_path);
+    FILE *f = cbm_fopen(path, "rb");
+    if (!f) {
+        return NULL;
+    }
+    std::string text;
+    char buf[4096];
+    size_t got = 0;
+    while ((got = fread(buf, 1, sizeof(buf), f)) > 0) {
+        text.append(buf, got);
+    }
+    fclose(f);
+    char *out = static_cast<char *>(malloc(text.size() + 1));
+    if (out) {
+        memcpy(out, text.c_str(), text.size() + 1);
+        *out_len = text.size();
+    }
+    return out;
+}
+
+static void pp_test_release(const void *userdata, char *data) {
+    (void)userdata;
+    free(data);
+}
+
 TEST(preprocess_header_line_spoof_invalidates_map_and_keeps_raw_calls) {
     char tmpdir[512];
     snprintf(tmpdir, sizeof(tmpdir), "%s/cbm_header_line_XXXXXX", cbm_tmpdir());
@@ -10095,14 +10128,14 @@ TEST(preprocess_header_line_spoof_invalidates_map_and_keeps_raw_calls) {
                               "int target(int);\n"
                               "static int header_caller(int x) { return target(x); }\n"), 0);
     ASSERT_EQ(fclose(header), 0);
-    const char *includes[] = {tmpdir, NULL};
+    CBMIncludeReader reader = {pp_test_read_file, pp_test_release, tmpdir};
     const char *source = "#define CALL_TARGET(x) target(x)\n"
                          "#include \"spoof.h\"\n"
                          "int target(int);\n"
                          "int caller(int x) { return target(x) + CALL_TARGET(x); }\n";
     for (int cpp_mode : {0, 1}) {
-        CBMPreprocessedSource *pp = cbm_preprocess_with_map(
-            source, (int)strlen(source), "calls.c", NULL, includes, cpp_mode);
+        CBMPreprocessedSource *pp = cbm_preprocess_with_map(source, (int)strlen(source), "calls.c",
+                                                            NULL, NULL, cpp_mode, &reader);
         ASSERT_NOT_NULL(pp);
         ASSERT_NOT_NULL(pp->source);
         ASSERT_NOT_NULL(strstr(pp->source, "header_caller"));
@@ -10112,16 +10145,13 @@ TEST(preprocess_header_line_spoof_invalidates_map_and_keeps_raw_calls) {
             ASSERT_EQ(pp->original_line_by_expanded_line[i], 0u);
             ASSERT_EQ(pp->belongs_to_main_file[i], 0);
         }
-        char *expanded = cbm_preprocess(
-            source, (int)strlen(source), "calls.c", NULL, includes, cpp_mode);
-        ASSERT_NOT_NULL(expanded);
-        ASSERT_STR_EQ(expanded, pp->source);
-        cbm_preprocess_free(expanded);
         cbm_preprocessed_source_free(pp);
     }
     for (CBMLanguage language : {CBM_LANG_C, CBM_LANG_CPP, CBM_LANG_CUDA}) {
-        CBMFileResult *r = cbm_extract_file(source, (int)strlen(source), language,
-                                           "t", "calls.c", 0, NULL, includes);
+        CBMExtractOptions options = {};
+        options.repo_root = tmpdir;
+        CBMFileResult *r = cbm_extract_file_with_options(source, (int)strlen(source), language, "t",
+                                                         "calls.c", 0, NULL, NULL, &options);
         ASSERT_NOT_NULL(r);
         int calls = 0;
         for (int i = 0; i < r->calls.count; ++i) {
@@ -10140,6 +10170,84 @@ TEST(preprocess_header_line_spoof_invalidates_map_and_keeps_raw_calls) {
     PASS();
 }
 
+/* FORK (with upstream 0fe36012): compile_commands.json include directories
+ * (absolute, pass_compile_commands) still reach the #include lookup, but only
+ * through the repository root: a directory inside the root resolves like the
+ * includer's own directory (quoted and angle-bracket names, and
+ * __has_include), one outside the root resolves nothing. Without a root
+ * nothing resolves, whatever the working directory holds. */
+static int pp_calls_named(const CBMFileResult *r, const char *name) {
+    int n = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        n += r->calls.items[i].callee_name && strcmp(r->calls.items[i].callee_name, name) == 0;
+    }
+    return n;
+}
+
+TEST(preprocess_include_dirs_resolve_inside_repo_root) {
+    char tmpdir[512];
+    snprintf(tmpdir, sizeof(tmpdir), "%s/cbm_incdirs_XXXXXX", cbm_tmpdir());
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmpdir));
+    char root[600];
+    char inc[700];
+    char outside[700];
+    snprintf(root, sizeof(root), "%s/repo", tmpdir);
+    snprintf(inc, sizeof(inc), "%s/include", root);
+    snprintf(outside, sizeof(outside), "%s/outside", tmpdir);
+    char path[800];
+    snprintf(path, sizeof(path), "%s/cfg", inc);
+    ASSERT_TRUE(cbm_mkdir_p(path, 0755));
+    ASSERT_TRUE(cbm_mkdir_p(outside, 0755));
+    char m_path[900];
+    char o_path[900];
+    snprintf(m_path, sizeof(m_path), "%s/cfg/m.h", inc);
+    snprintf(o_path, sizeof(o_path), "%s/o.h", outside);
+    FILE *f = cbm_fopen(m_path, "wb");
+    ASSERT_NOT_NULL(f);
+    fputs("#define DO_IN(x) in_target(x)\n", f);
+    fclose(f);
+    f = cbm_fopen(o_path, "wb");
+    ASSERT_NOT_NULL(f);
+    fputs("#define DO_OUT(x) out_target(x)\n", f);
+    fclose(f);
+    const char *source = "#define A_LOCAL 1\n"
+                         "#include <cfg/m.h>\n"
+                         "#include \"o.h\"\n"
+                         "#if __has_include(\"cfg/m.h\")\n"
+                         "#define PICK(x) yes_target(x)\n"
+                         "#else\n"
+                         "#define PICK(x) no_target(x)\n"
+                         "#endif\n"
+                         "int f(int v) { return DO_IN(v) + DO_OUT(v) + PICK(v); }\n";
+    const char *includes[] = {inc, outside, NULL};
+    for (int with_root = 0; with_root < 2; with_root++) {
+        CBMExtractOptions options = {};
+        options.repo_root = with_root ? root : NULL;
+        CBMFileResult *r =
+            cbm_extract_file_with_options(source, (int)strlen(source), CBM_LANG_CPP, "t",
+                                          "src/a.cpp", 0, NULL, includes, &options);
+        ASSERT_NOT_NULL(r);
+        if (with_root) {
+            ASSERT_GTE(pp_calls_named(r, "in_target"), 1);  /* in-tree include dir */
+            ASSERT_GTE(pp_calls_named(r, "yes_target"), 1); /* __has_include through it */
+            ASSERT_EQ(pp_calls_named(r, "no_target"), 0);
+        } else {
+            ASSERT_EQ(pp_calls_named(r, "in_target"), 0); /* no root: nothing resolves */
+            ASSERT_GTE(pp_calls_named(r, "no_target"), 1);
+        }
+        ASSERT_EQ(pp_calls_named(r, "out_target"), 0); /* outside the root: never */
+        cbm_free_result(r);
+    }
+    cbm_unlink(m_path);
+    cbm_unlink(o_path);
+    cbm_rmdir(path);
+    cbm_rmdir(inc);
+    cbm_rmdir(root);
+    cbm_rmdir(outside);
+    cbm_rmdir(tmpdir);
+    PASS();
+}
+
 TEST(preprocess_line_control_tracks_parser_newline_variants) {
     // simplecpp normalizes bare CR to newline and accepts whitespace after
     // the backslash token before joining lines. These bypass a LF-only scan.
@@ -10150,7 +10258,7 @@ TEST(preprocess_line_control_tracks_parser_newline_variants) {
         source += "int target(int);\nint caller(int x) { return CALL_TARGET(x); }\n";
         for (int cpp_mode : {0, 1}) {
             CBMPreprocessedSource *pp = cbm_preprocess_with_map(
-                source.data(), (int)source.size(), "calls.c", NULL, NULL, cpp_mode);
+                source.data(), (int)source.size(), "calls.c", NULL, NULL, cpp_mode, NULL);
             ASSERT_NOT_NULL(pp);
             ASSERT_NOT_NULL(pp->source);
             ASSERT_NOT_NULL(strstr(pp->source, "caller"));
@@ -10178,8 +10286,8 @@ TEST(preprocess_line_control_text_is_not_directive_provenance) {
                          "int target(int);\n"
                          "int caller(int x) { return CALL_TARGET(x); }\n";
     for (int cpp_mode : {0, 1}) {
-        CBMPreprocessedSource *pp = cbm_preprocess_with_map(
-            source, (int)strlen(source), "calls.c", NULL, NULL, cpp_mode);
+        CBMPreprocessedSource *pp = cbm_preprocess_with_map(source, (int)strlen(source), "calls.c",
+                                                            NULL, NULL, cpp_mode, NULL);
         ASSERT_NOT_NULL(pp);
         bool physical_caller = false;
         for (int i = 1; i <= pp->expanded_line_count; ++i) {
@@ -13735,6 +13843,7 @@ SUITE(extraction) {
     RUN_TEST(preprocess_authored_line_control_preserves_expansion_without_map);
     RUN_TEST(preprocess_line_control_provenance_survives_token_lifecycle);
     RUN_TEST(preprocess_header_line_spoof_invalidates_map_and_keeps_raw_calls);
+    RUN_TEST(preprocess_include_dirs_resolve_inside_repo_root);
     RUN_TEST(preprocess_line_control_tracks_parser_newline_variants);
     RUN_TEST(preprocess_line_control_text_is_not_directive_provenance);
     RUN_TEST(extract_preprocessed_call_rejects_authored_logical_lines);

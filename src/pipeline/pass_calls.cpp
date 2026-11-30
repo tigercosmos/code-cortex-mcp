@@ -984,10 +984,13 @@ static CBMFileResult *calls_get_or_extract(cbm_pipeline_ctx_t *ctx, int idx,
     if (!src) {
         return NULL;
     }
-    CBMFileResult *r =
-        cbm_extract_file(src, slen, fi->language, ctx->project_name, fi->rel_path,
-                         CBM_EXTRACT_BUDGET, cbm_cc_index_defines(ctx->cc_index, fi->rel_path),
-                         cbm_cc_index_includes(ctx->cc_index, fi->rel_path));
+    /* The repository root resolves the C-family #include lookup (upstream
+     * 0fe36012); the same as the definitions pass, so a re-extract matches. */
+    const CBMExtractOptions extract_options = {.repo_root = ctx->repo_path};
+    CBMFileResult *r = cbm_extract_file_with_options(
+        src, slen, fi->language, ctx->project_name, fi->rel_path, CBM_EXTRACT_BUDGET,
+        cbm_cc_index_defines(ctx->cc_index, fi->rel_path),
+        cbm_cc_index_includes(ctx->cc_index, fi->rel_path), &extract_options);
     free(src);
     if (r) {
         *owned = true;

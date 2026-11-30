@@ -868,6 +868,12 @@ CBMFileResult *cbm_extract_file(const char *source, int source_len, CBMLanguage 
 typedef struct {
     bool defer_cpp_operators;
     bool deduplicate_usages; // Keep one reference per enclosing scope, preserving first occurrence.
+    /* The indexed repository root rel_path is relative to. The C-family
+     * preprocessed pass resolves #include names against it (preprocessor.h):
+     * a quoted name in the including file's directory, then the include_paths
+     * that lie inside the root. NULL resolves none. Never the process working
+     * directory (upstream 0fe36012). */
+    const char *repo_root;
 } CBMExtractOptions;
 CBMFileResult *cbm_extract_file_with_options(const char *source, int source_len,
                                              CBMLanguage language, const char *project,

@@ -469,9 +469,12 @@ int cbm_pipeline_pass_usages(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *fil
                 errors++;
                 continue;
             }
-            result = cbm_extract_file(source, source_len, files[i].language, ctx->project_name, rel,
-                                      CBM_EXTRACT_BUDGET, cbm_cc_index_defines(ctx->cc_index, rel),
-                                      cbm_cc_index_includes(ctx->cc_index, rel));
+            /* Same #include root as the definitions pass (upstream 0fe36012). */
+            const CBMExtractOptions extract_options = {.repo_root = ctx->repo_path};
+            result = cbm_extract_file_with_options(
+                source, source_len, files[i].language, ctx->project_name, rel, CBM_EXTRACT_BUDGET,
+                cbm_cc_index_defines(ctx->cc_index, rel), cbm_cc_index_includes(ctx->cc_index, rel),
+                &extract_options);
             free(source);
             if (!result) {
                 errors++;

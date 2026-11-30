@@ -19,6 +19,7 @@
 #include "foundation/compat.h"
 #include "foundation/compat_fs.h"  // cbm_fopen — crash-supervisor per-file marker write
 #include "foundation/hash_table.h" // CBMHashTable — crash-supervisor quarantine set
+#include "foundation/limits.h"     // cbm_max_file_bytes — headers read by the #include lookup
 #include "foundation/platform.h"   // cbm_safe_getenv — marker/quarantine paths
 #include "tree_sitter/api.h" // TSParser, TSNode, TSTree, TSInput, TSLanguage, TSPoint, TSParseOptions, TSParseState
 #include "foundation/constants.h"
@@ -4060,6 +4061,117 @@ int cbm_test_enclosing_sweep_mismatches(const CBMFileResult *result) {
 }
 #endif
 
+/* ── #include lookup of the preprocessed pass (upstream 0fe36012, #2993) ──
+ * Quoted #include names of the C-family second pass resolve against the
+ * indexed repository root: preprocessor.cpp hands over a normalised,
+ * root-relative name, and the header is read only when it is part of the tree
+ * the way discovery sees the tree -- every component below the root a
+ * directory or a regular file, none a symlink or junction (discovery skips
+ * those), within the per-file size cap. Paths are UTF-8, opened through
+ * cbm_fopen. Nothing here depends on the process working directory. */
+typedef struct {
+    const char *root;
+} cbm_include_tree_t;
+
+/* True when every component of `path` after its first `root_len` bytes is a
+ * directory, the last one a regular file; *size receives that file's size. */
+static bool include_path_in_tree(char *path, size_t root_len, int64_t *size) {
+    char *component = path + root_len;
+    for (;;) {
+        char *slash = strchr(component, '/');
+        if (slash) {
+            *slash = '\0';
+        }
+        bool ok = !cbm_is_link(path) && (slash ? cbm_is_dir(path) : cbm_is_regular_file(path));
+        cbm_stat_t st;
+        if (ok && !slash) {
+            ok = cbm_stat(path, &st) == 0;
+        }
+        if (slash) {
+            *slash = '/';
+        }
+        if (!ok) {
+            return false;
+        }
+        if (!slash) {
+            *size = (int64_t)st.st_size;
+            return true;
+        }
+        component = slash + 1;
+    }
+}
+
+static char *include_tree_read(const void *userdata, const char *rel_path, size_t *out_len) {
+    const cbm_include_tree_t *tree = (const cbm_include_tree_t *)userdata;
+    size_t root_len = strlen(tree->root);
+    bool sep = root_len > 0 && tree->root[root_len - 1] != '/' && tree->root[root_len - 1] != '\\';
+    char path[CBM_SZ_4K];
+    int written = snprintf(path, sizeof(path), "%s%s%s", tree->root, sep ? "/" : "", rel_path);
+    if (!rel_path[0] || written < 0 || (size_t)written >= sizeof(path)) {
+        return NULL;
+    }
+    int64_t size = 0;
+    if (!include_path_in_tree(path, root_len + (sep ? 1 : 0), &size) || size < 0 ||
+        size > (int64_t)cbm_max_file_bytes()) {
+        return NULL;
+    }
+    FILE *f = cbm_fopen(path, "rb");
+    if (!f) {
+        return NULL;
+    }
+    char *data = (char *)malloc((size_t)size + 1);
+    size_t got = data && size > 0 ? fread(data, 1, (size_t)size, f) : 0;
+    (void)fclose(f);
+    if (data) {
+        data[got] = '\0';
+        *out_len = got;
+    }
+    return data;
+}
+
+static void include_tree_release(const void *userdata, char *data) {
+    (void)userdata;
+    free(data);
+}
+
+/* FORK: compile_commands.json -I/-isystem directories (pass_compile_commands,
+ * absolute) become root-relative include directories for the lookup when they
+ * lie inside `root`; a relative one is read as root-relative. Directories
+ * outside the root resolve nothing, like every other name outside the tree.
+ * NULL-terminated, in `a`; NULL when none remain. */
+static const char **include_dirs_in_tree(CBMArena *a, const char *root,
+                                         const char **include_paths) {
+    if (!root || !root[0] || !include_paths || !include_paths[0]) {
+        return NULL;
+    }
+    size_t root_len = strlen(root);
+    while (root_len > 1 && (root[root_len - 1] == '/' || root[root_len - 1] == '\\')) {
+        root_len--;
+    }
+    int n = 0;
+    while (include_paths[n]) {
+        n++;
+    }
+    const char **dirs = (const char **)cbm_arena_alloc(a, (size_t)(n + 1) * sizeof(*dirs));
+    if (!dirs) {
+        return NULL;
+    }
+    int kept = 0;
+    for (int i = 0; i < n; i++) {
+        const char *p = include_paths[i];
+        if (!p || !p[0]) {
+            continue;
+        }
+        if (p[0] != '/' && !(p[0] && p[1] == ':')) {
+            dirs[kept++] = p; /* relative: root-relative */
+        } else if (strncmp(p, root, root_len) == 0 && (p[root_len] == '\0' || p[root_len] == '/')) {
+            dirs[kept++] = p[root_len] ? p + root_len + 1 : "";
+        }
+    }
+    dirs[kept] = NULL;
+    return kept ? dirs : NULL;
+}
+
 /* The grammars built on tree-sitter-c: C, C++, CUDA, Objective-C, GLSL, HLSL,
  * ISPC and Slang (C# has no backslash line splices). */
 static bool c_splice_lang(CBMLanguage language) {
@@ -4481,8 +4593,13 @@ static CBMFileResult *extract_file_impl_body(const char *source, int source_len,
         char export_cands[CBM_EXPORT_MACRO_MAX][CBM_EXPORT_MACRO_NAME_MAX];
         int export_cand_count =
             cbm_export_macro_candidates(source, source_len, export_cands, CBM_EXPORT_MACRO_MAX);
+        const char *repo_root = options ? options->repo_root : NULL;
+        cbm_include_tree_t include_tree = {repo_root};
+        CBMIncludeReader include_reader = {include_tree_read, include_tree_release, &include_tree};
         CBMPreprocessedSource *preprocessed = cbm_preprocess_with_map(
-            source, source_len, rel_path, extra_defines, include_paths, language != CBM_LANG_C);
+            source, source_len, rel_path, extra_defines,
+            include_dirs_in_tree(scratch ? scratch : a, repo_root, include_paths),
+            language != CBM_LANG_C, repo_root && repo_root[0] ? &include_reader : NULL);
         if (preprocessed && preprocessed->source) {
             char *expanded = preprocessed->source;
             int expanded_len = (int)strlen(expanded);
