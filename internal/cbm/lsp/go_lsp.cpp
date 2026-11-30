@@ -498,8 +498,12 @@ const CBMType* go_eval_expr_type(GoLSPContext* ctx, TSNode node) {
         if (!name) return cbm_type_unknown();
 
         // Check scope first
+        // Any binding in scope is the name, typed or not: a local of unknown
+        // type never falls through to a package-level symbol of its name
+        // (`display := strings.NewReader(..)` beside `var display Printer`).
         const CBMType* t = cbm_scope_lookup(ctx->current_scope, name);
-        if (!cbm_type_is_unknown(t)) return t;
+        if (cbm_scope_contains(ctx->current_scope, name))
+            return t ? t : cbm_type_unknown();
         // A type the function declares itself (a conversion `T(x)`)
         if (go_type_shadowed(ctx, name))
             return cbm_type_unknown();
@@ -909,8 +913,10 @@ const CBMType* go_eval_expr_type(GoLSPContext* ctx, TSNode node) {
 
     // --- Func literal (closure) ---
     if (strcmp(kind, "func_literal") == 0) {
-        // Process the closure body to resolve calls with captured scope
-        go_walk_func_literal(ctx, node);
+        // Its body is walked where the walker reaches the literal
+        // (resolve_calls_in_node_inner -> go_walk_func_literal), once: walking
+        // it here too doubled every row of a `f := func() {...}` body, and the
+        // parallel cross-file gate counted the duplicates as resolved calls.
 
         // Build full FUNC type with param/return types from AST
         const CBMType* pt_arr[16];

@@ -20192,6 +20192,71 @@ TEST(pipeline_go_local_types_shadow_only_their_block) {
     return go_twins("block", go_blocktype_files, go_blocktype_check);
 }
 
+/* A local whose type the walker cannot tell is still the name: it never
+ * falls through to a typed package-level var of the same name in another
+ * file (`var display Printer` beside `display := strings.NewReader(..)`;
+ * also a range variable and a parameter). Found on etcd by the integration
+ * precision check. */
+static const GoTwinFile go_shadowvar_files[] = {
+    {"go.mod", go_twin_mod},
+    {"p/a.go", "package p\n\ntype Printer struct{}\n\nfunc (Printer) Get() int { return 1 }\n\n"
+               "var display Printer\n"},
+    {"p/b.go", "package p\n\nimport \"strings\"\n\n"
+               "func Use() int {\n\tdisplay := strings.NewReader(\"x\")\n\tdisplay.Get()\n"
+               "\treturn 0\n}\n\n"
+               "func Use2() {\n\tfor _, display := range []*strings.Reader{} {\n"
+               "\t\tdisplay.Get()\n\t}\n}\n\n"
+               "func Use3(display *strings.Reader) {\n\tdisplay.Get()\n}\n\n"
+               "func Pkg() int { return display.Get() }\n"},
+    {nullptr, nullptr}};
+
+static int go_shadowvar_check(sqlite3 *db, const char *mode) {
+    int wrong = go_twin_calls(db, "Use", "p.Printer.Get", true) +
+                go_twin_calls(db, "Use2", "p.Printer.Get", true) +
+                go_twin_calls(db, "Use3", "p.Printer.Get", true);
+    int pkg = go_twin_calls(db, "Pkg", "p.Printer.Get", true);
+    printf("  go shadowed package var (%s): LSP edges through locals=%d, package var Pkg=%d\n",
+           mode, wrong, pkg);
+    return !(wrong == 0 && pkg == 1);
+}
+
+TEST(pipeline_go_local_never_falls_through_to_package_var) {
+    return go_twins("shadowvar", go_shadowvar_files, go_shadowvar_check);
+}
+
+/* A closure assigned with `:=` whose body calls a stdlib method: its body is
+ * walked once, so the parallel cross-file gate (confident rows < calls) still
+ * sends the file to the cross pass and `info.ClientConfig()` on a type of
+ * another file resolves there, as on the sequential path (etcd
+ * client/pkg/transport). decoy/ declares the same method. */
+static const GoTwinFile go_closure_gate_files[] = {
+    {"go.mod", go_twin_mod},
+    {"p/listener.go",
+     "package p\n\nimport \"crypto/tls\"\n\ntype TLSInfo struct {\n"
+     "\tCertFile string\n}\n\n"
+     "func (info TLSInfo) ClientConfig() (*tls.Config, error) { return nil, nil }\n"},
+    {"decoy/d.go", "package decoy\n\ntype Info struct{}\n\n"
+                   "func (Info) ClientConfig() (int, error) { return 0, nil }\n"},
+    {"p/transport.go",
+     "package p\n\nimport (\n\t\"context\"\n\t\"net\"\n)\n\n"
+     "func NewTransport(info TLSInfo) error {\n"
+     "\t_, err := info.ClientConfig()\n\tvar dialer *net.Dialer\n"
+     "\tdialContext := func(ctx context.Context, x, addr string) (net.Conn, error) {\n"
+     "\t\treturn dialer.DialContext(ctx, \"unix\", addr)\n\t}\n"
+     "\t_ = dialContext\n\treturn err\n}\n"},
+    {nullptr, nullptr}};
+
+static int go_closure_gate_check(sqlite3 *db, const char *mode) {
+    int hit = go_twin_calls(db, "NewTransport", "p.TLSInfo.ClientConfig", true);
+    int decoy = go_twin_calls(db, "NewTransport", "decoy.Info.ClientConfig", false);
+    printf("  go := closure gate (%s): ClientConfig=%d decoy=%d\n", mode, hit, decoy);
+    return !(hit == 1 && decoy == 0);
+}
+
+TEST(pipeline_go_assigned_closure_keeps_the_cross_pass) {
+    return go_twins("closegate", go_closure_gate_files, go_closure_gate_check);
+}
+
 SUITE(pipeline) {
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound);
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound_parallel);
@@ -20726,6 +20791,8 @@ SUITE(go_pipeline) {
     RUN_TEST(pipeline_go_struct_fields_have_no_limit);
     RUN_TEST(pipeline_go_function_declared_types_are_not_the_package_types);
     RUN_TEST(pipeline_go_local_types_shadow_only_their_block);
+    RUN_TEST(pipeline_go_local_never_falls_through_to_package_var);
+    RUN_TEST(pipeline_go_assigned_closure_keeps_the_cross_pass);
 }
 
 /* ══════════════════════════════════════════════════════════════════
