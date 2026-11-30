@@ -1458,6 +1458,205 @@ TEST(golsp_crossfile_type_alias_method_prebuilt) {
     PASS();
 }
 
+/* ── Cross-file registrars: both routes (upstream bdc27776 and later) ── */
+
+/* One Go CBMLSPDef; every string borrowed. */
+static CBMLSPDef go_def(const char *qn, const char *short_name, const char *label,
+                        const char *module_qn) {
+    CBMLSPDef d = {};
+    d.qualified_name = qn;
+    d.short_name = short_name;
+    d.label = label;
+    d.def_module_qn = module_qn;
+    d.lang = CBM_LANG_GO;
+    return d;
+}
+
+/* Resolve `source` (module `module_qn`) against `defs` with the per-file
+ * registrar (shared=false) or the shared Tier-2 one; the number of resolved
+ * calls to exactly `callee`. */
+static int go_cross_hits(bool shared, const char *source, const char *module_qn, CBMLSPDef *defs,
+                         int def_count, const char **imp_names, const char **imp_qns, int imp_count,
+                         const char *callee) {
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMResolvedCallArray out = {0};
+    if (shared) {
+        CBMTypeRegistry *reg = cbm_go_build_cross_registry(&arena, defs, def_count);
+        if (reg) {
+            cbm_run_go_lsp_cross_with_registry(&arena, source, (int)strlen(source), module_qn, NULL,
+                                               reg, imp_names, imp_qns, imp_count, NULL, &out);
+        }
+    } else {
+        cbm_run_go_lsp_cross(&arena, source, (int)strlen(source), module_qn, NULL, defs, def_count,
+                             imp_names, imp_qns, imp_count, NULL, &out);
+    }
+    int hits = 0;
+    for (int i = 0; i < out.count; i++) {
+        if (out.items[i].callee_qn && strcmp(out.items[i].callee_qn, callee) == 0 &&
+            out.items[i].confidence > 0.0f) {
+            hits++;
+        }
+    }
+    cbm_arena_destroy(&arena);
+    return hits;
+}
+
+/* A method of Configuration registered before the struct makes a receiver
+ * placeholder first; after finalize a type lookup answers with the last
+ * entry of that name, so the struct's fields must sit on its own entry
+ * (helm's `cfg.Releases.Get`, upstream bdc27776). */
+static int go_registry_field_case(bool shared) {
+    const char *source = "package main\n\n"
+                         "import \"p/cfg\"\n\n"
+                         "func run(c *cfg.Configuration) string {\n"
+                         "\treturn c.Releases.Get(\"x\")\n}\n";
+    CBMLSPDef defs[5] = {go_def("test.main.run", "run", "Function", "test.main"),
+                         go_def("p.cfg.Configuration.hook", "hook", "Method", "p.cfg"),
+                         go_def("p.cfg.Configuration", "Configuration", "Struct", "p.cfg"),
+                         go_def("p.cfg.Storage", "Storage", "Struct", "p.cfg"),
+                         go_def("p.cfg.Storage.Get", "Get", "Method", "p.cfg")};
+    defs[1].receiver_type = "p.cfg.Configuration";
+    defs[2].field_defs = "Releases:*Storage";
+    defs[4].receiver_type = "p.cfg.Storage";
+    defs[4].return_types = "string";
+    const char *imp_names[] = {"cfg"};
+    const char *imp_qns[] = {"p.cfg"};
+    int hits = go_cross_hits(shared, source, "test.main", defs, 5, imp_names, imp_qns, 1,
+                             "p.cfg.Storage.Get");
+    printf("  go registry (%s): run -> Storage.Get resolved %d\n", shared ? "shared" : "per-file",
+           hits);
+    ASSERT_EQ(hits, 1);
+    PASS();
+}
+
+TEST(golsp_cross_fields_survive_an_earlier_receiver_per_file) {
+    return go_registry_field_case(false);
+}
+
+TEST(golsp_cross_fields_survive_an_earlier_receiver_shared) {
+    return go_registry_field_case(true);
+}
+
+/* A field text `store.Storage` written in package cfg reaches the registry as
+ * "p.cfg.store.Storage"; a file importing both cfg and store requalifies it
+ * through the LAST alias segment (store's), never cfg's own segment, whatever
+ * the import order (fork-side, found porting upstream bdc27776). */
+static int go_requalify_case(bool shared) {
+    const char *source = "package main\n\n"
+                         "import (\n\t\"p/cfg\"\n\t\"p/store\"\n)\n\n"
+                         "func run(c *cfg.Configuration) string {\n"
+                         "\treturn c.Releases.Get(\"x\")\n}\n\n"
+                         "func keep(s *store.Storage) string { return s.Get(\"y\") }\n";
+    CBMLSPDef defs[4] = {go_def("p.cfg.Configuration.hook", "hook", "Method", "p.cfg"),
+                         go_def("p.cfg.Configuration", "Configuration", "Struct", "p.cfg"),
+                         go_def("p.store.Storage", "Storage", "Struct", "p.store"),
+                         go_def("p.store.Storage.Get", "Get", "Method", "p.store")};
+    defs[0].receiver_type = "p.cfg.Configuration";
+    defs[1].field_defs = "Releases:*store.Storage";
+    defs[3].receiver_type = "p.store.Storage";
+    defs[3].return_types = "string";
+    const char *imp_names[] = {"cfg", "store"};
+    const char *imp_qns[] = {"p.cfg", "p.store"};
+    int hits = go_cross_hits(shared, source, "test.main", defs, 4, imp_names, imp_qns, 2,
+                             "p.store.Storage.Get");
+    printf("  go requalify (%s): Storage.Get resolved %d (run + keep)\n",
+           shared ? "shared" : "per-file", hits);
+    ASSERT_EQ(hits, 2);
+    PASS();
+}
+
+TEST(golsp_cross_field_text_requalified_by_last_alias_per_file) {
+    return go_requalify_case(false);
+}
+
+TEST(golsp_cross_field_text_requalified_by_last_alias_shared) {
+    return go_requalify_case(true);
+}
+
+/* `package svc` and `package svc_test` in one directory both declare a struct
+ * S (one QN): which S a lookup answers with depends on file order, so a field
+ * they declare differently is registered for neither, and the answer is the
+ * same in both orders. Build variants that agree keep their fields. */
+static int go_shared_qn_case(bool shared) {
+    const char *source = "package svc_test\n\n"
+                         "func run(s *S) string { return s.X.Get() }\n";
+    CBMLSPDef real_s = go_def("p.svc.S", "S", "Struct", "p.svc");
+    real_s.field_defs = "X:*Real";
+    CBMLSPDef fake_s = real_s;
+    fake_s.field_defs = "X:*Fake";
+    CBMLSPDef rest[4] = {go_def("p.svc.Real", "Real", "Struct", "p.svc"),
+                         go_def("p.svc.Real.Get", "Get", "Method", "p.svc"),
+                         go_def("p.svc.Fake", "Fake", "Struct", "p.svc"),
+                         go_def("p.svc.Fake.Get", "Get", "Method", "p.svc")};
+    rest[1].receiver_type = "p.svc.Real";
+    rest[1].return_types = "string";
+    rest[3].receiver_type = "p.svc.Fake";
+    rest[3].return_types = "string";
+    int hits[2][2];
+    for (int order = 0; order < 2; order++) {
+        CBMLSPDef defs[6] = {order ? fake_s : real_s, order ? real_s : fake_s};
+        memcpy(defs + 2, rest, sizeof(rest));
+        hits[order][0] =
+            go_cross_hits(shared, source, "p.svc", defs, 6, NULL, NULL, 0, "p.svc.Real.Get");
+        hits[order][1] =
+            go_cross_hits(shared, source, "p.svc", defs, 6, NULL, NULL, 0, "p.svc.Fake.Get");
+    }
+    printf("  go shared QN (%s): order A real=%d fake=%d, order B real=%d fake=%d\n",
+           shared ? "shared" : "per-file", hits[0][0], hits[0][1], hits[1][0], hits[1][1]);
+    ASSERT_EQ(hits[0][0] + hits[0][1] + hits[1][0] + hits[1][1], 0);
+    /* Build variants of one struct: the same fields give one answer in every
+     * order, so the fields stay. */
+    CBMLSPDef variants[6] = {real_s, real_s};
+    memcpy(variants + 2, rest, sizeof(rest));
+    int same = go_cross_hits(shared, source, "p.svc", variants, 6, NULL, NULL, 0, "p.svc.Real.Get");
+    /* Variants that differ elsewhere (prometheus' labels.Builder: one adds
+     * fields) keep the field they declare alike, in both orders. */
+    CBMLSPDef wider = real_s;
+    wider.field_defs = "X:*Real|Extra:int";
+    int partial[2];
+    for (int order = 0; order < 2; order++) {
+        CBMLSPDef defs[6] = {order ? wider : real_s, order ? real_s : wider};
+        memcpy(defs + 2, rest, sizeof(rest));
+        partial[order] =
+            go_cross_hits(shared, source, "p.svc", defs, 6, NULL, NULL, 0, "p.svc.Real.Get");
+    }
+    printf("  go shared QN (%s): same fields real=%d, agreed field %d/%d\n",
+           shared ? "shared" : "per-file", same, partial[0], partial[1]);
+    ASSERT_EQ(same, 1);
+    ASSERT_EQ(partial[0], 1);
+    ASSERT_EQ(partial[1], 1);
+    PASS();
+}
+
+TEST(golsp_cross_shared_type_qn_keeps_only_agreed_fields_per_file) {
+    return go_shared_qn_case(false);
+}
+
+TEST(golsp_cross_shared_type_qn_keeps_only_agreed_fields_shared) {
+    return go_shared_qn_case(true);
+}
+
+/* A closure parameter is typed wherever the literal stands, here as a
+ * composite literal's field value (a test table), not only where the literal
+ * is evaluated (upstream dfa84677). */
+TEST(golsp_closure_param_in_composite_literal) {
+    const char *source = "package main\n\n"
+                         "type Store struct{ n int }\n\n"
+                         "func (s *Store) Get(k string) string { return k }\n\n"
+                         "type stub struct {\n\trun func(s *Store) string\n}\n\n"
+                         "func Closure() string {\n"
+                         "\ttt := []stub{{run: func(s *Store) string { return s.Get(\"x\") }}}\n"
+                         "\treturn tt[0].run(nil)\n}\n";
+    CBMFileResult *r = extract_go(source);
+    ASSERT_NOT_NULL(r);
+    int idx = require_resolved(r, "Closure", "Store.Get");
+    ASSERT_GTE(idx, 0);
+    ASSERT_TRUE(r->resolved_calls.items[idx].confidence > 0.0f);
+    cbm_free_result(r);
+    PASS();
+}
+
 SUITE(go_lsp) {
     /* Single-file: param type inference */
     RUN_TEST(golsp_param_type_simple);
@@ -1575,4 +1774,11 @@ SUITE(go_lsp) {
     RUN_TEST(golsp_crossfile_init_caller_qn_per_file);
     RUN_TEST(golsp_crossfile_type_alias_method);
     RUN_TEST(golsp_crossfile_type_alias_method_prebuilt);
+    RUN_TEST(golsp_cross_fields_survive_an_earlier_receiver_per_file);
+    RUN_TEST(golsp_cross_fields_survive_an_earlier_receiver_shared);
+    RUN_TEST(golsp_cross_field_text_requalified_by_last_alias_per_file);
+    RUN_TEST(golsp_cross_field_text_requalified_by_last_alias_shared);
+    RUN_TEST(golsp_cross_shared_type_qn_keeps_only_agreed_fields_per_file);
+    RUN_TEST(golsp_cross_shared_type_qn_keeps_only_agreed_fields_shared);
+    RUN_TEST(golsp_closure_param_in_composite_literal);
 }

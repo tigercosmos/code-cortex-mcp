@@ -1,6 +1,7 @@
 #include "go_lsp.h"
 #include "lsp_node_iter.h"
 #include "../helpers.h"
+#include "../../../src/foundation/hash_table.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -323,6 +324,44 @@ static void go_unify_type(const CBMType* param_type, const CBMType* arg_type,
 }
 
 // --- go_eval_expr_type: recursive expression type evaluator ---
+
+/* Walk a closure's body in a child scope (inheriting every outer binding)
+ * with its declared parameters bound: `func(reg *httpmock.Registry) {
+ * reg.Register(...) }` types `reg` wherever the literal stands (an argument,
+ * an assignment, a composite literal's field value; upstream dfa84677). */
+static void go_walk_func_literal(GoLSPContext *ctx, TSNode node) {
+    TSNode body = ts_node_child_by_field_name(node, "body", 4);
+    if (ts_node_is_null(body))
+        return;
+    CBMScope *saved = ctx->current_scope;
+    ctx->current_scope = cbm_scope_push(ctx->arena, ctx->current_scope);
+    TSNode params = ts_node_child_by_field_name(node, "parameters", 10);
+    if (!ts_node_is_null(params)) {
+        uint32_t nc = ts_node_child_count(params);
+        for (uint32_t i = 0; i < nc; i++) {
+            TSNode param = ts_node_child(params, i);
+            if (ts_node_is_null(param) || !ts_node_is_named(param) ||
+                strcmp(ts_node_type(param), "parameter_declaration") != 0) {
+                continue;
+            }
+            TSNode type_node = ts_node_child_by_field_name(param, "type", 4);
+            const CBMType *pt = go_parse_type_node(ctx, type_node);
+            uint32_t pnc = ts_node_child_count(param);
+            for (uint32_t j = 0; j < pnc; j++) {
+                TSNode ch = ts_node_child(param, j);
+                if (!ts_node_is_null(ch) && ts_node_is_named(ch) &&
+                    strcmp(ts_node_type(ch), "identifier") == 0) {
+                    char *pname = lsp_node_text(ctx, ch);
+                    if (pname && strcmp(pname, "_") != 0) {
+                        cbm_scope_bind(ctx->current_scope, pname, pt);
+                    }
+                }
+            }
+        }
+    }
+    resolve_calls_in_node(ctx, body);
+    ctx->current_scope = saved;
+}
 
 const CBMType* go_eval_expr_type(GoLSPContext* ctx, TSNode node) {
     if (ts_node_is_null(node)) return cbm_type_unknown();
@@ -740,40 +779,7 @@ const CBMType* go_eval_expr_type(GoLSPContext* ctx, TSNode node) {
     // --- Func literal (closure) ---
     if (strcmp(kind, "func_literal") == 0) {
         // Process the closure body to resolve calls with captured scope
-        TSNode body = ts_node_child_by_field_name(node, "body", 4);
-        if (!ts_node_is_null(body)) {
-            // Push child scope (inherits all outer bindings via parent chain)
-            CBMScope* saved = ctx->current_scope;
-            ctx->current_scope = cbm_scope_push(ctx->arena, ctx->current_scope);
-
-            // Bind closure parameters
-            TSNode params = ts_node_child_by_field_name(node, "parameters", 10);
-            if (!ts_node_is_null(params)) {
-                uint32_t nc = ts_node_child_count(params);
-                for (uint32_t i = 0; i < nc; i++) {
-                    TSNode param = ts_node_child(params, i);
-                    if (ts_node_is_null(param) || !ts_node_is_named(param)) continue;
-                    if (strcmp(ts_node_type(param), "parameter_declaration") != 0) continue;
-                    TSNode type_node = ts_node_child_by_field_name(param, "type", 4);
-                    const CBMType* pt = go_parse_type_node(ctx, type_node);
-                    uint32_t pnc = ts_node_child_count(param);
-                    for (uint32_t j = 0; j < pnc; j++) {
-                        TSNode ch = ts_node_child(param, j);
-                        if (!ts_node_is_null(ch) && ts_node_is_named(ch) &&
-                            strcmp(ts_node_type(ch), "identifier") == 0) {
-                            char* pname = lsp_node_text(ctx, ch);
-                            if (pname && strcmp(pname, "_") != 0)
-                                cbm_scope_bind(ctx->current_scope, pname, pt);
-                        }
-                    }
-                }
-            }
-
-            // Walk closure body to resolve calls
-            resolve_calls_in_node(ctx, body);
-
-            ctx->current_scope = saved;
-        }
+        go_walk_func_literal(ctx, node);
 
         // Build full FUNC type with param/return types from AST
         const CBMType* pt_arr[16];
@@ -863,15 +869,23 @@ const CBMType* go_eval_builtin_call(GoLSPContext* ctx, const char* name, TSNode 
 
 // --- Import-alias re-qualification ---
 //
-// parse_field_defs_into_type qualifies struct field type texts as
+// parse_field_defs qualifies struct field type texts as
 // "<def_module>.<text>". When the author wrote the text through an import
 // alias ("Svc:svc.Svc" in module test.main), that yields a QN
 // ("test.main.svc.Svc") that exists nowhere in the project-wide registry --
 // the real QN is "<import_qn>.Svc" and only the calling file's import map can
 // say so. On an exact-QN miss this rewrites the LAST "<dot>alias<dot>" segment
 // through the file's imports; returns NULL when no alias segment is involved.
+// LAST across every import, not per import: the text is appended after the
+// defining module, whose own segments can spell another import's alias
+// ("<root>.cfg.store.Store" from package cfg, read by a file importing both
+// cfg and store, is store's Store, not "<cfg>.store.Store"). A rewrite that
+// changes nothing is no answer.
 static const char* go_requalify_via_imports(GoLSPContext* ctx, const char* type_qn) {
     if (!ctx || !type_qn || !type_qn[0] || ctx->import_count <= 0) return NULL;
+    const char *best_hit = NULL;
+    size_t best_len = 0;
+    const char *best_qn = NULL;
     for (int j = 0; j < ctx->import_count; j++) {
         const char* alias = ctx->import_local_names[j];
         const char* alias_qn = ctx->import_package_qns[j];
@@ -883,11 +897,16 @@ static const char* go_requalify_via_imports(GoLSPContext* ctx, const char* type_
                 hit = p + 1;
             }
         }
-        if (hit) {
-            return cbm_arena_sprintf(ctx->arena, "%s.%s", alias_qn, hit + alias_len + 1);
+        if (hit && (!best_hit || hit > best_hit)) {
+            best_hit = hit;
+            best_len = alias_len;
+            best_qn = alias_qn;
         }
     }
-    return NULL;
+    if (!best_hit)
+        return NULL;
+    const char *out = cbm_arena_sprintf(ctx->arena, "%s.%s", best_qn, best_hit + best_len + 1);
+    return out && strcmp(out, type_qn) != 0 ? out : NULL;
 }
 
 // Look up a type by QN; on a miss retry on the import-requalified QN (see
@@ -1183,6 +1202,13 @@ static void emit_unresolved_call(GoLSPContext* ctx, const char* expr_text, const
 static void resolve_calls_in_node_inner(GoLSPContext* ctx, TSNode node) {
     if (ts_node_is_null(node)) return;
     const char* kind = ts_node_type(node);
+
+    /* A closure the walk reaches is walked with its parameters bound, not as
+     * plain children in the enclosing scope. */
+    if (strcmp(kind, "func_literal") == 0) {
+        go_walk_func_literal(ctx, node);
+        return;
+    }
 
     // Process statements to build scope
     go_process_statement(ctx, node);
@@ -2180,12 +2206,13 @@ static const char** split_pipe_strings(CBMArena* a, const char* text) {
     return idx > 0 ? arr : NULL;
 }
 
-// Helper: parse "|"-separated "name:type" field definitions and populate a registered type.
-// Format: "Binder:Binder|Name:string|Count:int"
-// type_text is resolved relative to def_module_qn.
-static void parse_field_defs_into_type(CBMArena* arena, CBMTypeRegistry* reg,
-    const char* type_qn, const char* field_defs, const char* def_module_qn) {
-    if (!field_defs || !field_defs[0] || !type_qn) return;
+// Helper: parse "|"-separated "name:type" field definitions into parallel
+// NULL-terminated arrays. Format: "Binder:Binder|Name:string|Count:int";
+// type_text is resolved relative to def_module_qn. False when none parse.
+static bool parse_field_defs(CBMArena *arena, const char *field_defs, const char *def_module_qn,
+                             const char ***names_out, const CBMType ***types_out) {
+    if (!field_defs || !field_defs[0])
+        return false;
 
     // Count fields
     int count = 1;
@@ -2195,10 +2222,12 @@ static void parse_field_defs_into_type(CBMArena* arena, CBMTypeRegistry* reg,
     if (count > 63) count = 63;
 
     const char** names = (const char**)cbm_arena_alloc(arena, (count + 1) * sizeof(const char*));
-    const CBMType** types = (const CBMType**)cbm_arena_alloc(arena, (count + 1) * sizeof(const CBMType*));
-    if (!names || !types) return;
-
+    const CBMType **types =
+        (const CBMType **)cbm_arena_alloc(arena, (count + 1) * sizeof(const CBMType *));
     char* buf = cbm_arena_strdup(arena, field_defs);
+    if (!names || !types || !buf)
+        return false;
+
     int idx = 0;
     char* start = buf;
     for (char* p = buf; ; p++) {
@@ -2212,7 +2241,7 @@ static void parse_field_defs_into_type(CBMArena* arena, CBMTypeRegistry* reg,
             }
             if (colon && idx < count) {
                 *colon = '\0';
-                names[idx] = cbm_arena_strdup(arena, start);
+                names[idx] = start;
                 types[idx] = cbm_parse_return_type_text(arena, colon + 1, def_module_qn);
                 idx++;
             }
@@ -2222,24 +2251,110 @@ static void parse_field_defs_into_type(CBMArena* arena, CBMTypeRegistry* reg,
     }
     names[idx] = NULL;
     types[idx] = NULL;
+    if (idx == 0)
+        return false;
+    *names_out = names;
+    *types_out = types;
+    return true;
+}
 
-    if (idx > 0) {
-        // Find the registered type and update field info. The common caller
-        // registers the type immediately before this call — check the tail
-        // entry first, then fall back to the registry lookup (hashed when
-        // finalized, linear otherwise).
-        CBMRegisteredType* rt = NULL;
-        if (reg->type_count > 0 && reg->types[reg->type_count - 1].qualified_name &&
-            strcmp(reg->types[reg->type_count - 1].qualified_name, type_qn) == 0) {
-            rt = &reg->types[reg->type_count - 1];
-        } else {
-            rt = (CBMRegisteredType*)cbm_registry_lookup_type(reg, type_qn);
+/* Go module QNs are directories, so a package and its external test package
+ * (`foo` and `foo_test`), or build-tagged variants, can declare two types of
+ * one QN. A type lookup answers with one entry of a name, which one depends on
+ * file order, so a field is registered under such a QN only when every
+ * definition of the QN declares it with the same type text: build variants of
+ * one struct keep what they share, `foo` and `foo_test` declaring different
+ * structs of one name keep only what agrees (upstream bdc27776, dc81846a,
+ * 18d5f14e). The fork has no per-definition type identities (upstream's
+ * type_scope step), so "the same type" is the same text in one directory. */
+typedef struct {
+    const CBMLSPDef *first;
+    int count;          /* definitions of the QN */
+    const char *fields; /* count > 1: the fields every definition agrees on, or NULL */
+} go_type_qn_t;
+
+/* Keep the fields of `agreed` ("name:type|...") that `d` declares alike. The
+ * kept fields are a subset of `agreed`: one buffer of its size. */
+static const char *go_agreed_fields(CBMArena *a, const char *agreed, const CBMLSPDef *d) {
+    if (!agreed || !agreed[0] || !d->field_defs || !d->field_defs[0])
+        return NULL;
+    CBMHashTable *mine = cbm_ht_create(16);
+    char *copy = cbm_arena_strdup(a, d->field_defs);
+    for (char *p = copy; mine && p && *p;) {
+        char *bar = strchr(p, '|');
+        if (bar)
+            *bar = '\0';
+        char *colon = strchr(p, ':');
+        if (colon) {
+            *colon = '\0';
+            cbm_ht_set(mine, p, colon + 1); /* name -> type text */
         }
-        if (rt) {
-            rt->field_names = names;
-            rt->field_types = types;
-        }
+        p = bar ? bar + 1 : NULL;
     }
+    char *out = (char *)cbm_arena_alloc(a, strlen(agreed) + 1);
+    size_t at = 0;
+    char *keep = cbm_arena_strdup(a, agreed);
+    for (char *p = keep; mine && out && p && *p;) {
+        char *bar = strchr(p, '|');
+        if (bar)
+            *bar = '\0';
+        char *colon = strchr(p, ':');
+        const char *theirs =
+            colon ? (const char *)cbm_ht_get(mine, cbm_arena_strndup(a, p, (size_t)(colon - p)))
+                  : NULL;
+        if (theirs && strcmp(theirs, colon + 1) == 0) {
+            size_t n = strlen(p);
+            if (at)
+                out[at++] = '|';
+            memcpy(out + at, p, n);
+            at += n;
+        }
+        p = bar ? bar + 1 : NULL;
+    }
+    cbm_ht_free(mine);
+    if (!out || at == 0)
+        return NULL;
+    out[at] = '\0';
+    return out;
+}
+
+/* QN -> go_type_qn_t for every Go type definition (keys borrowed from defs;
+ * free with cbm_ht_free, entries live in `a`), or NULL on allocation failure
+ * (then every def keeps its own fields). */
+static CBMHashTable *go_type_qn_table(CBMArena *a, const CBMLSPDef *defs, int def_count) {
+    CBMHashTable *table = cbm_ht_create((uint32_t)(def_count / 4 + 64));
+    for (int i = 0; table && i < def_count; i++) {
+        const CBMLSPDef *d = &defs[i];
+        if (!d->qualified_name || !d->label || d->lang != CBM_LANG_GO ||
+            !cbm_label_is_type_like(d->label)) {
+            continue;
+        }
+        go_type_qn_t *e = (go_type_qn_t *)cbm_ht_get(table, d->qualified_name);
+        if (!e) {
+            e = (go_type_qn_t *)cbm_arena_alloc(a, sizeof(*e));
+            if (!e) {
+                cbm_ht_free(table);
+                return NULL;
+            }
+            memset(e, 0, sizeof(*e));
+            e->first = d;
+            cbm_ht_set(table, d->qualified_name, e);
+        }
+        e->count++;
+        if (e->count == 2)
+            e->fields = e->first->field_defs;
+        if (e->count >= 2)
+            e->fields = go_agreed_fields(a, e->fields, d);
+    }
+    return table;
+}
+
+/* The fields to register for `d`: its own when it is its QN's only definition,
+ * else those every definition of the QN agrees on (NULL: none). */
+static const char *go_type_qn_fields(const CBMHashTable *table, const CBMLSPDef *d) {
+    const go_type_qn_t *e =
+        table ? (const go_type_qn_t *)cbm_ht_get(table, d->qualified_name) : NULL;
+    return !e || e->count < 2 ? d->field_defs : e->fields;
 }
 
 // --- Phase 1c: Extract type parameters from generic function declarations ---
@@ -2624,6 +2739,7 @@ void cbm_run_go_lsp_cross(CBMArena *arena, const char *source, int source_len,
     // caller's arena which outlives this call, so cbm_arena_strdup is
     // wasted work. On kubernetes (~110k defs × 11k files × 5 strdups
     // ~= 6B mallocs) this alone saves ~90s of resolve wall time.
+    CBMHashTable *type_qns = go_type_qn_table(arena, defs, def_count);
     for (int i = 0; i < def_count; i++) {
         CBMLSPDef* d = &defs[i];
         if (!d->qualified_name || !d->short_name || !d->label) continue;
@@ -2646,12 +2762,16 @@ void cbm_run_go_lsp_cross(CBMArena *arena, const char *source, int source_len,
             }
             rt.alias_of = go_alias_target_qn(arena, d->alias_target, def_mod);
 
-            cbm_registry_add_type(&reg, rt);
-
-            // Populate struct field types from field_defs
-            if (d->field_defs && d->field_defs[0]) {
-                parse_field_defs_into_type(arena, &reg, rt.qualified_name, d->field_defs, def_mod);
+            // Struct field types from field_defs, on this def's own entry: a
+            // type lookup after finalize answers with the last entry of a
+            // name, never an earlier receiver placeholder (upstream bdc27776).
+            // A QN of several definitions keeps the fields they agree on.
+            const char *fields = go_type_qn_fields(type_qns, d);
+            if (fields && fields[0]) {
+                (void)parse_field_defs(arena, fields, def_mod, &rt.field_names, &rt.field_types);
             }
+
+            cbm_registry_add_type(&reg, rt);
         }
 
         // Function/Method
@@ -2682,6 +2802,7 @@ void cbm_run_go_lsp_cross(CBMArena *arena, const char *source, int source_len,
             cbm_registry_add_func(&reg, rf);
         }
     }
+    cbm_ht_free(type_qns); /* NULL-safe */
 
     // 3. Phase 1b: Scan AST for struct definitions to populate embedded_types
     {
@@ -2876,14 +2997,17 @@ CBMTypeRegistry* cbm_go_build_cross_registry(
     cbm_go_stdlib_register(reg, arena);
 
     /* Two passes with a finalize in between: registering a method looks up
-     * its receiver type, and field parsing looks up the owning type — on an
-     * unfinalized registry both are linear scans, making this build
-     * O(defs × types) on large repos. Register every type first, build the
-     * hash index once, then attach fields and register funcs against O(1)
-     * lookups (types auto-added for unseen receivers in pass 2 stay visible
-     * via the post-finalize tail-scan). A method whose receiver def appears
-     * later in defs[] now also binds to the real type instead of spawning a
-     * stub duplicate. */
+     * its receiver type -- on an unfinalized registry a linear scan, making
+     * this build O(defs × types) on large repos. Register every type first
+     * (its fields parsed onto its own entry before it is added, so no lookup
+     * finds the owner), build the hash index once, then register funcs
+     * against O(1) lookups (types auto-added for unseen receivers in pass 2
+     * stay visible via the post-finalize tail-scan). A method whose receiver
+     * def appears later in defs[] also binds to the real type instead of
+     * spawning a stub duplicate. A QN of several definitions (`foo` and
+     * `foo_test`, build variants) keeps the fields they agree on
+     * (go_type_qn_table), so the answer never depends on file order. */
+    CBMHashTable *type_qns = go_type_qn_table(arena, defs, def_count);
     for (int i = 0; i < def_count; i++) {
         CBMLSPDef* d = &defs[i];
         if (!d->qualified_name || !d->short_name || !d->label) continue;
@@ -2902,11 +3026,16 @@ CBMTypeRegistry* cbm_go_build_cross_registry(
             if (rt.is_interface && d->method_names_str && d->method_names_str[0]) {
                 rt.method_names = split_pipe_strings(arena, d->method_names_str);
             }
-            rt.alias_of = go_alias_target_qn(arena, d->alias_target,
-                                             d->def_module_qn ? d->def_module_qn : "");
+            const char *def_mod = d->def_module_qn ? d->def_module_qn : "";
+            rt.alias_of = go_alias_target_qn(arena, d->alias_target, def_mod);
+            const char *fields = go_type_qn_fields(type_qns, d);
+            if (fields && fields[0]) {
+                (void)parse_field_defs(arena, fields, def_mod, &rt.field_names, &rt.field_types);
+            }
             cbm_registry_add_type(reg, rt);
         }
     }
+    cbm_ht_free(type_qns); /* NULL-safe */
 
     cbm_registry_finalize(reg);
 
@@ -2918,10 +3047,6 @@ CBMTypeRegistry* cbm_go_build_cross_registry(
          * (set by cbm_pxc_collect_all_defs). There is no caller module to
          * fall back to — this registry is project-wide, not per-file. */
         const char* def_mod = d->def_module_qn ? d->def_module_qn : "";
-
-        if (cbm_label_is_type_like(d->label) && d->field_defs && d->field_defs[0]) {
-            parse_field_defs_into_type(arena, reg, d->qualified_name, d->field_defs, def_mod);
-        }
 
         if (strcmp(d->label, "Function") == 0 || strcmp(d->label, "Method") == 0) {
             CBMRegisteredFunc rf;

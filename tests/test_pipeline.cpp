@@ -19599,6 +19599,142 @@ TEST(pipeline_tsjs_same_module_bound_receiver_not_bound_parallel) {
     return check_same_module_bound_receiver(true);
 }
 
+/* ── Go cross-file typing (upstream 2026-11-18 Go LSP series) ─────────────
+ *
+ * One Go fixture indexed three ways: single-threaded, two workers above the
+ * parallel threshold, and two workers through the result store. `check`
+ * returns 0 when the graph is right. */
+struct GoTwinFile {
+    const char *rel;
+    const char *content;
+};
+
+typedef int (*go_twin_check_fn)(sqlite3 *db, const char *mode);
+
+/* CALLS edges from a node named `caller` to a node whose QN ends in
+ * `.<callee_tail>`; `lsp_only` counts only LSP-strategy edges. */
+static int go_twin_calls(sqlite3 *db, const char *caller, const char *callee_tail, bool lsp_only) {
+    sqlite3_stmt *stmt = nullptr;
+    if (sqlite3_prepare_v2(db,
+                           "SELECT t.qualified_name, json_extract(e.properties,'$.strategy') "
+                           "FROM edges e JOIN nodes s ON s.id=e.source_id "
+                           "JOIN nodes t ON t.id=e.target_id "
+                           "WHERE e.type='CALLS' AND s.name=?1",
+                           -1, &stmt, nullptr) != SQLITE_OK) {
+        return -1;
+    }
+    sqlite3_bind_text(stmt, 1, caller, -1, SQLITE_TRANSIENT);
+    std::string tail = std::string(".") + callee_tail;
+    int hits = 0;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const char *qn = reinterpret_cast<const char *>(sqlite3_column_text(stmt, 0));
+        const char *strategy = reinterpret_cast<const char *>(sqlite3_column_text(stmt, 1));
+        size_t n = qn ? strlen(qn) : 0;
+        if (n < tail.size() || strcmp(qn + n - tail.size(), tail.c_str()) != 0)
+            continue;
+        if (lsp_only && (!strategy || strncmp(strategy, "lsp_", 4) != 0))
+            continue;
+        hits++;
+    }
+    sqlite3_finalize(stmt);
+    return hits;
+}
+
+static int go_twins(const char *name, const GoTwinFile *files, go_twin_check_fn check) {
+    struct SavedEnv {
+        const char *key;
+        std::string value;
+        bool present;
+        explicit SavedEnv(const char *k)
+            : key(k), value(getenv(k) ? getenv(k) : ""), present(getenv(k) != nullptr) {}
+        ~SavedEnv() {
+            if (present)
+                cbm_setenv(key, value.c_str(), 1);
+            else
+                cbm_unsetenv(key);
+        }
+    } store_env("CBM_RESULT_STORE"), single_env("CBM_INDEX_SINGLE_THREAD"),
+        workers_env("CBM_WORKERS");
+    char root[256];
+    snprintf(root, sizeof(root), "/tmp/cbm_go_%s_XXXXXX", name);
+    if (!cbm_mkdtemp(root)) {
+        FAIL("tmpdir");
+    }
+    std::string repo = std::string(root) + "/src";
+    for (int i = 0; files[i].rel; i++) {
+        ASSERT_EQ(th_write_file((repo + "/" + files[i].rel).c_str(), files[i].content), 0);
+    }
+    /* Filler above the parallel threshold (50 files). */
+    for (int i = 0; i < 52; i++) {
+        std::string body = "package fill\n\nfunc F" + std::to_string(i) + "() int { return " +
+                           std::to_string(i) + " }\n";
+        ASSERT_EQ(
+            th_write_file((repo + "/fill/f" + std::to_string(i) + ".go").c_str(), body.c_str()), 0);
+    }
+    static const char *const modes[] = {"sequential", "parallel", "result store"};
+    int bad = 0;
+    for (int mode = 0; mode < 3 && !bad; mode++) {
+        cbm_setenv("CBM_WORKERS", "2", 1);
+        cbm_setenv("CBM_RESULT_STORE", mode == 2 ? "1" : "0", 1);
+        if (mode == 0)
+            cbm_setenv("CBM_INDEX_SINGLE_THREAD", "1", 1);
+        else
+            cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+        std::string path = std::string(root) + "/graph" + std::to_string(mode) + ".db";
+        cbm_pipeline_t *p = cbm_pipeline_new(repo.c_str(), path.c_str(), CBM_MODE_FULL);
+        int rc = p ? cbm_pipeline_run(p) : -1;
+        cbm_pipeline_free(p);
+        sqlite3 *db = nullptr;
+        if (rc != 0 || sqlite3_open(path.c_str(), &db) != SQLITE_OK) {
+            bad = 1;
+            if (db)
+                sqlite3_close(db);
+            break;
+        }
+        bad = check(db, modes[mode]);
+        sqlite3_close(db);
+    }
+    th_rmtree(root);
+    ASSERT_EQ(bad, 0);
+    PASS();
+}
+
+static const char *const go_twin_mod = "module example.com/demo\n\ngo 1.21\n";
+
+/* Closure parameters typed in a composite literal's field value (a test
+ * table, upstream dfa84677); a field chain through a struct whose method is
+ * registered first (upstream bdc27776). decoy/ declares the same Store. */
+static const GoTwinFile go_closure_chain_files[] = {
+    {"go.mod", go_twin_mod},
+    {"store/store.go", "package store\n\ntype Store struct{ n int }\n\n"
+                       "func (s *Store) Get(k string) string { return k }\n"},
+    {"decoy/store.go", "package decoy\n\ntype Store struct{ n int }\n\n"
+                       "func (s *Store) Get(k string) string { return k }\n"},
+    {"cfg/a_methods.go", "package cfg\n\nfunc (c *Configuration) Hook() {}\n"},
+    {"cfg/z_config.go", "package cfg\n\nimport \"example.com/demo/store\"\n\n"
+                        "type Configuration struct {\n\tReleases *store.Store\n}\n"},
+    {"app/app.go", "package app\n\nimport (\n\t\"example.com/demo/cfg\"\n"
+                   "\t\"example.com/demo/store\"\n)\n\n"
+                   "type stub struct {\n\trun func(s *store.Store) string\n}\n\n"
+                   "func Closure() string {\n"
+                   "\ttt := []stub{{run: func(s *store.Store) string { return s.Get(\"x\") }}}\n"
+                   "\treturn tt[0].run(nil)\n}\n\n"
+                   "func Chain(c *cfg.Configuration) string { return c.Releases.Get(\"x\") }\n"},
+    {nullptr, nullptr}};
+
+static int go_closure_chain_check(sqlite3 *db, const char *mode) {
+    int closure = go_twin_calls(db, "Closure", "store.Store.Get", true);
+    int chain = go_twin_calls(db, "Chain", "store.Store.Get", true);
+    int decoy = go_twin_calls(db, "Closure", "decoy.Store.Get", false) +
+                go_twin_calls(db, "Chain", "decoy.Store.Get", false);
+    printf("  go closure/chain (%s): closure=%d chain=%d decoy=%d\n", mode, closure, chain, decoy);
+    return !(closure == 1 && chain == 1 && decoy == 0);
+}
+
+TEST(pipeline_go_closure_params_and_field_chain) {
+    return go_twins("closure", go_closure_chain_files, go_closure_chain_check);
+}
+
 SUITE(pipeline) {
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound);
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound_parallel);
@@ -20118,6 +20254,12 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_c_include_lookup_stays_in_repo_root);
     RUN_TEST(pipeline_c_call_reaches_header_function_beside_field);
     RUN_TEST(pipeline_c_call_reaches_header_function_beside_field_parallel);
+}
+
+/* Go cross-file typing, each fixture on the sequential, parallel and
+ * result-store routes (upstream 2026-11-18 Go LSP series). */
+SUITE(go_pipeline) {
+    RUN_TEST(pipeline_go_closure_params_and_field_chain);
 }
 
 /* ══════════════════════════════════════════════════════════════════
