@@ -6065,6 +6065,9 @@ CBMLSPStatus cbm_run_c_lsp_cross_with_registry_status(
     CBMResolvedCallArray* out,
     CBMResolvedCallArray* field_out) {
     if (!source || source_len == 0 || !out || !reg) return CBM_LSP_COMPLETE;
+    /* The retained or re-read source is the file on disk; read it the way the
+     * per-file extract did (#1546), so the cached tree and node text agree. */
+    source = cbm_c_mask_crlf_splices(arena, source, source_len);
 
     TSParser* parser = NULL;
     TSTree* tree = cached_tree;
@@ -6123,6 +6126,9 @@ CBMLSPStatus cbm_run_c_lsp_cross_status(
     CBMResolvedCallArray* field_out) {
 
     if (!source || source_len == 0 || !out) return CBM_LSP_COMPLETE;
+    /* Same bytes as the per-file extract (#1546); see
+     * cbm_run_c_lsp_cross_with_registry_status. */
+    source = cbm_c_mask_crlf_splices(arena, source, source_len);
 
     CBMTypeRegistry reg;
     cbm_registry_init(&reg, arena);

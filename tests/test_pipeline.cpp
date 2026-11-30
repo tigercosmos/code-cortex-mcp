@@ -18587,6 +18587,92 @@ TEST(pipeline_cpp_gtest_view_guard_shared_line_macro_head) {
     PASS();
 }
 
+/* #1546 (upstream 5830c55c, 8efb059f): the per-file extract parses a C-family
+ * file with each `\` CR LF line splice rewritten as space `\` LF. The
+ * cross-file C/C++ LSP pass reads the file again (the parallel driver from its
+ * retained copy, the sequential one from disk) and must read it the same way.
+ * w.spin() after the string splice is a call only that pass binds by type:
+ * Widget is declared in another file. LF is the control; with CRLF the whole
+ * rest of main.cpp used to fall into Middle's ERROR region (after_one and
+ * after_two had no node), and with the per-file mask alone the parallel
+ * driver's re-parse still lost the lsp_ binding. */
+static bool g_crlf_fixture = false;
+
+static void write_crlf_text(const char *tmp, const char *name, const char *lf_text) {
+    std::string text;
+    for (const char *p = lf_text; *p; p++) {
+        if (g_crlf_fixture && *p == '\n') {
+            text.push_back('\r');
+        }
+        text.push_back(*p);
+    }
+    write_temp_file(tmp, name, text.c_str());
+}
+
+static void write_crlf_splice_fixture(const char *tmp) {
+    write_crlf_text(tmp, "other.h",
+                    "#ifndef OTHER_H\n"
+                    "#define OTHER_H\n"
+                    "struct Widget { int spin(int x); };\n"
+                    "#endif\n");
+    write_crlf_text(tmp, "other.cpp",
+                    "#include \"other.h\"\n"
+                    "int Widget::spin(int x) { return x; }\n");
+    write_crlf_text(tmp, "main.cpp",
+                    "#include \"other.h\"\n"
+                    "void Middle(void)\n"
+                    "{\n"
+                    "    const wchar_t* s = L\"line 0\\r\\n\\\n"
+                    "line 1\\r\\n\";\n"
+                    "}\n"
+                    "\n"
+                    "int after_one(void)\n"
+                    "{\n"
+                    "    Widget w;\n"
+                    "    return w.spin(3);\n"
+                    "}\n"
+                    "\n"
+                    "int after_two(void)\n"
+                    "{\n"
+                    "    return after_one();\n"
+                    "}\n");
+}
+
+static int check_crlf_splice_edges(cbm_store_t *s, const char *project, bool parallel) {
+    int spin = gt_edges_between(s, project, "CALLS", ".main.after_one", ".other.Widget.spin",
+                                "\"strategy\":\"lsp");
+    int local = gt_edges_between(s, project, "CALLS", ".main.after_two", ".main.after_one", NULL);
+    int swallowed =
+        gt_edges_between(s, project, "CALLS", ".main.Middle", ".other.Widget.spin", NULL);
+    if (spin != 1 || local != 1 || swallowed != 0) {
+        printf("  [%s, %s] after_one -> Widget.spin (lsp) %d, after_two -> after_one %d, "
+               "Middle -> Widget.spin %d\n",
+               g_crlf_fixture ? "CRLF" : "LF", parallel ? "parallel" : "sequential", spin, local,
+               swallowed);
+        return 1;
+    }
+    return 0;
+}
+
+TEST(pipeline_cpp_crlf_string_splice_both_drivers_issue1546) {
+    int verdicts[2][2] = {{-1, -1}, {-1, -1}};
+    for (int crlf = 0; crlf < 2; crlf++) {
+        g_crlf_fixture = crlf != 0;
+        verdicts[crlf][0] =
+            gt_run_fixture("/tmp/cbm_cpp_crlf_seq_XXXXXX", write_crlf_splice_fixture, false,
+                           check_crlf_splice_edges);
+        verdicts[crlf][1] =
+            gt_run_fixture("/tmp/cbm_cpp_crlf_par_XXXXXX", write_crlf_splice_fixture, true,
+                           check_crlf_splice_edges);
+    }
+    g_crlf_fixture = false;
+    ASSERT_EQ(verdicts[0][0], 0); /* LF control, sequential */
+    ASSERT_EQ(verdicts[0][1], 0); /* LF control, parallel */
+    ASSERT_EQ(verdicts[1][0], 0); /* RED before: after_one has no node */
+    ASSERT_EQ(verdicts[1][1], 0); /* RED with the per-file mask alone: no lsp_ binding */
+    PASS();
+}
+
 /* Number of `label` nodes whose file_path starts with `prefix`, or -1. */
 static int count_nodes_with_path_prefix(cbm_store_t *s, const char *project, const char *label,
                                         const char *prefix) {
@@ -19584,6 +19670,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_cpp_gtest_view_guard_local_class_method);
     RUN_TEST(pipeline_cpp_gtest_view_guard_helper_on_test_line);
     RUN_TEST(pipeline_cpp_gtest_view_guard_shared_line_macro_head);
+    RUN_TEST(pipeline_cpp_crlf_string_splice_both_drivers_issue1546);
     RUN_TEST(pipeline_c_call_reaches_header_function_beside_field);
     RUN_TEST(pipeline_c_call_reaches_header_function_beside_field_parallel);
 }

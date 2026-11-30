@@ -968,6 +968,11 @@ void cbm_extract_definitions(CBMExtractCtx *ctx);
 /* Internal companion for embedded-language trees that contribute definitions
  * to an existing host-file Module rather than minting a second Module. */
 void cbm_extract_definitions_without_module(CBMExtractCtx *ctx);
+// C-family source with each `\` CR LF line splice rewritten as space `\` LF so
+// the grammars built on tree-sitter-c read it as they read the LF splice
+// (#1546). Same length and line breaks as the input; returns `source` itself
+// when there is no such splice. Defined in cbm.cpp.
+const char *cbm_c_mask_crlf_splices(CBMArena *arena, const char *source, int source_len);
 void cbm_extract_imports(CBMExtractCtx *ctx);
 void cbm_extract_usages(CBMExtractCtx *ctx);
 void cbm_extract_semantic(CBMExtractCtx *ctx);

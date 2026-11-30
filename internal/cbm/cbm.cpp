@@ -4060,6 +4060,46 @@ int cbm_test_enclosing_sweep_mismatches(const CBMFileResult *result) {
 }
 #endif
 
+/* The grammars built on tree-sitter-c: C, C++, CUDA, Objective-C, GLSL, HLSL,
+ * ISPC and Slang (C# has no backslash line splices). */
+static bool c_splice_lang(CBMLanguage language) {
+    return language == CBM_LANG_C || language == CBM_LANG_CPP || language == CBM_LANG_CUDA ||
+           language == CBM_LANG_OBJC || language == CBM_LANG_GLSL || language == CBM_LANG_HLSL ||
+           language == CBM_LANG_ISPC || language == CBM_LANG_SLANG;
+}
+
+/* #1546: these grammars read a backslash line splice inside a string literal
+ * as an escape_sequence, `\` plus one character. With CRLF line endings that
+ * character is the CR, the LF then ends the literal, and the rest of the
+ * function, often the rest of the file, becomes one ERROR region.
+ * Each `\` CR LF becomes space `\` LF: the same length, the line break in the
+ * same place, so offsets and line numbers still refer to the file on disk and
+ * the next line is byte-identical. Copied only when a splice is found. The
+ * cross-file C/C++ LSP pass reads the file again and applies it too. */
+const char *cbm_c_mask_crlf_splices(CBMArena *a, const char *source, int source_len) {
+    if (!a || !source) {
+        return source;
+    }
+    char *out = NULL;
+    for (int i = 0; i + PAIR_LEN < source_len; i++) {
+        if (source[i] != '\\' || source[i + SKIP_ONE] != '\r' || source[i + PAIR_LEN] != '\n') {
+            continue;
+        }
+        if (!out) {
+            out = (char *)cbm_arena_alloc(a, (size_t)source_len + SKIP_ONE);
+            if (!out) {
+                return source;
+            }
+            memcpy(out, source, (size_t)source_len);
+            out[source_len] = '\0';
+        }
+        out[i] = ' ';
+        out[i + SKIP_ONE] = '\\';
+        i += PAIR_LEN;
+    }
+    return out ? out : source;
+}
+
 /* The raw view's GoogleTest definitions (recorded by the def walk), sorted, the
  * preprocessor's line map, and the index of the preprocessed view's top-level
  * definitions that map onto them, for that view of the same file. NULL when
@@ -4131,6 +4171,13 @@ static CBMFileResult *extract_file_impl_body(const char *source, int source_len,
         result->has_error = true;
         result->error_msg = cbm_arena_strdup(a, "no tree-sitter grammar");
         return result;
+    }
+
+    /* #1546: a C-family `\` CR LF line splice is read as LF reads it. Every
+     * consumer below (the parse, node text, the preprocessed second view, the
+     * per-file LSP) sees these bytes; length and line breaks are unchanged. */
+    if (c_splice_lang(language)) {
+        source = cbm_c_mask_crlf_splices(a, source, source_len);
     }
 
     // Get thread-local parser (reused across files on same thread)

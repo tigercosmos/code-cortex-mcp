@@ -16148,6 +16148,90 @@ TEST(clsp_issue1527_cross_file_memo_failures_propagate) {
     PASS();
 }
 
+/* #1546: the cross-file C/C++ pass parses the file again from the bytes on
+ * disk. With CRLF endings a backslash line splice in a string literal read as
+ * `\` plus CR, the LF ended the literal, and run() fell into one ERROR region
+ * with its call. LF is the control; per-file, shared-registry and batch entry
+ * each. (Upstream 8efb059f.) */
+TEST(clsp_issue1546_cross_entry_points_read_crlf_string_splice) {
+    static const char *const srcs[2] = {"struct S { int m() { return 1; } };\n"
+                                        "void Middle()\n"
+                                        "{\n"
+                                        "    const wchar_t* s = L\"line 0\\r\\n\\\n"
+                                        "line 1\\r\\n\";\n"
+                                        "}\n"
+                                        "\n"
+                                        "void run() { S s; s.m(); }\n",
+                                        "struct S { int m() { return 1; } };\r\n"
+                                        "void Middle()\r\n"
+                                        "{\r\n"
+                                        "    const wchar_t* s = L\"line 0\\r\\n\\\r\n"
+                                        "line 1\\r\\n\";\r\n"
+                                        "}\r\n"
+                                        "\r\n"
+                                        "void run() { S s; s.m(); }\r\n"};
+    CBMLSPDef defs[2] = {};
+    defs[0].qualified_name = "test.S";
+    defs[0].short_name = "S";
+    defs[0].label = "Class";
+    defs[0].lang = CBM_LANG_CPP;
+    defs[1].qualified_name = "test.S.m";
+    defs[1].short_name = "m";
+    defs[1].label = "Method";
+    defs[1].receiver_type = "test.S";
+    defs[1].return_types = "int";
+    defs[1].lang = CBM_LANG_CPP;
+    bool resolved[2][3] = {{false}};
+    for (int e = 0; e < 2; e++) {
+        const char *src = srcs[e];
+        int len = (int)strlen(src);
+        for (int mode = 0; mode < 3; mode++) {
+            CBMArena a;
+            cbm_arena_init(&a);
+            CBMTypeRegistry *shared = cbm_c_build_cross_registry(&a, defs, 2);
+            CBMResolvedCallArray out = {};
+            CBMBatchCLSPFile file = {};
+            file.source = src;
+            file.source_len = len;
+            file.module_qn = "test";
+            file.cpp_mode = true;
+            file.defs = defs;
+            file.def_count = 2;
+            if (mode == 0) {
+                (void)cbm_run_c_lsp_cross(&a, src, len, "test", true, defs, 2, NULL, NULL, 0, NULL,
+                                          &out);
+            } else if (mode == 1) {
+                (void)cbm_run_c_lsp_cross_with_registry(&a, src, len, "test", true, shared, NULL,
+                                                        NULL, 0, NULL, &out);
+            } else {
+                (void)cbm_batch_c_lsp_cross(&a, &file, 1, &out);
+            }
+            for (int i = 0; i < out.count; i++) {
+                const CBMResolvedCall *rc = &out.items[i];
+                if (rc->caller_qn && strcmp(rc->caller_qn, "test.run") == 0 && rc->callee_qn &&
+                    strcmp(rc->callee_qn, "test.S.m") == 0) {
+                    resolved[e][mode] = true;
+                }
+            }
+            cbm_arena_destroy(&a);
+        }
+    }
+    for (int e = 0; e < 2; e++) {
+        for (int mode = 0; mode < 3; mode++) {
+            if (!resolved[e][mode]) {
+                printf("  CRLF splice diagnostic: %s entry %d did not resolve run -> S.m\n",
+                       e ? "CRLF" : "LF", mode);
+            }
+        }
+    }
+    for (int e = 0; e < 2; e++) {
+        for (int mode = 0; mode < 3; mode++) {
+            ASSERT_TRUE(resolved[e][mode]);
+        }
+    }
+    PASS();
+}
+
 TEST(clsp_issue1527_depth_failure_reports_all_entry_points) {
     const char *src = "struct S { int m() { return 1; } }; void run() { S s; s.m(); }";
     CBMLSPDef defs[2] = {};
@@ -16366,6 +16450,7 @@ SUITE(c_lsp) {
     RUN_TEST(clsp_issue1527_memo_allocation_failure_is_reported);
     RUN_TEST(clsp_issue1527_memo_and_depth_failures_are_sticky);
     RUN_TEST(clsp_issue1527_cross_file_memo_failures_propagate);
+    RUN_TEST(clsp_issue1546_cross_entry_points_read_crlf_string_splice);
     RUN_TEST(clsp_issue1527_depth_failure_reports_all_entry_points);
 #endif
     RUN_TEST(clsp_extracted_overloads_keep_body_ownership);
