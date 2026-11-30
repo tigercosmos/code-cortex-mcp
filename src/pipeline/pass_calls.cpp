@@ -1175,14 +1175,14 @@ void cbm_pipeline_pass_fastapi_depends(cbm_pipeline_ctx_t *ctx, const cbm_file_i
         }
 
         CBMFileResult *result = ctx->result_cache ? ctx->result_cache[i] : NULL;
-        if (!result) {
-            continue;
+        if (!result && ctx->result_cache) {
+            continue; /* extraction failed for this file */
         }
         /* With the run-local result store (parallel path, CBM_RESULT_STORE=1)
          * the cache holds a registry summary without calls or def lines; the
          * full result must be leased from the store. */
         cbm::ResultStore::Lease stored_result;
-        if (ctx->result_store) {
+        if (result && ctx->result_store) {
             std::string error;
             stored_result =
                 static_cast<cbm::ResultStore *>(ctx->result_store)->acquire((uint64_t)i, error);
@@ -1193,7 +1193,7 @@ void cbm_pipeline_pass_fastapi_depends(cbm_pipeline_ctx_t *ctx, const cbm_file_i
             }
             result = stored_result.get();
         }
-        if (!file_has_depends_call(result)) {
+        if (result && !file_has_depends_call(result)) {
             continue;
         }
 
@@ -1202,6 +1202,27 @@ void cbm_pipeline_pass_fastapi_depends(cbm_pipeline_ctx_t *ctx, const cbm_file_i
         char *source = read_file(files[i].path, &source_len);
         if (!source) {
             continue;
+        }
+        /* No result cache: the sequential incremental pipeline runs the calls
+         * pass, which extracts and frees each file itself. Extract here too,
+         * but only a file whose text spells Depends(, so an incremental edit
+         * keeps the edges a full index produces. */
+        CBMFileResult *owned = NULL;
+        if (!result) {
+            if (strstr(source, "Depends(")) {
+                owned = cbm_extract_file(source, source_len, files[i].language, ctx->project_name,
+                                         files[i].rel_path, CBM_EXTRACT_BUDGET,
+                                         cbm_cc_index_defines(ctx->cc_index, files[i].rel_path),
+                                         cbm_cc_index_includes(ctx->cc_index, files[i].rel_path));
+            }
+            result = owned;
+            if (!result || !file_has_depends_call(result)) {
+                if (owned) {
+                    cbm_free_result(owned);
+                }
+                free(source);
+                continue;
+            }
         }
 
         char *module_qn = cbm_pipeline_fqn_module_dir(ctx->project_name, files[i].rel_path,
@@ -1231,6 +1252,9 @@ void cbm_pipeline_pass_fastapi_depends(cbm_pipeline_ctx_t *ctx, const cbm_file_i
 
         free(module_qn);
         free_import_map(imp_keys, imp_vals, imp_count);
+        if (owned) {
+            cbm_free_result(owned);
+        }
         free(source);
     }
 

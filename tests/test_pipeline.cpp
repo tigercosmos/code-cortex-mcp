@@ -9080,6 +9080,67 @@ TEST(pipeline_fastapi_depends_edges_parallel_and_store) {
     PASS();
 }
 
+/* The sequential incremental pipeline runs the calls pass without a result
+ * cache, so the Depends() pass saw no results and an incremental edit of the
+ * endpoint file dropped its fastapi_depends edge (the dependency's file
+ * edit then had no edge left to preserve). Full index, edit the endpoint,
+ * edit the dependency: the edge is there after each run. */
+static int fastapi_depends_edge_count(const char *dbpath) {
+    sqlite3 *db = nullptr;
+    if (sqlite3_open(dbpath, &db) != SQLITE_OK) {
+        sqlite3_close(db);
+        return -1;
+    }
+    sqlite3_stmt *stmt = nullptr;
+    int count = -1;
+    if (sqlite3_prepare_v2(db,
+                           "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id "
+                           "JOIN nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND "
+                           "s.name='read_items' AND t.name='get_db' AND "
+                           "json_extract(e.properties,'$.strategy')='fastapi_depends'",
+                           -1, &stmt, nullptr) == SQLITE_OK &&
+        sqlite3_step(stmt) == SQLITE_ROW) {
+        count = sqlite3_column_int(stmt, 0);
+    }
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    return count;
+}
+
+TEST(pipeline_fastapi_depends_edges_survive_incremental_edits) {
+    char root[256] = "/tmp/cbm_fastapi_incr_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(root));
+    std::string repo = std::string(root) + "/source";
+    std::string deps = repo + "/app/deps.py";
+    std::string main_py = repo + "/app/main.py";
+    std::string dbpath = std::string(root) + "/graph.db";
+    ASSERT_EQ(th_write_file(deps.c_str(), "def get_db():\n    return 1\n"), 0);
+    ASSERT_EQ(th_write_file(main_py.c_str(), "from fastapi import Depends\n"
+                                             "from app.deps import get_db\n\n"
+                                             "def read_items(db=Depends(get_db)):\n"
+                                             "    return db\n"),
+              0);
+    int counts[3] = {-1, -1, -1};
+    for (int run = 0; run < 3; run++) {
+        if (run == 1) {
+            th_append_file(main_py.c_str(), "\n# edited endpoint\n");
+        } else if (run == 2) {
+            th_append_file(deps.c_str(), "\n# edited dependency\n");
+        }
+        cbm_pipeline_t *pipeline = cbm_pipeline_new(repo.c_str(), dbpath.c_str(), CBM_MODE_FULL);
+        ASSERT_NOT_NULL(pipeline);
+        int rc = cbm_pipeline_run(pipeline);
+        cbm_pipeline_free(pipeline);
+        ASSERT_EQ(rc, 0);
+        counts[run] = fastapi_depends_edge_count(dbpath.c_str());
+    }
+    th_rmtree(root);
+    ASSERT_EQ(counts[0], 1);
+    ASSERT_EQ(counts[1], 1);
+    ASSERT_EQ(counts[2], 1);
+    PASS();
+}
+
 /* DLL resolve test removed — feature removed due to Windows Defender
  * false positive (Wacatac.B!ml). See issue #89. */
 
@@ -19834,6 +19895,7 @@ SUITE(pipeline) {
     /* FastAPI Depends edge tracking (PR #66 port) */
     RUN_TEST(pipeline_fastapi_depends_edges);
     RUN_TEST(pipeline_fastapi_depends_edges_parallel_and_store);
+    RUN_TEST(pipeline_fastapi_depends_edges_survive_incremental_edits);
     /* Incremental */
     RUN_TEST(incremental_full_then_noop);
     RUN_TEST(incremental_format_two_rebuilds_template_declarations_once);
