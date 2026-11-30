@@ -9677,16 +9677,17 @@ bool cbm_search_code_file_pattern_can_prefilter(const char *file_pattern) {
 /* Build the grep/search command string based on scoped vs recursive mode.
  * On Windows, uses PowerShell Select-String with tab-delimited output.
  * On POSIX, uses grep with colon-delimited output. */
-void cbm_search_code_build_grep_cmd(char *cmd, size_t cmd_sz, bool use_regex, bool scoped,
+bool cbm_search_code_build_grep_cmd(char *cmd, size_t cmd_sz, bool use_regex, bool scoped,
                                     const char *file_pattern, const char *tmpfile,
                                     const char *filelist, const char *root_path) {
+    int n = -1;
 #ifdef _WIN32
     const char *sm = use_regex ? "" : " -SimpleMatch";
     if (scoped) {
         if (file_pattern) {
             if (cbm_search_code_file_pattern_can_prefilter(file_pattern)) {
                 /* Drop non-matching paths BEFORE Select-String opens them. */
-                snprintf(
+                n = snprintf(
                     cmd, cmd_sz,
                     "powershell -Command \"" CBM_PS_UTF8_PRELUDE
                     "$pat = Get-Content -Encoding UTF8 -LiteralPath '%s'; "
@@ -9698,7 +9699,7 @@ void cbm_search_code_build_grep_cmd(char *cmd, size_t cmd_sz, bool use_regex, bo
                     " | ForEach-Object { $_.Path + [char]9 + $_.LineNumber + [char]9 + $_.Line }\"",
                     tmpfile, filelist, file_pattern, sm, file_pattern);
             } else {
-                snprintf(
+                n = snprintf(
                     cmd, cmd_sz,
                     "powershell -Command \"" CBM_PS_UTF8_PRELUDE
                     "$pat = Get-Content -Encoding UTF8 -LiteralPath '%s'; "
@@ -9710,7 +9711,7 @@ void cbm_search_code_build_grep_cmd(char *cmd, size_t cmd_sz, bool use_regex, bo
                     tmpfile, filelist, sm, file_pattern);
             }
         } else {
-            snprintf(
+            n = snprintf(
                 cmd, cmd_sz,
                 "powershell -Command \"" CBM_PS_UTF8_PRELUDE
                 "$pat = Get-Content -Encoding UTF8 -LiteralPath '%s'; "
@@ -9722,7 +9723,7 @@ void cbm_search_code_build_grep_cmd(char *cmd, size_t cmd_sz, bool use_regex, bo
         }
     } else {
         if (file_pattern) {
-            snprintf(
+            n = snprintf(
                 cmd, cmd_sz,
                 "powershell -Command \"" CBM_PS_UTF8_PRELUDE
                 "Get-ChildItem -Recurse -Path '%s\\*' -Include '%s' -File "
@@ -9732,7 +9733,7 @@ void cbm_search_code_build_grep_cmd(char *cmd, size_t cmd_sz, bool use_regex, bo
                 " | ForEach-Object { $_.Path + [char]9 + $_.LineNumber + [char]9 + $_.Line }\"",
                 root_path, file_pattern, tmpfile, sm);
         } else {
-            snprintf(
+            n = snprintf(
                 cmd, cmd_sz,
                 "powershell -Command \"" CBM_PS_UTF8_PRELUDE
                 "Get-ChildItem -Recurse -Path '%s\\*' -File -ErrorAction "
@@ -9752,22 +9753,26 @@ void cbm_search_code_build_grep_cmd(char *cmd, size_t cmd_sz, bool use_regex, bo
              * written by write_scoped_filelist. */
             /* -d skip: a stale directory operand (an incremental store can keep
              * structural paths) is skipped instead of being read as a file. */
-            snprintf(cmd, cmd_sz,
-                     "xargs -0 grep -Hn -d skip %s --include='%s' -f '%s' < '%s' 2>/dev/null", flag,
-                     file_pattern, tmpfile, filelist);
+            n = snprintf(cmd, cmd_sz,
+                         "xargs -0 grep -Hn -d skip %s --include='%s' -f '%s' < '%s' 2>/dev/null",
+                         flag, file_pattern, tmpfile, filelist);
         } else {
-            snprintf(cmd, cmd_sz, "xargs -0 grep -Hn -d skip %s -f '%s' < '%s' 2>/dev/null", flag,
-                     tmpfile, filelist);
+            n = snprintf(cmd, cmd_sz, "xargs -0 grep -Hn -d skip %s -f '%s' < '%s' 2>/dev/null",
+                         flag, tmpfile, filelist);
         }
     } else {
         if (file_pattern) {
-            snprintf(cmd, cmd_sz, "grep -rn %s --include='%s' -f '%s' '%s' 2>/dev/null", flag,
-                     file_pattern, tmpfile, root_path);
+            n = snprintf(cmd, cmd_sz, "grep -rn %s --include='%s' -f '%s' '%s' 2>/dev/null", flag,
+                         file_pattern, tmpfile, root_path);
         } else {
-            snprintf(cmd, cmd_sz, "grep -rn %s -f '%s' '%s' 2>/dev/null", flag, tmpfile, root_path);
+            n = snprintf(cmd, cmd_sz, "grep -rn %s -f '%s' '%s' 2>/dev/null", flag, tmpfile,
+                         root_path);
         }
     }
 #endif
+    /* A truncated command would run a cut-off pipeline (an unterminated
+     * quote, or a grep without its pattern file): report it instead. */
+    return n > 0 && (size_t)n < cmd_sz;
 }
 
 /* Build deduplicated file list from search results + raw matches. */
@@ -11476,10 +11481,13 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
 #endif
     if (!gm) {
         char cmd[CBM_SZ_4K];
-        cbm_search_code_build_grep_cmd(cmd, sizeof(cmd), use_regex, scoped, scan_file_pattern,
-                                       tmpfile, filelist, root_path);
+        bool cmd_fits = cbm_search_code_build_grep_cmd(
+            cmd, sizeof(cmd), use_regex, scoped, scan_file_pattern, tmpfile, filelist, root_path);
+        if (!cmd_fits) {
+            cbm_log_warn("search_code.grep", "action", "refused", "reason", "command_too_long");
+        }
 
-        FILE *fp = cbm_popen(cmd, "r");
+        FILE *fp = cmd_fits ? cbm_popen(cmd, "r") : NULL;
         if (!fp) {
             cbm_unlink(tmpfile);
             if (scoped) {
@@ -11690,6 +11698,18 @@ static void detect_module_of(const char *file, char *out, size_t outsz) {
 #define DETECT_GIT_NULL "2>/dev/null"
 #endif
 
+/* True when snprintf wrote the whole command. A truncated git command line
+ * (an unterminated quote, a cut ref or path) must never reach the shell:
+ * each caller degrades as if the query had found nothing, and the refusal
+ * is logged. */
+static bool detect_git_command_fits(int written, size_t cap) {
+    bool fits = written > 0 && (size_t)written < cap;
+    if (!fits) {
+        cbm_log_warn("detect_changes.git", "action", "refused", "reason", "command_too_long");
+    }
+    return fits;
+}
+
 /* Run one git query (scrubbed git environment) and return its first output
  * line without the line ending. *complete reports whether a whole,
  * newline-terminated line was read. False when the command cannot run or
@@ -11741,31 +11761,34 @@ static bool detect_git_first_line(const char *command, char *out, size_t out_siz
 static bool detect_default_base(const char *root_path, char *out, size_t out_size) {
     char command[CBM_SZ_2K];
     char line[CBM_SZ_1K];
-    snprintf(command, sizeof(command),
-             "git -C " DETECT_GIT_Q "%s" DETECT_GIT_Q
-             " symbolic-ref -q --short refs/remotes/origin/HEAD " DETECT_GIT_NULL,
-             root_path);
-    if (detect_git_first_line(command, line, sizeof(line))) {
+    int n = snprintf(command, sizeof(command),
+                     "git -C " DETECT_GIT_Q "%s" DETECT_GIT_Q
+                     " symbolic-ref -q --short refs/remotes/origin/HEAD " DETECT_GIT_NULL,
+                     root_path);
+    if (detect_git_command_fits(n, sizeof(command)) &&
+        detect_git_first_line(command, line, sizeof(line))) {
         snprintf(out, out_size, "%s", line);
         return true;
     }
     static const char *const local_defaults[] = {"main", "master"};
     for (const char *candidate : local_defaults) {
-        snprintf(command, sizeof(command),
-                 "git -C " DETECT_GIT_Q "%s" DETECT_GIT_Q " rev-parse -q --verify " DETECT_GIT_Q
-                 "refs/heads/%s^{commit}" DETECT_GIT_Q " " DETECT_GIT_NULL,
-                 root_path, candidate);
-        if (detect_git_first_line(command, line, sizeof(line))) {
+        n = snprintf(command, sizeof(command),
+                     "git -C " DETECT_GIT_Q "%s" DETECT_GIT_Q " rev-parse -q --verify " DETECT_GIT_Q
+                     "refs/heads/%s^{commit}" DETECT_GIT_Q " " DETECT_GIT_NULL,
+                     root_path, candidate);
+        if (detect_git_command_fits(n, sizeof(command)) &&
+            detect_git_first_line(command, line, sizeof(line))) {
             snprintf(out, out_size, "%s", candidate);
             return true;
         }
     }
-    snprintf(command, sizeof(command),
-             "git -C " DETECT_GIT_Q "%s" DETECT_GIT_Q
-             " rev-parse -q --abbrev-ref --symbolic-full-name " DETECT_GIT_Q
-             "@{upstream}" DETECT_GIT_Q " " DETECT_GIT_NULL,
-             root_path);
-    if (detect_git_first_line(command, line, sizeof(line))) {
+    n = snprintf(command, sizeof(command),
+                 "git -C " DETECT_GIT_Q "%s" DETECT_GIT_Q
+                 " rev-parse -q --abbrev-ref --symbolic-full-name " DETECT_GIT_Q
+                 "@{upstream}" DETECT_GIT_Q " " DETECT_GIT_NULL,
+                 root_path);
+    if (detect_git_command_fits(n, sizeof(command)) &&
+        detect_git_first_line(command, line, sizeof(line))) {
         snprintf(out, out_size, "%s", line);
         return true;
     }
@@ -11783,11 +11806,13 @@ static bool detect_default_base(const char *root_path, char *out, size_t out_siz
 static void detect_git_prefix(const char *root_path, char *prefix, size_t prefix_size) {
     prefix[0] = '\0';
     char command[CBM_SZ_2K];
-    snprintf(command, sizeof(command),
-             "git -C " DETECT_GIT_Q "%s" DETECT_GIT_Q " rev-parse --show-prefix " DETECT_GIT_NULL,
-             root_path);
+    int n = snprintf(command, sizeof(command),
+                     "git -C " DETECT_GIT_Q "%s" DETECT_GIT_Q
+                     " rev-parse --show-prefix " DETECT_GIT_NULL,
+                     root_path);
     bool complete = false;
-    if (!detect_git_line(command, prefix, prefix_size, &complete) || !complete) {
+    if (!detect_git_command_fits(n, sizeof(command)) ||
+        !detect_git_line(command, prefix, prefix_size, &complete) || !complete) {
         prefix[0] = '\0';
         return;
     }
@@ -11894,21 +11919,33 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
      * status --porcelain prefixes each path with a 2-char code + space
      * ("?? path", "A  path"); the prefix is stripped when parsing below. */
     char cmd[CBM_SZ_2K];
+    int cmd_len;
 #ifdef _WIN32
-    snprintf(cmd, sizeof(cmd),
-             "git -C \"%s\" diff --name-only \"%s\"...HEAD 2>NUL & "
-             "git -C \"%s\" diff --name-only 2>NUL & "
-             "git --no-optional-locks -C \"%s\" status --porcelain "
-             "--untracked-files=normal 2>NUL",
-             root_path, base_branch, root_path, root_path);
+    cmd_len = snprintf(cmd, sizeof(cmd),
+                       "git -C \"%s\" diff --name-only \"%s\"...HEAD 2>NUL & "
+                       "git -C \"%s\" diff --name-only 2>NUL & "
+                       "git --no-optional-locks -C \"%s\" status --porcelain "
+                       "--untracked-files=normal 2>NUL",
+                       root_path, base_branch, root_path, root_path);
 #else
-    snprintf(cmd, sizeof(cmd),
-             "{ git -C '%s' diff --name-only '%s'...HEAD 2>/dev/null; "
-             "git -C '%s' diff --name-only 2>/dev/null; "
-             "git --no-optional-locks -C '%s' status --porcelain "
-             "--untracked-files=normal 2>/dev/null; } | sort -u",
-             root_path, base_branch, root_path, root_path);
+    cmd_len = snprintf(cmd, sizeof(cmd),
+                       "{ git -C '%s' diff --name-only '%s'...HEAD 2>/dev/null; "
+                       "git -C '%s' diff --name-only 2>/dev/null; "
+                       "git --no-optional-locks -C '%s' status --porcelain "
+                       "--untracked-files=normal 2>/dev/null; } | sort -u",
+                       root_path, base_branch, root_path, root_path);
 #endif
+    /* A truncated command would run a cut-off shell group (a syntax error, or
+     * a diff against a shortened ref) and report an empty or wrong change set.
+     * Refuse the request instead. */
+    if (!detect_git_command_fits(cmd_len, sizeof(cmd))) {
+        free(root_path);
+        free(project);
+        free(base_branch);
+        free(scope);
+        return cbm_mcp_text_result(
+            "project path or base_branch is too long for the git diff command", true);
+    }
 
     FILE *fp = cbm_popen_git(cmd);
     if (!fp) {
@@ -12116,14 +12153,15 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
     char merge_base[64] = "";
     {
         char mbcmd[CBM_SZ_2K];
+        int mb_len;
 #ifdef _WIN32
-        snprintf(mbcmd, sizeof(mbcmd), "git -C \"%s\" merge-base \"%s\" HEAD 2>NUL", root_path,
-                 base_branch);
+        mb_len = snprintf(mbcmd, sizeof(mbcmd), "git -C \"%s\" merge-base \"%s\" HEAD 2>NUL",
+                          root_path, base_branch);
 #else
-        snprintf(mbcmd, sizeof(mbcmd), "git -C '%s' merge-base '%s' HEAD 2>/dev/null", root_path,
-                 base_branch);
+        mb_len = snprintf(mbcmd, sizeof(mbcmd), "git -C '%s' merge-base '%s' HEAD 2>/dev/null",
+                          root_path, base_branch);
 #endif
-        FILE *mbfp = cbm_popen_git(mbcmd);
+        FILE *mbfp = detect_git_command_fits(mb_len, sizeof(mbcmd)) ? cbm_popen_git(mbcmd) : NULL;
         if (mbfp) {
             if (fgets(merge_base, sizeof(merge_base), mbfp)) {
                 size_t l = strlen(merge_base);

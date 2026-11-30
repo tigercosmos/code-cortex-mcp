@@ -1702,6 +1702,68 @@ TEST(detect_changes_unresolvable_default_names_tried_ref_issue1357) {
     PASS();
 }
 
+/* A git command that does not fit its 2 KiB buffer must never reach the
+ * shell: snprintf cut it mid-quote, and the shell ran a cut-off group (a
+ * syntax error, or a diff against a shortened ref). detect_changes refuses
+ * the request instead; a base_branch of ordinary length still works. */
+TEST(detect_changes_refuses_a_truncated_git_command) {
+    char *tmp = th_mktempdir("cbm-detect-long");
+    ASSERT_NOT_NULL(tmp);
+    char repo[CBM_SZ_1K];
+    snprintf(repo, sizeof(repo), "%s/repo", tmp);
+    char cache[CBM_SZ_1K];
+    snprintf(cache, sizeof(cache), "%s/cache", tmp);
+    char file[CBM_SZ_1K];
+    snprintf(file, sizeof(file), "%s/a.c", repo);
+    bool ok = th_mkdir_p(repo) == 0 && th_mkdir_p(cache) == 0 && dc_git(repo, "init -q") == 0 &&
+              dc_git(repo, "symbolic-ref HEAD refs/heads/main") == 0 &&
+              th_write_file(file, "int a = 1;\n") == 0 && dc_git(repo, "add a.c") == 0 &&
+              dc_git(repo, "commit -q -m base") == 0;
+    const char *saved_cache = getenv("CBM_CACHE_DIR");
+    char *saved_cache_copy = saved_cache ? strdup(saved_cache) : NULL;
+    ok = ok && cbm_setenv("CBM_CACHE_DIR", cache, 1) == 0;
+    cbm_mcp_server_t *srv = ok ? cbm_mcp_server_new(NULL) : NULL;
+    cbm_store_t *store = srv ? cbm_mcp_server_store(srv) : NULL;
+    const char *project = "detect-long-command-project";
+    ok = store && cbm_store_upsert_project(store, project, repo) == CBM_STORE_OK;
+    if (ok) {
+        cbm_mcp_server_set_project(srv, project);
+    }
+
+    enum { LONG_BASE = 2100 };
+    static char long_base[LONG_BASE + 1];
+    memset(long_base, 'b', LONG_BASE);
+    long_base[LONG_BASE] = '\0';
+    static char args[LONG_BASE + CBM_SZ_256];
+    snprintf(args, sizeof(args), "{\"project\":\"%s\",\"base_branch\":\"%s\",\"scope\":\"files\"}",
+             project, long_base);
+    char *refused = ok ? cbm_mcp_handle_tool(srv, "detect_changes", args) : NULL;
+    bool refused_ok = refused && strstr(refused, "\"isError\":true") &&
+                      strstr(refused, "too long for the git diff command");
+
+    snprintf(args, sizeof(args), "{\"project\":\"%s\",\"base_branch\":\"main\",\"scope\":\"files\"}",
+             project);
+    char *normal = ok ? cbm_mcp_handle_tool(srv, "detect_changes", args) : NULL;
+    bool normal_ok = normal && !strstr(normal, "\"isError\":true") && !strstr(normal, "too long");
+
+    free(refused);
+    free(normal);
+    if (srv) {
+        cbm_mcp_server_free(srv);
+    }
+    if (saved_cache_copy) {
+        cbm_setenv("CBM_CACHE_DIR", saved_cache_copy, 1);
+        free(saved_cache_copy);
+    } else {
+        cbm_unsetenv("CBM_CACHE_DIR");
+    }
+    th_rmtree(tmp);
+    ASSERT_TRUE(ok);
+    ASSERT_TRUE(refused_ok);
+    ASSERT_TRUE(normal_ok);
+    PASS();
+}
+
 static bool uscore_make_db(const char *cache, const char *file, const char *project,
                            const char *fn) {
     char dbpath[CBM_SZ_1K];
@@ -4567,6 +4629,25 @@ TEST(search_code_file_pattern_prefilter_boundaries) {
     ASSERT_FALSE(cbm_search_code_file_pattern_can_prefilter("src\\*.pas"));
     ASSERT_FALSE(cbm_search_code_file_pattern_can_prefilter("*.c++"));
     ASSERT_FALSE(cbm_search_code_file_pattern_can_prefilter("*R&D*.go"));
+    PASS();
+}
+
+/* The search_code command builder reports a command that did not fit its
+ * buffer, so the caller never runs a grep cut mid-quote or without its
+ * pattern file. */
+TEST(search_code_grep_cmd_reports_truncation) {
+    char command[CBM_SZ_4K];
+    ASSERT_TRUE(cbm_search_code_build_grep_cmd(command, sizeof(command), false, true, "*.go",
+                                               "/tmp/pattern", "/tmp/filelist", "/tmp/root"));
+    static char long_pattern[CBM_SZ_4K + 64];
+    memset(long_pattern, 'x', sizeof(long_pattern) - 1);
+    long_pattern[sizeof(long_pattern) - 1] = '\0';
+    ASSERT_FALSE(cbm_search_code_build_grep_cmd(command, sizeof(command), false, true,
+                                                long_pattern, "/tmp/pattern", "/tmp/filelist",
+                                                "/tmp/root"));
+    ASSERT_FALSE(cbm_search_code_build_grep_cmd(command, sizeof(command), true, false,
+                                                long_pattern, "/tmp/pattern", "/tmp/filelist",
+                                                "/tmp/root"));
     PASS();
 }
 
@@ -9440,6 +9521,7 @@ SUITE(mcp) {
     RUN_TEST(search_graph_oversized_name_pattern_is_tool_error);
     RUN_TEST(search_code_file_pattern_prefilter_boundaries);
     RUN_TEST(search_code_windows_prefilter_precedes_content_scan);
+    RUN_TEST(search_code_grep_cmd_reports_truncation);
     RUN_TEST(tool_get_graph_schema_empty);
     RUN_TEST(tool_unknown_tool);
     RUN_TEST(tool_search_graph_basic);
@@ -9481,6 +9563,7 @@ SUITE(mcp) {
     RUN_TEST(detect_changes_default_base_falls_back_to_master_issue1357);
     RUN_TEST(detect_changes_explicit_base_is_used_as_given_issue1357);
     RUN_TEST(detect_changes_unresolvable_default_names_tried_ref_issue1357);
+    RUN_TEST(detect_changes_refuses_a_truncated_git_command);
     RUN_TEST(tool_underscore_projects_visible_in_cache_scans);
     RUN_TEST(index_supervisor_clean_exit_without_response_is_named_failure_issue1300);
     RUN_TEST(tool_manage_adr_no_project);

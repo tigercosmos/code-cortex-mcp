@@ -37,8 +37,9 @@ bool cbm_mcp_update_check_enabled(void);
 
 /* Internal command builder, exposed so tests can pin the PowerShell pipeline
  * ORDERING without starting an external shell — the Windows branch cannot be
- * exercised end-to-end from a POSIX CI host. */
-void cbm_search_code_build_grep_cmd(char *cmd, size_t cmd_sz, bool use_regex, bool scoped,
+ * exercised end-to-end from a POSIX CI host. False when the command did not
+ * fit in cmd_sz (the caller must not run it). */
+bool cbm_search_code_build_grep_cmd(char *cmd, size_t cmd_sz, bool use_regex, bool scoped,
                                     const char *file_pattern, const char *tmpfile,
                                     const char *filelist, const char *root_path);
 
