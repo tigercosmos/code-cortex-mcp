@@ -624,11 +624,55 @@ static const char *py_nearest_scope_qn(const WalkState *state) {
     return NULL;
 }
 
+/* C# 14 extension block members parse as local functions in the body of a
+ * constructor named `extension`, which the def extractor lifts onto the
+ * enclosing type as methods (#2071). Climbs the same #if/#elif/#else blocks
+ * the def side's member walk (extract_csharp_extension_members) flattens, so
+ * a member under a conditional still counts. The class node is the owner's
+ * grandparent (its declaration_list's parent); this runs only for C# local
+ * functions nested in a function, so the ts_node_parent climbs stay rare. */
+static bool csharp_is_extension_member(const CBMExtractCtx *ctx, TSNode node) {
+    enum { CS_EXT_COND_DEPTH_MAX = 16 };
+    TSNode up = ts_node_parent(node);
+    for (int hop = 0; hop < CS_EXT_COND_DEPTH_MAX && !ts_node_is_null(up); hop++) {
+        const char *k = ts_node_type(up);
+        if (strcmp(k, "preproc_if") != 0 && strcmp(k, "preproc_elif") != 0 &&
+            strcmp(k, "preproc_else") != 0) {
+            break;
+        }
+        up = ts_node_parent(up);
+    }
+    if (ts_node_is_null(up) || strcmp(ts_node_type(up), "block") != 0) {
+        return false;
+    }
+    TSNode owner = ts_node_parent(up);
+    if (ts_node_is_null(owner) || strcmp(ts_node_type(owner), "constructor_declaration") != 0) {
+        return false;
+    }
+    TSNode body = ts_node_parent(owner);
+    TSNode class_node = ts_node_is_null(body) ? body : ts_node_parent(body);
+    return !ts_node_is_null(class_node) &&
+           cbm_csharp_is_extension_block(owner, class_node, ctx->source);
+}
+
 // Compute function QN for scope tracking (mirrors cbm_enclosing_func_qn logic).
 static const char *compute_func_qn(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                                    WalkState *state) {
     if (const char *overload = cbm_overload_at(ctx->result, ts_node_start_byte(node))) {
         return overload;
+    }
+
+    /* C# local functions nested in a member have no graph node. Attribute calls
+     * in them to the enclosing function, whose definition span contains the
+     * call site, rather than to the file node (upstream #2964). Two
+     * local_function_statement shapes ARE nodes and fall through to keep the QN
+     * that node carries: a top-level local function (top-level statements,
+     * module-qualified) and a C# 14 extension block member (lifted onto the
+     * type, class-qualified). */
+    if (ctx->language == CBM_LANG_CSHARP &&
+        strcmp(ts_node_type(node), "local_function_statement") == 0 && state->enclosing_func_qn &&
+        state->enclosing_func_qn != ctx->module_qn && !csharp_is_extension_member(ctx, node)) {
+        return state->enclosing_func_qn;
     }
     (void)spec;
     if (ctx->language == CBM_LANG_WOLFRAM) {

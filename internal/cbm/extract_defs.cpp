@@ -767,6 +767,11 @@ TSNode cbm_resolve_func_name(TSNode node, CBMLanguage lang) {
     for (int tmpl_depth = 0; tmpl_depth < MAX_TEMPLATE_DEPTH; tmpl_depth++) {
         const char *kind = ts_node_type(node);
 
+        // C#: an overloaded operator has no name field, its token names it.
+        if (lang == CBM_LANG_CSHARP && strcmp(kind, "operator_declaration") == 0) {
+            return ts_node_child_by_field_name(node, TS_FIELD("operator"));
+        }
+
         if (lang == CBM_LANG_HASKELL && strcmp(kind, "signature") == 0) {
             TSNode null_node = {0};
             return null_node;
@@ -5038,6 +5043,11 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
     if (name && ctx->language == CBM_LANG_NIX) {
         cbm_nix_strip_attr_quotes(name);
     }
+    /* C# overloaded operator: spelled `operator+` by the same shared helper the
+     * call-scope side uses. */
+    if (name && ctx->language == CBM_LANG_CSHARP) {
+        name = cbm_func_name_node_text(a, name_node, ctx->source, ctx->language);
+    }
     if (!name || !name[0] || strcmp(name, "function") == 0) {
         return;
     }
@@ -5130,7 +5140,11 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
 
     // Return type — use func_node (inner function for templates)
     static const char *rt_fields[] = {"result", "return_type", "type", NULL};
-    for (const char **f = rt_fields; *f; f++) {
+    // tree-sitter-c-sharp names a method's return type `returns` (`type` is a
+    // local function's).
+    static const char *cs_rt_fields[] = {"returns", "type", NULL};
+    const char **rt_list = ctx->language == CBM_LANG_CSHARP ? cs_rt_fields : rt_fields;
+    for (const char **f = rt_list; *f; f++) {
         TSNode rt = ts_node_child_by_field_name(func_node, *f, (uint32_t)strlen(*f));
         if (!ts_node_is_null(rt)) {
             def.return_type = c_declared_return_type(ctx, func_node, rt);
@@ -6456,9 +6470,10 @@ static TSNode resolve_method_name(TSNode child, CBMLanguage lang) {
 
     const char *ck = ts_node_type(child);
 
-    if ((lang == CBM_LANG_C || lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA ||
-         lang == CBM_LANG_GLSL) &&
-        strcmp(ck, "function_definition") == 0) {
+    if (((lang == CBM_LANG_C || lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA ||
+          lang == CBM_LANG_GLSL) &&
+         strcmp(ck, "function_definition") == 0) ||
+        (lang == CBM_LANG_CSHARP && strcmp(ck, "operator_declaration") == 0)) {
         return cbm_resolve_func_name(child, lang);
     }
 
@@ -6502,7 +6517,11 @@ static void push_method_def(CBMExtractCtx *ctx, TSNode child, TSNode class_node,
                             const char *class_qn, const CBMLangSpec *spec, TSNode name_node) {
     CBMArena *a = ctx->arena;
 
-    char *name = cbm_node_text(a, name_node, ctx->source);
+    /* C#: the shared name resolver spells an operator's token as `operator+`,
+     * the name the call-scope side computes too. */
+    char *name = ctx->language == CBM_LANG_CSHARP
+                     ? cbm_func_name_node_text(a, name_node, ctx->source, ctx->language)
+                     : cbm_node_text(a, name_node, ctx->source);
     if (!name || !name[0]) {
         return;
     }
@@ -6543,7 +6562,9 @@ static void push_method_def(CBMExtractCtx *ctx, TSNode child, TSNode class_node,
     // Return type (same fields as extract_func_def)
     {
         static const char *rt_fields[] = {"result", "return_type", "type", NULL};
-        for (const char **f = rt_fields; *f; f++) {
+        static const char *cs_rt_fields[] = {"returns", "type", NULL};
+        const char **rt_list = ctx->language == CBM_LANG_CSHARP ? cs_rt_fields : rt_fields;
+        for (const char **f = rt_list; *f; f++) {
             TSNode rt = ts_node_child_by_field_name(child, *f, (uint32_t)strlen(*f));
             if (!ts_node_is_null(rt)) {
                 def.return_type = c_declared_return_type(ctx, child, rt);
@@ -6618,7 +6639,7 @@ static void extract_objc_impl_methods(CBMExtractCtx *ctx, TSNode impl_node, cons
  * a genuine constructor inside a type literally called `extension` (#2071,
  * upstream 7054e4ff) -- or `@extension`, a verbatim identifier naming the same
  * type (upstream 70286404). */
-static bool csharp_is_extension_block(TSNode node, TSNode class_node, const char *source) {
+bool cbm_csharp_is_extension_block(TSNode node, TSNode class_node, const char *source) {
     if (strcmp(ts_node_type(node), "constructor_declaration") != 0) {
         return false;
     }
@@ -6714,7 +6735,7 @@ static void extract_class_methods(CBMExtractCtx *ctx, TSNode class_node, const c
          * enclosing type, rather than the block itself as a constructor named
          * `extension` with its members buried in the body (#2071). */
         if (ctx->language == CBM_LANG_CSHARP &&
-            csharp_is_extension_block(child, class_node, ctx->source)) {
+            cbm_csharp_is_extension_block(child, class_node, ctx->source)) {
             extract_csharp_extension_members(ctx, child, class_node, class_qn, spec);
             continue;
         }
@@ -6849,6 +6870,13 @@ static void extract_rust_impl(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec
         if (!ts_node_is_null(params)) {
             def.signature = cbm_node_text(a, params, ctx->source);
             def.param_types = extract_param_types(a, params, ctx->source, ctx->language);
+        }
+
+        // Return type, as extract_func_def reads it for a free `fn`.
+        TSNode rt = ts_node_child_by_field_name(child, TS_FIELD("return_type"));
+        if (!ts_node_is_null(rt)) {
+            def.return_type = cbm_node_text(a, rt, ctx->source);
+            def.return_types = extract_return_types(a, rt, ctx->source, ctx->language);
         }
 
         if (spec->branching_node_types && spec->branching_node_types[0]) {
