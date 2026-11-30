@@ -169,14 +169,15 @@ template <class A> void fields(A &a, CBMDefinition &v) {
            is_recursive, param_count, max_access_depth, linear_scan_in_loop, alloc_in_loop,
            recursion_in_loop, unguarded_recursion, lines, fingerprint, fingerprint_k, is_exported,
            is_abstract, is_test, is_entry_point, structural_profile, body_tokens, declaration_key,
-           definition_offset, variants, alias_target, generated, client_route_path, value_type] = v;
+           definition_offset, variants, alias_target, generated, client_route_path, value_type,
+           go_embedded] = v;
     a(name, qualified_name, label, file_path, start_line, end_line, signature, return_type,
       receiver, docstring, parent_class, decorators, base_classes, param_names, param_types,
       return_types, route_path, route_method, complexity, cognitive, loop_count, loop_depth,
       is_recursive, param_count, max_access_depth, linear_scan_in_loop, alloc_in_loop,
       recursion_in_loop, unguarded_recursion, lines, is_exported, is_abstract, is_test,
       is_entry_point, structural_profile, body_tokens, declaration_key, definition_offset, variants,
-      alias_target, generated, client_route_path, value_type);
+      alias_target, generated, client_route_path, value_type, go_embedded);
     a.array(fingerprint, fingerprint_k);
 }
 template <class A> void fields(A &a, CBMOverload &v) {
@@ -397,7 +398,8 @@ CBMFileResult *make_registry_summary(const CBMFileResult &result, size_t max_byt
             def.return_type = src.return_type;
             def.declaration_key = src.declaration_key;
             def.alias_target = src.alias_target;
-            def.value_type = src.value_type; /* Go package-level value type */
+            def.value_type = src.value_type;   /* Go package-level value type */
+            def.go_embedded = src.go_embedded; /* Go struct embedded types */
             def.param_types = src.param_types;
             def.base_classes = src.base_classes;
             definitions.push_back(def);

@@ -787,6 +787,14 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
         (bs && bs->reg && pxc_lang_resolves_base_qns(lang))
             ? pxc_join_base_qns(arena, src->base_classes, bs, module_qn, src->qualified_name)
             : pxc_join_pipe(arena, src->base_classes);
+    if (lang == CBM_LANG_GO && src->go_embedded && src->go_embedded[0]) {
+        /* A Go struct's embedded types, as written; the Go registrars promote
+         * their members (go_lsp.cpp, upstream 18d5f14e). */
+        dst->embedded_types =
+            dst->embedded_types && dst->embedded_types[0]
+                ? cbm_arena_sprintf(arena, "%s|%s", dst->embedded_types, src->go_embedded)
+                : src->go_embedded;
+    }
     dst->lang = lang;
     dst->cpp_declaration_key = src->declaration_key;
     dst->alias_target = lang == CBM_LANG_GO ? src->alias_target : NULL;
@@ -1144,7 +1152,8 @@ static bool pxc_go_def_needs_identities(const CBMDefinition *d) {
     size_t len = 0;
     if (d->value_type && pxc_go_qualified_spelling(d->value_type, &len))
         return true;
-    return false;
+    /* Embedded spellings: a '.' anywhere means some may be qualified. */
+    return d->go_embedded && strchr(d->go_embedded, '.');
 }
 
 /* Append "spelling=QN" for one spelling of `text` to *out (arena), when the
@@ -1174,6 +1183,14 @@ static const char *pxc_go_identities(CBMArena *arena, const CBMDefinition *src,
     const char *out = NULL;
     if (src->value_type)
         pxc_go_note_identity(arena, src->value_type, imp_keys, imp_vals, imp_count, &out);
+    for (const char *p = src->go_embedded; p && *p;) {
+        const char *bar = strchr(p, '|');
+        size_t n = bar ? (size_t)(bar - p) : strlen(p);
+        char *one = cbm_arena_strndup(arena, p, n);
+        if (one)
+            pxc_go_note_identity(arena, one, imp_keys, imp_vals, imp_count, &out);
+        p = bar ? bar + 1 : NULL;
+    }
     return out;
 }
 

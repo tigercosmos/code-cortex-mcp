@@ -255,6 +255,12 @@ typedef struct {
      * and is never written to the graph. NULL for anything else and in every
      * other language (upstream dc81846a). Tail field: zero-init stays valid. */
     const char *value_type;
+    /* Go only: the types a struct embeds, '|'-joined as written
+     * ("logging.LogHolder|*Base"). The cross-file LSP promotes their members
+     * (go_lsp.cpp, embedded-member promotion); no graph edge is drawn from it.
+     * NULL when none and in every other language (upstream 18d5f14e). Tail
+     * field: zero-init stays valid. */
+    const char *go_embedded;
 } CBMDefinition;
 
 /* Node-properties key of CBMDefinition.generated. */
@@ -967,6 +973,10 @@ void cbm_typeassign_push(CBMTypeAssignArray *arr, CBMArena *a, CBMTypeAssign ta)
  * Function/Method from the call-context sweep than from the reference
  * per-call scan (0 = identical), or -1 when the sweep could not allocate. */
 int cbm_test_enclosing_sweep_mismatches(const CBMFileResult *result);
+/* Work of building Go structs' embedded-type texts (field-list entries
+ * visited plus spelling bytes): the growth test counts it (upstream
+ * 05ef90bf). */
+uint64_t cbm_extract_test_go_embedded_work(void);
 #endif
 void cbm_fieldtype_push(CBMFieldTypeArray *arr, CBMArena *a, CBMFieldType ft);
 void cbm_stringref_push(CBMStringRefArray *arr, CBMArena *a, CBMStringRef sr);

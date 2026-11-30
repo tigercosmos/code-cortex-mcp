@@ -952,11 +952,15 @@ TEST(golsp_crossfile_interface_field_chain) {
                          "type Context struct {\n\techo *echo.Echo\n}\n\n"
                          "func (c *Context) process() {\n\tc.echo.Binder.Bind(\"hello\")\n}\n";
 
+    /* The walked file's struct carries its fields as the pipeline folds them
+     * (pxc_attach_cpp_fields): every route reads a struct's fields from its
+     * definition (upstream a1c00342). */
     CBMLSPDef defs[] = {
         {.qualified_name = "test.main.Context",
          .short_name = "Context",
          .label = "Type",
-         .def_module_qn = "test.main"},
+         .def_module_qn = "test.main",
+         .field_defs = "echo:*echo.Echo"},
         {.qualified_name = "test.main.Context.process",
          .short_name = "process",
          .label = "Method",
@@ -1657,6 +1661,127 @@ TEST(golsp_closure_param_in_composite_literal) {
     PASS();
 }
 
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* A struct's embedded-type text is built once, with one buffer: the
+ * extractor's work for n embedded types is linear in n (upstream 05ef90bf). */
+static uint64_t go_embedded_work(int n) {
+    size_t cap = (size_t)n * 24 + 256;
+    char *src = (char *)calloc(cap, 1);
+    if (!src) {
+        return 0;
+    }
+    size_t at = (size_t)snprintf(
+        src, cap, "package p\n\nimport \"example.com/demo/parts\"\n\ntype S struct {\n");
+    for (int i = 0; i < n; i++) {
+        at += (size_t)snprintf(src + at, cap - at, "\tparts.E%d\n", i);
+    }
+    at += (size_t)snprintf(src + at, cap - at, "}\n");
+    uint64_t before = cbm_extract_test_go_embedded_work();
+    CBMFileResult *r = cbm_extract_file(src, (int)at, CBM_LANG_GO, "proj", "p/s.go", 0, NULL, NULL);
+    uint64_t work = cbm_extract_test_go_embedded_work() - before;
+    /* the whole list is there: n spellings, the last one included */
+    char last[32];
+    snprintf(last, sizeof(last), "parts.E%d", n - 1);
+    bool whole = false;
+    for (int i = 0; r && i < r->defs.count; i++) {
+        const char *e = r->defs.items[i].go_embedded;
+        whole = whole || (e && strstr(e, last));
+    }
+    cbm_free_result(r);
+    free(src);
+    return whole ? work : 0;
+}
+
+static bool go_work_linear(uint64_t small, uint64_t large) {
+    /* Twice the input: close to twice the work (names grow by a digit). */
+    return small > 0 && large * 10 >= small * 18 && large * 10 <= small * 23;
+}
+
+TEST(golsp_embedded_text_work_grows_linearly) {
+    uint64_t small = go_embedded_work(2000);
+    uint64_t mid = go_embedded_work(4000);
+    uint64_t large = go_embedded_work(8000);
+    printf("  go embedded text work: 2000 embeds=%llu 4000=%llu 8000=%llu\n",
+           (unsigned long long)small, (unsigned long long)mid, (unsigned long long)large);
+    ASSERT_TRUE(go_work_linear(small, mid));
+    ASSERT_TRUE(go_work_linear(mid, large));
+    PASS();
+}
+#endif
+
+/* The extractor records a struct's embedded types as written, in order; a
+ * struct without any and every other language record none. */
+TEST(golsp_extract_go_embedded_text) {
+    const char *source = "package p\n\nimport \"example.com/demo/base\"\n\n"
+                         "type S struct {\n\tbase.Base\n\t*Local\n\tname string\n"
+                         "\tGen[int]\n}\n\ntype Plain struct{ n int }\n";
+    CBMFileResult *r = extract_go(source);
+    ASSERT_NOT_NULL(r);
+    const char *s_emb = NULL;
+    bool plain_seen = false;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->name && strcmp(d->name, "S") == 0)
+            s_emb = d->go_embedded;
+        if (d->name && strcmp(d->name, "Plain") == 0) {
+            plain_seen = true;
+            ASSERT_NULL(d->go_embedded);
+        }
+    }
+    ASSERT_TRUE(plain_seen);
+    ASSERT_NOT_NULL(s_emb);
+    /* tree-sitter's embedded pointer field keeps `*` outside its type node */
+    ASSERT_STR_EQ(s_emb, "base.Base|Local|Gen[int]");
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Promotion on both registrar routes, from a struct of another file whose
+ * embedded spellings come with the declaring file's identities: `base.Base`
+ * resolves through its identity, `*Local` to the declaring package. The
+ * walked file imports neither. A spelling without identity (`sync.Mutex`)
+ * promotes nothing but is a field named Mutex. */
+static int go_promotion_case(bool shared) {
+    const char *source = "package main\n\n"
+                         "import \"p/outer\"\n\n"
+                         "func run(o *outer.Outer) string { return o.Hello() + o.Bye() }\n\n"
+                         "func lock(o *outer.Outer) { o.Mutex.Lock() }\n";
+    CBMLSPDef defs[6] = {go_def("p.outer.Outer", "Outer", "Struct", "p.outer"),
+                         go_def("p.outer.Local", "Local", "Struct", "p.outer"),
+                         go_def("p.outer.Local.Bye", "Bye", "Method", "p.outer"),
+                         go_def("p.base.Base", "Base", "Struct", "p.base"),
+                         go_def("p.base.Base.Hello", "Hello", "Method", "p.base"),
+                         go_def("p.base.Base.Lock", "Lock", "Method", "p.base")};
+    defs[0].embedded_types = "base.Base|*Local|sync.Mutex";
+    defs[0].go_type_identities = "base.Base=p.base.Base";
+    defs[3].field_defs = "Mutex:*Base";
+    defs[2].receiver_type = "p.outer.Local";
+    defs[4].receiver_type = "p.base.Base";
+    defs[5].receiver_type = "p.base.Base";
+    const char *imp_names[] = {"outer"};
+    const char *imp_qns[] = {"p.outer"};
+    int hello = go_cross_hits(shared, source, "test.main", defs, 6, imp_names, imp_qns, 1,
+                              "p.base.Base.Hello");
+    int bye = go_cross_hits(shared, source, "test.main", defs, 6, imp_names, imp_qns, 1,
+                            "p.outer.Local.Bye");
+    int lock = go_cross_hits(shared, source, "test.main", defs, 6, imp_names, imp_qns, 1,
+                             "p.base.Base.Lock");
+    printf("  go promotion (%s): Hello=%d Bye=%d Mutex.Lock=%d\n", shared ? "shared" : "per-file",
+           hello, bye, lock);
+    ASSERT_EQ(hello, 1);
+    ASSERT_EQ(bye, 1);
+    ASSERT_EQ(lock, 0); /* o.Mutex is the embedded sync.Mutex, not Base's field */
+    PASS();
+}
+
+TEST(golsp_cross_embedded_promotion_per_file) {
+    return go_promotion_case(false);
+}
+
+TEST(golsp_cross_embedded_promotion_shared) {
+    return go_promotion_case(true);
+}
+
 SUITE(go_lsp) {
     /* Single-file: param type inference */
     RUN_TEST(golsp_param_type_simple);
@@ -1781,4 +1906,10 @@ SUITE(go_lsp) {
     RUN_TEST(golsp_cross_shared_type_qn_keeps_only_agreed_fields_per_file);
     RUN_TEST(golsp_cross_shared_type_qn_keeps_only_agreed_fields_shared);
     RUN_TEST(golsp_closure_param_in_composite_literal);
+#ifdef CBM_ENABLE_TEST_SEAMS
+    RUN_TEST(golsp_embedded_text_work_grows_linearly);
+#endif
+    RUN_TEST(golsp_extract_go_embedded_text);
+    RUN_TEST(golsp_cross_embedded_promotion_per_file);
+    RUN_TEST(golsp_cross_embedded_promotion_shared);
 }

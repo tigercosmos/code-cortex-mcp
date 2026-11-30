@@ -19914,6 +19914,201 @@ TEST(pipeline_go_build_variant_values_stay_typed) {
     return go_twins("variant", go_variant_value_files, go_variant_value_check);
 }
 
+/* ── Go: embedded-member promotion (upstream 18d5f14e, a1c00342) ───── */
+
+/* A struct of another file embeds `base.Base` (an imported package's type)
+ * and `*Local` (its own package's); the promoted methods are found through
+ * the declaring file's scope although the caller never imports base. decoy/
+ * declares the same Base with the same method. */
+static const GoTwinFile go_embed_files[] = {
+    {"go.mod", go_twin_mod},
+    {"base/base.go", "package base\n\ntype Base struct{ n int }\n\n"
+                     "func (b *Base) Hello() string { return \"x\" }\n"},
+    {"decoy/base.go", "package decoy\n\ntype Base struct{ n int }\n\n"
+                      "func (b *Base) Hello() string { return \"y\" }\n"},
+    {"outer/outer.go",
+     "package outer\n\nimport \"example.com/demo/base\"\n\n"
+     "type Outer struct {\n\tbase.Base\n\tname string\n}\n\n"
+     "type Local struct{ k int }\n\nfunc (l *Local) Bye() string { return \"z\" }\n\n"
+     "type Both struct {\n\t*Local\n}\n"},
+    {"app/app.go", "package app\n\nimport \"example.com/demo/outer\"\n\n"
+                   "func Run(o *outer.Outer) string { return o.Hello() }\n\n"
+                   "func Run2(b *outer.Both) string { return b.Bye() }\n"},
+    {nullptr, nullptr}};
+
+static int go_embed_check(sqlite3 *db, const char *mode) {
+    int imported = go_twin_calls(db, "Run", "base.Base.Hello", true);
+    int decoy = go_twin_calls(db, "Run", "decoy.Base.Hello", false);
+    int own = go_twin_calls(db, "Run2", "outer.Local.Bye", true);
+    printf("  go embedded (%s): imported=%d decoy=%d own=%d\n", mode, imported, decoy, own);
+    return !(imported == 1 && decoy == 0 && own == 1);
+}
+
+TEST(pipeline_go_embedded_members_promote) {
+    return go_twins("embed", go_embed_files, go_embed_check);
+}
+
+/* Go selects the member at the shallowest depth, and a tie there is no
+ * selection: Outer embeds base.A (which embeds Inner with Hello) and base.B
+ * with Hello, so B.Hello at depth 1 wins over Inner.Hello at depth 2; in one
+ * file the same; a tie of two embedded types at one depth; an outer field of
+ * the member's name. */
+static const GoTwinFile go_depth_files[] = {
+    {"go.mod", go_twin_mod},
+    {"base/base.go", "package base\n\ntype Inner struct{ n int }\n\n"
+                     "func (i *Inner) Hello() string { return \"inner\" }\n\n"
+                     "type A struct{ Inner }\n\n"
+                     "type B struct{ k int }\n\n"
+                     "func (b *B) Hello() string { return \"b\" }\n\n"
+                     "type C struct{ k int }\n\n"
+                     "func (c *C) Hello() string { return \"c\" }\n"},
+    {"outer/outer.go", "package outer\n\nimport \"example.com/demo/base\"\n\n"
+                       "type Outer struct {\n\tbase.A\n\tbase.B\n}\n\n"
+                       "type Tie struct {\n\tbase.B\n\tbase.C\n}\n\n"
+                       "type Shadow struct {\n\tHello func() string\n\tbase.B\n}\n"},
+    {"app/app.go", "package app\n\nimport \"example.com/demo/outer\"\n\n"
+                   "func Run(o *outer.Outer) string { return o.Hello() }\n\n"
+                   "func Tied(t *outer.Tie) string { return t.Hello() }\n\n"
+                   "func Field(s *outer.Shadow) string { return s.Hello() }\n"},
+    {"local/local.go", "package local\n\ntype Inner struct{ n int }\n\n"
+                       "func (i *Inner) Hello() string { return \"inner\" }\n\n"
+                       "type A struct{ Inner }\n\n"
+                       "type B struct{ k int }\n\n"
+                       "func (b *B) Hello() string { return \"b\" }\n\n"
+                       "type Outer struct {\n\tA\n\tB\n}\n\n"
+                       "func Here(o *Outer) string { return o.Hello() }\n"},
+    {nullptr, nullptr}};
+
+static int go_depth_check(sqlite3 *db, const char *mode) {
+    int shallow = go_twin_calls(db, "Run", "base.B.Hello", true);
+    int deep = go_twin_calls(db, "Run", "base.Inner.Hello", false);
+    int tied = go_twin_calls(db, "Tied", "base.B.Hello", false) +
+               go_twin_calls(db, "Tied", "base.C.Hello", false);
+    int shadowed = go_twin_calls(db, "Field", "base.B.Hello", false);
+    int here_shallow = go_twin_calls(db, "Here", "local.B.Hello", false);
+    int here_deep = go_twin_calls(db, "Here", "local.Inner.Hello", false);
+    printf("  go promotion depth (%s): Run B=%d Inner=%d, tie=%d, field=%d, one file B=%d "
+           "Inner=%d\n",
+           mode, shallow, deep, tied, shadowed, here_shallow, here_deep);
+    return !(deep == 0 && shallow == 1 && tied == 0 && shadowed == 0 && here_deep == 0 &&
+             here_shallow <= 1);
+}
+
+TEST(pipeline_go_promotion_takes_the_shallowest_depth) {
+    return go_twins("depth", go_depth_files, go_depth_check);
+}
+
+/* The unqualified type name of an embedded field is a field of its depth (Go
+ * spec). srv.Server{ Config; base.Handler } with Handler's own field
+ * `Config *base.Config`: s.Config is srv.Config at depth 0, from another
+ * package and from one of srv's files; an embedded func type `Logger`
+ * shadows base.W's method Logger one level down; an embedded type the
+ * project does not have (sync.Mutex) still shadows a deeper `Mutex`; build
+ * variants of one struct, one of which declares a field `Item` the other does
+ * not, select no deeper `Item`; the same in one file. */
+static const GoTwinFile go_embfield_files[] = {
+    {"go.mod", go_twin_mod},
+    {"base/base.go",
+     "package base\n\ntype Config struct{ n int }\n\n"
+     "func (c *Config) Validate() string { return \"base\" }\n\n"
+     "type Handler struct {\n\tConfig *Config\n}\n\n"
+     "type W struct{ n int }\n\nfunc (w W) Logger(s string) string { return s }\n\n"
+     "type M struct{ n int }\n\nfunc (m *M) Lock() {}\n\n"
+     "type Locker struct {\n\tMutex *M\n}\n\n"
+     "type Item struct{ n int }\n\nfunc (i *Item) Do() string { return \"item\" }\n\n"
+     "type Item2 struct{ n int }\n\nfunc (i *Item2) Do() string { return \"item2\" }\n\n"
+     "type Deep struct {\n\tItem *Item2\n}\n"},
+    {"srv/config.go", "package srv\n\ntype Config struct{ port int }\n\n"
+                      "func (c Config) Validate() string { return \"srv\" }\n"},
+    {"srv/server.go", "package srv\n\nimport (\n\t\"sync\"\n\n\t\"example.com/demo/base\"\n)\n\n"
+                      "type Server struct {\n\tConfig\n\tbase.Handler\n}\n\n"
+                      "type Logger func(string) string\n\n"
+                      "type Outer struct {\n\tLogger\n\tbase.W\n}\n\n"
+                      "type U struct {\n\tsync.Mutex\n\tbase.Locker\n}\n"},
+    {"srv/local.go",
+     "package srv\n\nfunc Local(s *Server) string { return s.Config.Validate() }\n"},
+    {"srv/v_linux.go", "//go:build linux\n\npackage srv\n\nimport \"example.com/demo/base\"\n\n"
+                       "type V struct {\n\tItem *base.Item\n\tbase.Deep\n}\n"},
+    {"srv/v_other.go", "//go:build !linux\n\npackage srv\n\nimport \"example.com/demo/base\"\n\n"
+                       "type V struct {\n\tbase.Deep\n}\n"},
+    {"app/app.go", "package app\n\nimport \"example.com/demo/srv\"\n\n"
+                   "func Run(s *srv.Server) string { return s.Config.Validate() }\n\n"
+                   "func Log(o srv.Outer) string { return o.Logger(\"x\") }\n\n"
+                   "func Lock(u *srv.U) { u.Mutex.Lock() }\n\n"
+                   "func Use(v *srv.V) string { return v.Item.Do() }\n"},
+    {"one/one.go",
+     "package one\n\ntype Cfg struct{ n int }\n\nfunc (c Cfg) Check() string { return \"cfg\" }\n\n"
+     "type Other struct{ n int }\n\nfunc (o Other) Check() string { return \"other\" }\n\n"
+     "type H struct {\n\tCfg Other\n}\n\n"
+     "type S struct {\n\tCfg\n\tH\n}\n\n"
+     "func Here(s *S) string { return s.Cfg.Check() }\n"},
+    {nullptr, nullptr}};
+
+static int go_embfield_check(sqlite3 *db, const char *mode) {
+    int run_right = go_twin_calls(db, "Run", "srv.Config.Validate", false);
+    int local_right = go_twin_calls(db, "Local", "srv.Config.Validate", false);
+    int wrong = go_twin_calls(db, "Run", "base.Config.Validate", false) +
+                go_twin_calls(db, "Local", "base.Config.Validate", false) +
+                go_twin_calls(db, "Log", "base.W.Logger", false) +
+                go_twin_calls(db, "Lock", "base.M.Lock", false) +
+                go_twin_calls(db, "Use", "base.Item2.Do", false) +
+                go_twin_calls(db, "Here", "one.Other.Check", false);
+    int here_right = go_twin_calls(db, "Here", "one.Cfg.Check", false);
+    printf("  go embedded field names (%s): Run=%d Local=%d Here=%d, wrong=%d\n", mode, run_right,
+           local_right, here_right, wrong);
+    return !(run_right == 1 && local_right == 1 && here_right <= 1 && wrong == 0);
+}
+
+TEST(pipeline_go_embedded_field_names_are_fields) {
+    return go_twins("embfield", go_embfield_files, go_embfield_check);
+}
+
+/* A struct of 66 named fields whose last two are typed: every route
+ * registers every field (the per-file scan and parse_field_defs stopped at
+ * 63). */
+static char g_go_wide_source[4096];
+
+static const char *go_wide_source(void) {
+    size_t at = (size_t)snprintf(g_go_wide_source, sizeof(g_go_wide_source),
+                                 "package wide\n\nimport \"example.com/demo/kind\"\n\n"
+                                 "type Wide struct {\n");
+    for (int i = 0; i < 64; i++) {
+        at += (size_t)snprintf(g_go_wide_source + at, sizeof(g_go_wide_source) - at, "\tF%d int\n",
+                               i);
+    }
+    snprintf(g_go_wide_source + at, sizeof(g_go_wide_source) - at,
+             "\tLate kind.K\n\tLast kind.L\n}\n\n"
+             "func UseLate(w *Wide) string { return w.Late.Name() }\n\n"
+             "func UseLast(w *Wide) string { return w.Last.Name() }\n");
+    return g_go_wide_source;
+}
+
+static int go_wide_check(sqlite3 *db, const char *mode) {
+    int run = go_twin_calls(db, "Run", "kind.L.Name", false);
+    /* Two callers: the fork's Go LSP rows carry no call-site byte, so two
+     * same-named calls in one function join to one row (UPSTREAM_SYNC open
+     * finding 1); upstream's fixture has both in one `Use`. */
+    int use = go_twin_calls(db, "UseLate", "kind.K.Name", false) +
+              go_twin_calls(db, "UseLast", "kind.L.Name", false);
+    printf("  go wide struct (%s): Run=%d Use=%d\n", mode, run, use);
+    return !(run == 1 && use == 2);
+}
+
+TEST(pipeline_go_struct_fields_have_no_limit) {
+    const GoTwinFile files[] = {
+        {"go.mod", go_twin_mod},
+        {"kind/kind.go",
+         "package kind\n\ntype K struct{}\n\nfunc (K) Name() string { return \"k\" }\n\n"
+         "type L struct{}\n\nfunc (L) Name() string { return \"l\" }\n"},
+        {"app/app.go", "package app\n\nimport (\n\t\"example.com/demo/kind\"\n"
+                       "\t\"example.com/demo/wide\"\n)\n\n"
+                       "var _ kind.K\n\n"
+                       "func Run(w *wide.Wide) string { return w.Last.Name() }\n"},
+        {"wide/wide.go", go_wide_source()},
+        {nullptr, nullptr}};
+    return go_twins("wide", files, go_wide_check);
+}
+
 SUITE(pipeline) {
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound);
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound_parallel);
@@ -20442,6 +20637,10 @@ SUITE(go_pipeline) {
     RUN_TEST(pipeline_go_package_values);
     RUN_TEST(pipeline_go_test_package_values_share_no_name);
     RUN_TEST(pipeline_go_build_variant_values_stay_typed);
+    RUN_TEST(pipeline_go_embedded_members_promote);
+    RUN_TEST(pipeline_go_promotion_takes_the_shallowest_depth);
+    RUN_TEST(pipeline_go_embedded_field_names_are_fields);
+    RUN_TEST(pipeline_go_struct_fields_have_no_limit);
 }
 
 /* ══════════════════════════════════════════════════════════════════

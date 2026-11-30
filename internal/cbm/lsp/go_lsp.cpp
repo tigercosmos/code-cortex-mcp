@@ -25,6 +25,8 @@ static void resolve_calls_in_node(GoLSPContext* ctx, TSNode node) {
 }
 static void emit_resolved_call(GoLSPContext* ctx, const char* callee_qn, const char* strategy, float confidence);
 static const CBMType* go_lookup_field(GoLSPContext* ctx, const char* type_qn, const char* field_name, int depth);
+static const char *go_embedded_spelling(const char **next, size_t *len);
+static const char *go_embedded_field_name(CBMArena *a, const char *s, size_t len);
 static void extract_type_params_from_ast(CBMArena* arena, CBMTypeRegistry* reg,
     TSNode root, const char* source, const char* module_qn);
 
@@ -956,86 +958,175 @@ static const CBMRegisteredType* go_lookup_type_requalified(GoLSPContext* ctx,
     return rt;
 }
 
-// --- go_lookup_field: struct field lookup with embedding recursion ---
+// --- Member lookup: Go's selector rule (upstream 18d5f14e) ---
 
-static const CBMType* go_lookup_field(GoLSPContext* ctx,
-    const char* type_qn, const char* field_name, int depth) {
-    if (!type_qn || !field_name || depth > 5) return NULL;
+/* Go's selector rule: `x.f` names the field or method f at the shallowest
+ * depth of x's embedding tree that has one, and more than one at that depth
+ * (two embedded types with a method of that name, a field and a method) is
+ * no selection at all. An alias is its target, at the same depth. The walk is
+ * breadth-first and visits each type once; max_depth is the depth the
+ * depth-first walks it replaces went to. The one member, or none. */
+typedef struct {
+    const CBMRegisteredFunc *method;
+    const CBMType *field;
+    const char *field_owner; /* the type declaring the field */
+    int found;               /* distinct members at the shallowest depth with any */
+} go_member_t;
 
-    // Field texts from cross-package defs may embed an import-alias
-    // segment only this file's import map resolves.
-    const CBMRegisteredType* rt = depth == 0
-        ? go_lookup_type_requalified(ctx, type_qn, NULL)
-        : cbm_registry_lookup_type(ctx->registry, type_qn);
-    if (!rt) return NULL;
+enum { GO_FIELD_LOOKUP_DEPTH = 5 }; /* the depth go_lookup_field always went to */
 
-    // Follow alias chain
-    if (rt->alias_of) return go_lookup_field(ctx, rt->alias_of, field_name, depth + 1);
+static void go_member_note(go_member_t *m, const CBMRegisteredFunc *method, const CBMType *field,
+                           const char *owner) {
+    if (!method && !field) {
+        return; /* nothing of that name here */
+    }
+    if (method) {
+        if (m->method == method ||
+            (m->method && m->method->qualified_name && method->qualified_name &&
+             strcmp(m->method->qualified_name, method->qualified_name) == 0)) {
+            return;
+        }
+        if (!m->method) {
+            m->method = method;
+        }
+        m->found++;
+        return;
+    }
+    if (m->field_owner && owner && strcmp(m->field_owner, owner) == 0) {
+        return;
+    }
+    if (!m->field) {
+        m->field = field;
+        m->field_owner = owner;
+    }
+    m->found++;
+}
 
-    // Direct field lookup
-    if (rt->field_names) {
+/* rt's own field `name` (unknown when declared without a known type), or
+ * NULL when rt declares no such field. */
+static const CBMType *go_own_field(const CBMRegisteredType *rt, const char *name) {
+    for (int i = 0; rt->field_names && rt->field_names[i]; i++) {
+        if (strcmp(rt->field_names[i], name) == 0) {
+            return rt->field_types && rt->field_types[i] ? rt->field_types[i] : cbm_type_unknown();
+        }
+    }
+    return NULL;
+}
+
+/* Append `qn` to a level unless the walk has seen it. */
+static void go_member_push(CBMArena *a, CBMHashTable *seen, const char ***level, int *count,
+                           int *cap, const char *qn) {
+    if (!qn || !seen || cbm_ht_get(seen, qn)) {
+        return;
+    }
+    cbm_ht_set(seen, qn, (void *)qn);
+    if (*count == *cap) {
+        int grown_cap = *cap ? *cap * 2 : 8;
+        const char **grown = (const char **)cbm_arena_alloc(a, (size_t)grown_cap * sizeof(char *));
+        if (!grown) {
+            return;
+        }
+        if (*count) {
+            memcpy(grown, *level, (size_t)*count * sizeof(char *));
+        }
+        *level = grown;
+        *cap = grown_cap;
+    }
+    (*level)[(*count)++] = qn;
+}
+
+static go_member_t go_select_member(GoLSPContext *ctx, const char *type_qn, const char *name,
+                                    int max_depth) {
+    go_member_t m = {};
+    CBMHashTable *seen = cbm_ht_create(16);
+    if (!type_qn || !name || !seen) {
+        cbm_ht_free(seen); /* NULL-safe */
+        return m;
+    }
+    const char **level = NULL;
+    int count = 0;
+    int cap = 0;
+    go_member_push(ctx->arena, seen, &level, &count, &cap, type_qn);
+    /* Import-alias re-qualification: NAMED receivers built from cross-package
+     * field type texts can carry a "<module>.svc.Svc" QN only this file's
+     * import map resolves (go_requalify_via_imports); it names the same type. */
+    go_member_push(ctx->arena, seen, &level, &count, &cap, go_requalify_via_imports(ctx, type_qn));
+    for (int depth = 0; count > 0 && depth <= max_depth && m.found == 0; depth++) {
+        const char **next = NULL;
+        int next_count = 0;
+        int next_cap = 0;
+        for (int i = 0; i < count; i++) {
+            const char *t = level[i];
+            while (t) {
+                go_member_note(&m, cbm_registry_lookup_method(ctx->registry, t, name), NULL, NULL);
+                const CBMRegisteredType *rt = cbm_registry_lookup_type(ctx->registry, t);
+                if (!rt) {
+                    break;
+                }
+                const CBMType *field = go_own_field(rt, name);
+                if (field) {
+                    go_member_note(&m, NULL, field, t);
+                }
+                for (int e = 0; rt->embedded_types && rt->embedded_types[e]; e++) {
+                    go_member_push(ctx->arena, seen, &next, &next_count, &next_cap,
+                                   rt->embedded_types[e]);
+                }
+                /* the alias target is this type, at this depth */
+                const char *target = rt->alias_of;
+                t = target && !cbm_ht_get(seen, target) ? target : NULL;
+                if (t) {
+                    cbm_ht_set(seen, t, (void *)t);
+                }
+            }
+        }
+        level = next;
+        count = next_count;
+    }
+    cbm_ht_free(seen);
+    if (m.found != 1) {
+        m.method = NULL;
+        m.field = NULL;
+    }
+    return m;
+}
+
+/* A field's type: the type's own field, else the one member the selector
+ * rule picks (go_select_member) when that is a field. Field texts from
+ * cross-package defs may embed an import-alias segment only this file's
+ * import map resolves (go_lookup_type_requalified). */
+static const CBMType *go_lookup_field(GoLSPContext *ctx, const char *type_qn,
+                                      const char *field_name, int depth) {
+    (void)depth;
+    if (!type_qn || !field_name)
+        return NULL;
+    const CBMRegisteredType *rt = go_lookup_type_requalified(ctx, type_qn, NULL);
+    if (rt && !rt->alias_of && rt->field_names) {
         for (int i = 0; rt->field_names[i]; i++) {
-            if (strcmp(rt->field_names[i], field_name) == 0 && rt->field_types && rt->field_types[i]) {
+            if (strcmp(rt->field_names[i], field_name) == 0 && rt->field_types &&
+                rt->field_types[i]) {
                 return rt->field_types[i];
             }
         }
     }
-
-    // Promoted fields from embedded types
-    if (rt->embedded_types) {
-        for (int i = 0; rt->embedded_types[i]; i++) {
-            const CBMType* f = go_lookup_field(ctx, rt->embedded_types[i], field_name, depth + 1);
-            if (f) return f;
-        }
-    }
-
-    return NULL;
+    go_member_t m = go_select_member(ctx, type_qn, field_name, GO_FIELD_LOOKUP_DEPTH);
+    return m.field && !cbm_type_is_unknown(m.field) ? m.field : NULL;
 }
 
 // --- go_lookup_field_or_method: method sets + embedding ---
 
-static const CBMRegisteredFunc* go_lookup_field_or_method_depth(GoLSPContext* ctx,
-    const char* type_qn, const char* member_name, int depth) {
-    if (!type_qn || !member_name) return NULL;
-    if (depth > CBM_LSP_MAX_LOOKUP_DEPTH) return NULL;
-
-    // Direct method lookup
-    const CBMRegisteredFunc* f = cbm_registry_lookup_method(ctx->registry, type_qn, member_name);
-    if (f) return f;
-
-    // NAMED receivers built from cross-package field type texts can carry a
-    // "<module>.svc.Svc" QN; retry on the import-resolved QN.
-    if (depth == 0) {
-        const char* alt_qn = go_requalify_via_imports(ctx, type_qn);
-        if (alt_qn) {
-            f = go_lookup_field_or_method_depth(ctx, alt_qn, member_name, depth + 1);
-            if (f) return f;
-        }
-    }
-
-    const CBMRegisteredType* rt = cbm_registry_lookup_type(ctx->registry, type_qn);
-    if (rt) {
-        // Follow type alias chain
-        if (rt->alias_of) {
-            f = go_lookup_field_or_method_depth(ctx, rt->alias_of, member_name, depth + 1);
-            if (f) return f;
-        }
-
-        // Check embedded types (promoted methods)
-        if (rt->embedded_types) {
-            for (int i = 0; rt->embedded_types[i]; i++) {
-                f = go_lookup_field_or_method_depth(ctx, rt->embedded_types[i], member_name, depth + 1);
-                if (f) return f;
-            }
-        }
-    }
-
-    return NULL;
-}
-
-const CBMRegisteredFunc* go_lookup_field_or_method(GoLSPContext* ctx,
-    const char* type_qn, const char* member_name) {
-    return go_lookup_field_or_method_depth(ctx, type_qn, member_name, 0);
+const CBMRegisteredFunc *go_lookup_field_or_method(GoLSPContext *ctx, const char *type_qn,
+                                                   const char *member_name) {
+    if (!type_qn || !member_name)
+        return NULL;
+    // Direct method lookup (a type has no field of a method's name)
+    const CBMRegisteredFunc *f = cbm_registry_lookup_method(ctx->registry, type_qn, member_name);
+    if (f)
+        return f;
+    // Its own field of that name: a field, never a promoted method
+    const CBMRegisteredType *rt = go_lookup_type_requalified(ctx, type_qn, NULL);
+    if (rt && !rt->alias_of && go_own_field(rt, member_name))
+        return NULL;
+    return go_select_member(ctx, type_qn, member_name, CBM_LSP_MAX_LOOKUP_DEPTH).method;
 }
 
 // --- go_process_statement: bind variables from statements ---
@@ -2058,12 +2149,21 @@ void cbm_run_go_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
                 }
                 if (ts_node_is_null(field_list)) continue;
 
-                // Scan field_declarations for embeds and named fields
-                const char* embeds[16];
+                // Scan field_declarations for embeds and named fields: all of
+                // them (no count decides what the registry holds). An embedded
+                // type is also a field named by its unqualified type name
+                // (upstream a1c00342).
+                uint32_t fl_cap = ts_node_child_count(field_list) * 2 + 1;
+                const char **embeds =
+                    (const char **)cbm_arena_alloc(arena, fl_cap * sizeof(const char *));
                 int embed_count = 0;
-                const char* fld_names[64];
-                const CBMType* fld_types[64];
+                const char **fld_names =
+                    (const char **)cbm_arena_alloc(arena, fl_cap * sizeof(const char *));
+                const CBMType **fld_types =
+                    (const CBMType **)cbm_arena_alloc(arena, fl_cap * sizeof(const CBMType *));
                 int fld_count = 0;
+                if (!embeds || !fld_names || !fld_types)
+                    continue;
 
                 // Create a temporary LSP context for parsing field types
                 GoLSPContext tmp_ctx;
@@ -2085,15 +2185,24 @@ void cbm_run_go_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
 
                     if (ts_node_is_null(fname) && !ts_node_is_null(ftype)) {
                         // Embedded field: has type but no name
-                        if (embed_count < 15) {
-                            char* embed_text = cbm_node_text(arena, ftype, source);
-                            if (embed_text && embed_text[0]) {
-                                const char* et = embed_text;
-                                while (*et == '*') et++;
-                                embeds[embed_count++] = cbm_arena_sprintf(arena, "%s.%s", module_qn, et);
+                        char *embed_text = cbm_node_text(arena, ftype, source);
+                        if (embed_text && embed_text[0]) {
+                            const char *et = embed_text;
+                            while (*et == '*')
+                                et++;
+                            const char *eqn = cbm_arena_sprintf(arena, "%s.%s", module_qn, et);
+                            embeds[embed_count++] = eqn;
+                            size_t elen = 0;
+                            const char *enext = embed_text;
+                            const char *es = go_embedded_spelling(&enext, &elen);
+                            const char *ename = es ? go_embedded_field_name(arena, es, elen) : NULL;
+                            if (ename && eqn) {
+                                fld_names[fld_count] = ename;
+                                fld_types[fld_count] = cbm_type_named(arena, eqn);
+                                fld_count++;
                             }
                         }
-                    } else if (!ts_node_is_null(fname) && !ts_node_is_null(ftype) && fld_count < 63) {
+                    } else if (!ts_node_is_null(fname) && !ts_node_is_null(ftype)) {
                         // Named field: name + type
                         char* fn = cbm_node_text(arena, fname, source);
                         if (fn && fn[0]) {
@@ -2249,12 +2358,11 @@ static bool parse_field_defs(CBMArena *arena, const char *field_defs, const char
     if (!field_defs || !field_defs[0])
         return false;
 
-    // Count fields
+    // Count fields: all of them (no count decides which fields a struct has)
     int count = 1;
     for (const char* p = field_defs; *p; p++) {
         if (*p == '|') count++;
     }
-    if (count > 63) count = 63;
 
     const char** names = (const char**)cbm_arena_alloc(arena, (count + 1) * sizeof(const char*));
     const CBMType **types =
@@ -2423,20 +2531,214 @@ static void go_register_value(CBMTypeRegistry *reg, CBMArena *a, const CBMLSPDef
     cbm_registry_add_func(reg, rf);
 }
 
+/* ── Promotion of embedded-struct members (upstream 18d5f14e, a1c00342) ──
+ *
+ * Go promotes the methods and fields of an embedded type to the struct that
+ * embeds it. A member lookup on the struct falls through to its embedded
+ * types (go_select_member), which needs their QNs; a struct from another file
+ * brings them as their source spelling ("logging.LogHolder", "*Base"). The QN
+ * of a spelling is its identity in the declaring file's scope
+ * (CBMLSPDef.go_type_identities, the fork's stand-in for upstream's
+ * type_scope), or for a bare name the declaring package's own type; a
+ * spelling neither gives is dropped. */
+
+/* One embedded spelling of a '|'-joined list, without its `*` and its type
+ * arguments (a generic instance names its type): sets *len, returns its
+ * start, or NULL at the end of the list. *next moves past it. */
+static const char *go_embedded_spelling(const char **next, size_t *len) {
+    const char *p = *next;
+    if (!p || !*p) {
+        return NULL;
+    }
+    const char *bar = strchr(p, '|');
+    size_t n = bar ? (size_t)(bar - p) : strlen(p);
+    *next = bar ? bar + 1 : p + n;
+    while (n > 0 && *p == '*') {
+        p++;
+        n--;
+    }
+    const char *bracket = (const char *)memchr(p, '[', n);
+    *len = bracket ? (size_t)(bracket - p) : n;
+    return p;
+}
+
+/* The QN of one embedded spelling: its identity in the declaring file's
+ * scope, or for a bare name the declaring package's own type; NULL when
+ * neither gives one. */
+static const char *go_embedded_qn(CBMArena *a, const char *s, size_t len, const char *def_mod,
+                                  const char *identities) {
+    const char *qn = len ? go_identity_find(a, identities, s, len) : NULL;
+    if (!qn && len && !memchr(s, '.', len) && def_mod && def_mod[0]) {
+        qn = cbm_arena_sprintf(a, "%s.%.*s", def_mod, (int)len, s);
+    }
+    return qn;
+}
+
+/* The field name an embedded spelling declares: Go's unqualified type name
+ * (`pkg.T` -> `T`). NULL when it has none. */
+static const char *go_embedded_field_name(CBMArena *a, const char *s, size_t len) {
+    const char *name = s;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] == '.') {
+            name = s + i + 1;
+        }
+    }
+    size_t n = len - (size_t)(name - s);
+    return n ? cbm_arena_strndup(a, name, n) : NULL;
+}
+
+static const char **go_embedded_qns(CBMArena *a, const char *embedded, const char *def_mod,
+                                    const char *identities) {
+    if (!embedded || !embedded[0]) {
+        return NULL;
+    }
+    int count = 1;
+    for (const char *p = embedded; *p; p++) {
+        count += *p == '|';
+    }
+    const char **out = (const char **)cbm_arena_alloc(a, (size_t)(count + 1) * sizeof(*out));
+    if (!out) {
+        return NULL;
+    }
+    int n = 0;
+    size_t len = 0;
+    for (const char *next = embedded, *s; (s = go_embedded_spelling(&next, &len)) != NULL;) {
+        const char *qn = go_embedded_qn(a, s, len, def_mod, identities);
+        if (qn) {
+            out[n++] = qn;
+        }
+    }
+    out[n] = NULL;
+    return n > 0 ? out : NULL;
+}
+
+/* Append fields to rt (a name rt already declares keeps its entry). One hash
+ * set of the names, so the cost is linear in the fields. */
+static void go_append_fields(CBMArena *a, CBMRegisteredType *rt, const char *const *names,
+                             const CBMType *const *types, int n) {
+    if (n <= 0) {
+        return;
+    }
+    int had = 0;
+    while (rt->field_names && rt->field_names[had]) {
+        had++;
+    }
+    const char **out_names =
+        (const char **)cbm_arena_alloc(a, (size_t)(had + n + 1) * sizeof(char *));
+    const CBMType **out_types =
+        (const CBMType **)cbm_arena_alloc(a, (size_t)(had + n + 1) * sizeof(CBMType *));
+    CBMHashTable *present = cbm_ht_create((uint32_t)(had + n + 8));
+    if (!out_names || !out_types || !present) {
+        cbm_ht_free(present); /* NULL-safe */
+        return;
+    }
+    int count = 0;
+    for (int i = 0; i < had; i++) {
+        out_names[count] = rt->field_names[i];
+        out_types[count++] = rt->field_types ? rt->field_types[i] : NULL;
+        cbm_ht_set(present, rt->field_names[i], (void *)1);
+    }
+    for (int i = 0; i < n; i++) {
+        if (!names[i] || cbm_ht_get(present, names[i])) {
+            continue;
+        }
+        cbm_ht_set(present, names[i], (void *)1);
+        out_names[count] = names[i];
+        out_types[count++] = types[i] ? types[i] : cbm_type_unknown();
+    }
+    cbm_ht_free(present);
+    out_names[count] = NULL;
+    out_types[count] = NULL;
+    rt->field_names = out_names;
+    rt->field_types = out_types;
+}
+
+/* Go's selector rule names an embedded field by its unqualified type name, at
+ * the embedding type's depth: `s.Config` is the embedded Config even where an
+ * embedded type has a field Config one level down, and a method of that name
+ * one level down is shadowed by it. Each embedded spelling of `embedded`
+ * becomes a field of rt: typed as the embedded type when `typed` and its QN is
+ * known, else of unknown type (it shadows, and answers nothing). */
+static void go_add_embedded_fields(CBMArena *a, CBMRegisteredType *rt, const char *embedded,
+                                   const char *def_mod, const char *identities, bool typed) {
+    if (!embedded || !embedded[0] || rt->is_interface) {
+        return;
+    }
+    int count = 1;
+    for (const char *p = embedded; *p; p++) {
+        count += *p == '|';
+    }
+    const char **names = (const char **)cbm_arena_alloc(a, (size_t)count * sizeof(char *));
+    const CBMType **types = (const CBMType **)cbm_arena_alloc(a, (size_t)count * sizeof(CBMType *));
+    if (!names || !types) {
+        return;
+    }
+    int n = 0;
+    size_t len = 0;
+    for (const char *next = embedded, *s; (s = go_embedded_spelling(&next, &len)) != NULL;) {
+        const char *name = go_embedded_field_name(a, s, len);
+        if (!name) {
+            continue;
+        }
+        const char *qn = typed ? go_embedded_qn(a, s, len, def_mod, identities) : NULL;
+        names[n] = name;
+        types[n++] = qn ? cbm_type_named(a, qn) : cbm_type_unknown();
+    }
+    go_append_fields(a, rt, names, types, n);
+}
+
 /* Go module QNs are directories, so a package and its external test package
  * (`foo` and `foo_test`), or build-tagged variants, can declare two types of
  * one QN. A type lookup answers with one entry of a name, which one depends on
- * file order, so a field is registered under such a QN only when every
- * definition of the QN declares it with the same type text: build variants of
- * one struct keep what they share, `foo` and `foo_test` declaring different
- * structs of one name keep only what agrees (upstream bdc27776, dc81846a,
- * 18d5f14e). The fork has no per-definition type identities (upstream's
- * type_scope step), so "the same type" is the same text in one directory. */
+ * file order, so what is keyed by such a QN is registered only where every
+ * definition of the QN gives the same answer (upstream bdc27776, dc81846a,
+ * 18d5f14e, a1c00342):
+ *   - a field when every definition declares it with the same type text (the
+ *     fork has no identities for field types, so "the same type" is the same
+ *     text in one directory);
+ *   - the embedded types when every definition embeds the same types.
+ * Build variants of one struct keep what they share; `foo` and `foo_test`
+ * declaring different structs of one name keep only what agrees. A name any
+ * definition declares as a field (named or embedded) is still a field of the
+ * QN at its depth, of unknown type where they do not agree, so no deeper
+ * member of that name is selected (go_type_qn_shadow). */
 typedef struct {
     const CBMLSPDef *first;
-    int count;          /* definitions of the QN */
-    const char *fields; /* count > 1: the fields every definition agrees on, or NULL */
+    int count;                /* definitions of the QN */
+    const char *first_embeds; /* the first definition's embedded QNs, '|'-joined */
+    bool embeds_differ;
+    const char *fields;    /* count > 1: the fields every definition agrees on, or NULL */
+    const CBMLSPDef **all; /* count > 1: every definition of the QN */
+    int all_cap;
+    bool shadow_done;
+    const char **shadow_names; /* every field name some definition declares */
+    int shadow_count;
 } go_type_qn_t;
+
+/* A def's embedded QNs '|'-joined in one buffer (linear). */
+static const char *go_join_embeds(CBMArena *a, const CBMLSPDef *d) {
+    const char *mod = d->def_module_qn ? d->def_module_qn : "";
+    const char **qns = go_embedded_qns(a, d->embedded_types, mod, d->go_type_identities);
+    size_t total = 1;
+    for (int i = 0; qns && qns[i]; i++) {
+        total += strlen(qns[i]) + 1;
+    }
+    char *out = (char *)cbm_arena_alloc(a, total);
+    if (!out) {
+        return "";
+    }
+    size_t at = 0;
+    for (int i = 0; qns && qns[i]; i++) {
+        if (i) {
+            out[at++] = '|';
+        }
+        size_t n = strlen(qns[i]);
+        memcpy(out + at, qns[i], n);
+        at += n;
+    }
+    out[at] = '\0';
+    return out;
+}
 
 /* Keep the fields of `agreed` ("name:type|...") that `d` declares alike. The
  * kept fields are a subset of `agreed`: one buffer of its size. */
@@ -2506,12 +2808,119 @@ static CBMHashTable *go_type_qn_table(CBMArena *a, const CBMLSPDef *defs, int de
             cbm_ht_set(table, d->qualified_name, e);
         }
         e->count++;
-        if (e->count == 2)
+        if (e->count == 2) {
+            e->first_embeds = go_join_embeds(a, e->first);
             e->fields = e->first->field_defs;
-        if (e->count >= 2)
+        }
+        if (e->count >= 2) {
+            e->embeds_differ =
+                e->embeds_differ || !go_same_text(e->first_embeds, go_join_embeds(a, d));
             e->fields = go_agreed_fields(a, e->fields, d);
+            if (e->count > e->all_cap) {
+                int cap = e->all_cap ? e->all_cap * 2 : 4;
+                const CBMLSPDef **grown =
+                    (const CBMLSPDef **)cbm_arena_alloc(a, (size_t)cap * sizeof(*grown));
+                if (!grown) {
+                    cbm_ht_free(table);
+                    return NULL;
+                }
+                if (e->all_cap) {
+                    memcpy(grown, e->all, (size_t)(e->count - 1) * sizeof(*grown));
+                } else {
+                    grown[0] = e->first;
+                }
+                e->all = grown;
+                e->all_cap = cap;
+            }
+            e->all[e->count - 1] = d;
+        }
     }
     return table;
+}
+
+/* The field names some definition of a QN of several declares (named fields
+ * and embedded types), each once; computed on the first call. */
+static int go_pipe_pieces(const char *s) {
+    int n = s && *s ? 1 : 0;
+    for (; s && *s; s++) {
+        n += *s == '|';
+    }
+    return n;
+}
+
+static void go_shadow_note(go_type_qn_t *e, CBMHashTable *seen, const char *name) {
+    if (name && !cbm_ht_get(seen, name)) {
+        cbm_ht_set(seen, name, (void *)name);
+        e->shadow_names[e->shadow_count++] = name;
+    }
+}
+
+static void go_type_qn_shadow(CBMArena *a, go_type_qn_t *e) {
+    if (e->shadow_done) {
+        return;
+    }
+    e->shadow_done = true;
+    int bound = 0;
+    for (int i = 0; i < e->count; i++) {
+        bound += go_pipe_pieces(e->all[i]->field_defs) + go_pipe_pieces(e->all[i]->embedded_types);
+    }
+    CBMHashTable *seen = bound ? cbm_ht_create((uint32_t)(bound + 8)) : NULL;
+    e->shadow_names =
+        seen ? (const char **)cbm_arena_alloc(a, (size_t)(bound + 1) * sizeof(char *)) : NULL;
+    if (!e->shadow_names) {
+        cbm_ht_free(seen); /* NULL-safe */
+        return;
+    }
+    /* In definition order, then declaration order: a fixed order. */
+    for (int i = 0; i < e->count; i++) {
+        const CBMLSPDef *d = e->all[i];
+        for (const char *p = d->field_defs; p && *p;) {
+            const char *colon = strchr(p, ':');
+            const char *bar = strchr(p, '|');
+            if (colon && (!bar || colon < bar) && colon > p) {
+                go_shadow_note(e, seen, cbm_arena_strndup(a, p, (size_t)(colon - p)));
+            }
+            p = bar ? bar + 1 : NULL;
+        }
+        size_t len = 0;
+        for (const char *next = d->embedded_types, *s;
+             (s = go_embedded_spelling(&next, &len)) != NULL;) {
+            go_shadow_note(e, seen, go_embedded_field_name(a, s, len));
+        }
+    }
+    e->shadow_names[e->shadow_count] = NULL;
+    cbm_ht_free(seen);
+}
+
+/* A type QN of several definitions: every field name some definition
+ * declares that rt does not register with a type becomes a field of unknown
+ * type (it shadows deeper members and answers nothing). */
+static void go_add_shadow_fields(CBMArena *a, CBMRegisteredType *rt, const CBMHashTable *table,
+                                 const CBMLSPDef *d) {
+    go_type_qn_t *e = table ? (go_type_qn_t *)cbm_ht_get(table, d->qualified_name) : NULL;
+    if (!e || e->count < 2 || rt->is_interface) {
+        return;
+    }
+    go_type_qn_shadow(a, e);
+    if (e->shadow_count == 0) {
+        return;
+    }
+    const CBMType **types =
+        (const CBMType **)cbm_arena_alloc(a, (size_t)e->shadow_count * sizeof(CBMType *));
+    if (!types) {
+        return;
+    }
+    for (int i = 0; i < e->shadow_count; i++) {
+        types[i] = cbm_type_unknown();
+    }
+    go_append_fields(a, rt, e->shadow_names, types, e->shadow_count);
+}
+
+/* Whether `d`'s embedded types are the same in every definition of its QN. */
+static bool go_type_qn_embeds(const CBMHashTable *table, const CBMLSPDef *d) {
+    const go_type_qn_t *e =
+        table ? (const go_type_qn_t *)cbm_ht_get(table, d->qualified_name) : NULL;
+    return !e || e->count < 2 || !e->embeds_differ;
 }
 
 /* The fields to register for `d`: its own when it is its QN's only definition,
@@ -2920,7 +3329,12 @@ void cbm_run_go_lsp_cross(CBMArena *arena, const char *source, int source_len,
             rt.qualified_name = d->qualified_name;  // borrowed
             rt.short_name = d->short_name;          // borrowed
             rt.is_interface = d->is_interface || strcmp(d->label, "Interface") == 0;
-            rt.embedded_types = split_pipe_strings(arena, d->embedded_types);
+            /* Embedded types other definitions of the QN differ in promote
+             * nothing (go_type_qn_table). */
+            rt.embedded_types =
+                go_type_qn_embeds(type_qns, d)
+                    ? go_embedded_qns(arena, d->embedded_types, def_mod, d->go_type_identities)
+                    : NULL;
 
             // Set method_names for interfaces from "|"-separated string
             if (rt.is_interface && d->method_names_str && d->method_names_str[0]) {
@@ -2936,6 +3350,11 @@ void cbm_run_go_lsp_cross(CBMArena *arena, const char *source, int source_len,
             if (fields && fields[0]) {
                 (void)parse_field_defs(arena, fields, def_mod, &rt.field_names, &rt.field_types);
             }
+            /* Embedded types are fields too (Go's selector rule), and a QN of
+             * several definitions shadows every field name one declares. */
+            go_add_embedded_fields(arena, &rt, d->embedded_types, def_mod, d->go_type_identities,
+                                   go_type_qn_embeds(type_qns, d));
+            go_add_shadow_fields(arena, &rt, type_qns, d);
 
             cbm_registry_add_type(&reg, rt);
         }
@@ -2972,7 +3391,10 @@ void cbm_run_go_lsp_cross(CBMArena *arena, const char *source, int source_len,
     cbm_ht_free(type_qns); /* NULL-safe */
     cbm_ht_free(value_qns);
 
-    // 3. Phase 1b: Scan AST for struct definitions to populate embedded_types
+    // 3. Phase 1b: the walked file's type aliases. Its structs' fields and
+    // embedded types come from their definitions, as on the shared registry:
+    // every field and every embedded type, the same answer on every route
+    // (upstream a1c00342; the AST scan kept 15 embeds and 63 fields).
     {
         // Collect top-level children once (O(n)); ts_node_child(root,i) is O(i) → O(n²).
         uint32_t rkn = 0;
@@ -3016,95 +3438,6 @@ void cbm_run_go_lsp_cross(CBMArena *arena, const char *source, int source_len,
                         }
                     }
                     continue;
-                }
-
-                if (strcmp(spec_kind2, "type_spec") != 0) continue;
-
-                TSNode name_node = ts_node_child_by_field_name(spec, "name", 4);
-                TSNode type_node = ts_node_child_by_field_name(spec, "type", 4);
-                if (ts_node_is_null(name_node) || ts_node_is_null(type_node)) continue;
-                if (strcmp(ts_node_type(type_node), "struct_type") != 0) continue;
-
-                char* type_name = cbm_node_text(arena, name_node, source);
-                if (!type_name || !type_name[0]) continue;
-                const char* type_qn = cbm_arena_sprintf(arena, "%s.%s", module_qn, type_name);
-
-                TSNode field_list = ts_node_child_by_field_name(type_node, "body", 4);
-                if (ts_node_is_null(field_list)) {
-                    if (ts_node_named_child_count(type_node) > 0)
-                        field_list = ts_node_named_child(type_node, 0);
-                }
-                if (ts_node_is_null(field_list)) continue;
-
-                const char* embeds[16];
-                int embed_count = 0;
-                const char* fld_names[64];
-                const CBMType* fld_types[64];
-                int fld_count = 0;
-
-                GoLSPContext tmp_ctx;
-                memset(&tmp_ctx, 0, sizeof(tmp_ctx));
-                tmp_ctx.arena = arena;
-                tmp_ctx.source = source;
-                tmp_ctx.source_len = source_len;
-                tmp_ctx.registry = &reg;
-                tmp_ctx.package_qn = module_qn;
-                tmp_ctx.import_local_names = import_names;
-                tmp_ctx.import_package_qns = import_qns;
-                tmp_ctx.import_count = import_count;
-
-                uint32_t fl_nc = ts_node_child_count(field_list);
-                for (uint32_t k = 0; k < fl_nc; k++) {
-                    TSNode field = ts_node_child(field_list, k);
-                    if (ts_node_is_null(field) || !ts_node_is_named(field)) continue;
-                    if (strcmp(ts_node_type(field), "field_declaration") != 0) continue;
-                    TSNode fname = ts_node_child_by_field_name(field, "name", 4);
-                    TSNode ftype = ts_node_child_by_field_name(field, "type", 4);
-                    if (ts_node_is_null(fname) && !ts_node_is_null(ftype)) {
-                        if (embed_count < 15) {
-                            char* embed_text = cbm_node_text(arena, ftype, source);
-                            if (embed_text && embed_text[0]) {
-                                const char* et = embed_text;
-                                while (*et == '*') et++;
-                                embeds[embed_count++] = cbm_arena_sprintf(arena, "%s.%s", module_qn, et);
-                            }
-                        }
-                    } else if (!ts_node_is_null(fname) && !ts_node_is_null(ftype) && fld_count < 63) {
-                        char* fn = cbm_node_text(arena, fname, source);
-                        if (fn && fn[0]) {
-                            fld_names[fld_count] = fn;
-                            fld_types[fld_count] = go_parse_type_node(&tmp_ctx, ftype);
-                            fld_count++;
-                        }
-                    }
-                }
-
-                for (int ti = 0; ti < reg.type_count; ti++) {
-                    if (!reg.types[ti].qualified_name ||
-                        strcmp(reg.types[ti].qualified_name, type_qn) != 0) continue;
-
-                    if (embed_count > 0) {
-                        const char** arr = (const char**)cbm_arena_alloc(arena,
-                            (embed_count + 1) * sizeof(const char*));
-                        for (int ei = 0; ei < embed_count; ei++) arr[ei] = embeds[ei];
-                        arr[embed_count] = NULL;
-                        reg.types[ti].embedded_types = arr;
-                    }
-                    if (fld_count > 0) {
-                        const char** names = (const char**)cbm_arena_alloc(arena,
-                            (fld_count + 1) * sizeof(const char*));
-                        const CBMType** types = (const CBMType**)cbm_arena_alloc(arena,
-                            (fld_count + 1) * sizeof(const CBMType*));
-                        for (int fi = 0; fi < fld_count; fi++) {
-                            names[fi] = fld_names[fi];
-                            types[fi] = fld_types[fi];
-                        }
-                        names[fld_count] = NULL;
-                        types[fld_count] = NULL;
-                        reg.types[ti].field_names = names;
-                        reg.types[ti].field_types = types;
-                    }
-                    break;
                 }
             }
         }
@@ -3190,16 +3523,26 @@ CBMTypeRegistry* cbm_go_build_cross_registry(
             rt.qualified_name = d->qualified_name; /* borrowed */
             rt.short_name = d->short_name;
             rt.is_interface = d->is_interface || strcmp(d->label, "Interface") == 0;
-            rt.embedded_types = split_pipe_strings(arena, d->embedded_types);
+            const char *def_mod = d->def_module_qn ? d->def_module_qn : "";
+            /* Embedded types other definitions of the QN differ in promote
+             * nothing (go_type_qn_table). */
+            rt.embedded_types =
+                go_type_qn_embeds(type_qns, d)
+                    ? go_embedded_qns(arena, d->embedded_types, def_mod, d->go_type_identities)
+                    : NULL;
             if (rt.is_interface && d->method_names_str && d->method_names_str[0]) {
                 rt.method_names = split_pipe_strings(arena, d->method_names_str);
             }
-            const char *def_mod = d->def_module_qn ? d->def_module_qn : "";
             rt.alias_of = go_alias_target_qn(arena, d->alias_target, def_mod);
             const char *fields = go_type_qn_fields(type_qns, d);
             if (fields && fields[0]) {
                 (void)parse_field_defs(arena, fields, def_mod, &rt.field_names, &rt.field_types);
             }
+            /* Embedded types are fields too (Go's selector rule), and a QN of
+             * several definitions shadows every field name one declares. */
+            go_add_embedded_fields(arena, &rt, d->embedded_types, def_mod, d->go_type_identities,
+                                   go_type_qn_embeds(type_qns, d));
+            go_add_shadow_fields(arena, &rt, type_qns, d);
             cbm_registry_add_type(reg, rt);
         }
     }
