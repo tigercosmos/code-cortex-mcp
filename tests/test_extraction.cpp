@@ -23,6 +23,7 @@
 #include "pipeline/worker_pool.h"            /* CBM_WORKER_STACK_SIZE */
 #include "../src/foundation/compat_thread.h" /* cbm_thread_create */
 #if !defined(_WIN32)
+#include <signal.h>   /* kill (scanner livelock deadline) */
 #include <sys/wait.h> /* fork/waitpid */
 #include <unistd.h>
 #endif
@@ -13030,6 +13031,168 @@ TEST(extract_cpp_rescue_keeps_expanded_class_when_raw_qn_is_taken) {
 }
 
 
+/* ── Vendored external scanners: hangs and shared state ─────────────────────
+ * Ported from DeusData/codebase-memory-mcp@1d9590cc (COBOL, #2998) and
+ * @e5b39724 (jsonnet). See grammars/MANIFEST.md, "Local patches to vendored
+ * sources". */
+
+#if !defined(_WIN32)
+/* Extract src in a forked child under a wall-clock deadline, so a scanner
+ * livelock is a failed assertion instead of a hung suite. Returns the child's
+ * exit code (0 = extraction returned), -1 on timeout (child killed: the
+ * livelock reproduced), -2 on fork failure. */
+static int extract_with_deadline(const char *src, CBMLanguage lang, const char *path) {
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid < 0) {
+        return -2;
+    }
+    if (pid == 0) {
+        CBMFileResult *r = cbm_extract_file(src, (int)strlen(src), lang, "t", path, 0, NULL, NULL);
+        if (r) {
+            cbm_free_result(r);
+        }
+        _exit(0); /* reaching _exit at all is what the bug took away */
+    }
+    int status = 0;
+    for (int i = 0; i < 1000; i++) { /* 10 s in 10 ms steps */
+        pid_t got = waitpid(pid, &status, WNOHANG);
+        if (got == pid) {
+            return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+        }
+        usleep(10 * 1000);
+    }
+    kill(pid, SIGKILL);
+    waitpid(pid, &status, 0);
+    return -1;
+}
+
+/* The COBOL scanner's LINE_PREFIX_COMMENT loop advanced while
+ * get_column() <= 5 without checking for EOF, and advance() is a no-op at EOF,
+ * so a file ending at column <= 5 spun forever inside one scan (the parse
+ * budget's progress callback never runs there). */
+TEST(cobol_scanner_eof_does_not_livelock) {
+    ASSERT_EQ(extract_with_deadline("X", CBM_LANG_COBOL, "m.cob"), 0);
+    ASSERT_EQ(extract_with_deadline("*<<", CBM_LANG_COBOL, "m.cob"), 0);
+    ASSERT_EQ(extract_with_deadline("X\n", CBM_LANG_COBOL, "m.cob"), 0);
+    ASSERT_EQ(extract_with_deadline("display 1.\n", CBM_LANG_COBOL, "m.cob"), 0);
+    PASS();
+}
+#endif /* !_WIN32 */
+
+/* Control: the EOF and zero-length guards leave the happy path alone. */
+TEST(cobol_valid_program_still_extracts) {
+    CBMFileResult *r = extract("       IDENTIFICATION DIVISION.\n"
+                               "       PROGRAM-ID. FOO.\n"
+                               "       PROCEDURE DIVISION.\n"
+                               "           MAIN-PARA.\n"
+                               "               STOP RUN.\n",
+                               CBM_LANG_COBOL, "t", "a.cob");
+    ASSERT_NOT_NULL(r);
+    bool saw_foo = false;
+    for (int i = 0; i < r->defs.count; i++) {
+        if (r->defs.items[i].name && strcmp(r->defs.items[i].name, "FOO") == 0) {
+            saw_foo = true;
+        }
+    }
+    cbm_free_result(r);
+    ASSERT_TRUE(saw_foo);
+    PASS();
+}
+
+/* The jsonnet scanner's state belongs to one parser. No threads here: the
+ * input callback hands parser A one byte per call, and when A first reads the
+ * byte after its opening quote -- A's scanner is then inside
+ * scan_string_start -- the callback runs a complete parse of `)'` on parser B.
+ * That parse ends on a string end, which clears B's state; with shared state
+ * (globals, or this fork's earlier thread_local copy) it cleared A's too,
+ * mid-scan, and A's string broke. */
+struct JsonnetInterleave {
+    const char *src;
+    uint32_t len;
+    uint32_t trigger; /* byte at which parser B runs */
+    bool fired;
+    TSParser *other;
+};
+
+static const char *jsonnet_read_one_byte(void *payload, uint32_t byte_index, TSPoint position,
+                                         uint32_t *bytes_read) {
+    (void)position;
+    auto *x = static_cast<JsonnetInterleave *>(payload);
+    if (byte_index >= x->len) {
+        *bytes_read = 0;
+        return "";
+    }
+    if (!x->fired && byte_index == x->trigger) {
+        static const char resets_on_string_end[] = ")'\n";
+        x->fired = true;
+        TSTree *other = ts_parser_parse_string(x->other, NULL, resets_on_string_end,
+                                               (uint32_t)strlen(resets_on_string_end));
+        ts_tree_delete(other);
+    }
+    *bytes_read = 1;
+    return x->src + byte_index;
+}
+
+TEST(jsonnet_scanner_state_is_per_parser) {
+    static const char src[] = "{\n  name: 'query-scheduler-discovery',\n  port: 9095,\n}\n";
+    const TSLanguage *language = cbm_ts_language(CBM_LANG_JSONNET);
+    ASSERT_NOT_NULL(language);
+    TSParser *a = ts_parser_new();
+    TSParser *b = ts_parser_new();
+    ASSERT_NOT_NULL(a);
+    ASSERT_NOT_NULL(b);
+    ASSERT_TRUE(ts_parser_set_language(a, language));
+    ASSERT_TRUE(ts_parser_set_language(b, language));
+
+    /* Control: on its own the source parses clean. */
+    TSTree *alone = ts_parser_parse_string(a, NULL, src, (uint32_t)strlen(src));
+    ASSERT_NOT_NULL(alone);
+    ASSERT_FALSE(ts_node_has_error(ts_tree_root_node(alone)));
+    ts_tree_delete(alone);
+
+    JsonnetInterleave x = {src, (uint32_t)strlen(src), 0, false, b};
+    x.trigger = (uint32_t)(strchr(src, '\'') - src) + 1;
+    TSInput input = {&x, jsonnet_read_one_byte, TSInputEncodingUTF8, NULL};
+    TSTree *tree = ts_parser_parse(a, NULL, input);
+    ASSERT_NOT_NULL(tree);
+    ASSERT_TRUE(x.fired); /* B really ran inside A's string */
+    /* has_error covers ERROR and MISSING nodes alike. */
+    ASSERT_FALSE(ts_node_has_error(ts_tree_root_node(tree)));
+    ts_tree_delete(tree);
+    ts_parser_delete(b);
+    ts_parser_delete(a);
+    PASS();
+}
+
+/* A parse that ends inside a string must not leave that state to the next
+ * parse: upstream's deserialize returned early on the zero-length call that
+ * starts every parse. */
+TEST(jsonnet_scanner_state_not_carried_between_parses) {
+    static const char unterminated[] = "local s = 'unterminated\n";
+    static const char text_block[] = "local doc = |||\n  a text block\n|||;\ndoc\n";
+    const TSLanguage *language = cbm_ts_language(CBM_LANG_JSONNET);
+    ASSERT_NOT_NULL(language);
+    TSParser *parser = ts_parser_new();
+    ASSERT_NOT_NULL(parser);
+    ASSERT_TRUE(ts_parser_set_language(parser, language));
+
+    TSTree *first =
+        ts_parser_parse_string(parser, NULL, unterminated, (uint32_t)strlen(unterminated));
+    ASSERT_NOT_NULL(first);
+    ASSERT_TRUE(ts_node_has_error(ts_tree_root_node(first)));
+    ts_tree_delete(first);
+
+    /* ||| blocks are lexed only by the external scanner, which a carried-over
+     * "inside a string" disabled. */
+    TSTree *next = ts_parser_parse_string(parser, NULL, text_block, (uint32_t)strlen(text_block));
+    ASSERT_NOT_NULL(next);
+    ASSERT_FALSE(ts_node_has_error(ts_tree_root_node(next)));
+    ts_tree_delete(next);
+    ts_parser_delete(parser);
+    PASS();
+}
+
 #ifdef _WIN32
 /* Upstream 26e2d0cb: the supervisor sets the marker path through cbm_setenv.
  * Exercise the actual journal writer, which reads it through cbm_safe_getenv
@@ -13589,4 +13752,12 @@ SUITE(extraction) {
     RUN_TEST(extract_c_misnested_raw_struct_replaced_by_flat_copy);
     RUN_TEST(extract_cpp_preprocessed_rescue_skips_raw_def_on_same_line);
     RUN_TEST(extract_cpp_rescue_keeps_expanded_class_when_raw_qn_is_taken);
+#if !defined(_WIN32)
+    RUN_TEST(cobol_scanner_eof_does_not_livelock);
+#endif
+    RUN_TEST(cobol_valid_program_still_extracts);
+    /* Per-parser first: on the unpatched scanner, the carried-over state the
+     * second test leaves behind would hide the first one's defect. */
+    RUN_TEST(jsonnet_scanner_state_is_per_parser);
+    RUN_TEST(jsonnet_scanner_state_not_carried_between_parses);
 }

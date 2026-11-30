@@ -19,10 +19,18 @@ Each grammar is the work of its upstream authors; we vendor only the generated
 
 Local modifications, each marked `LOCAL PATCH` in the source:
 
-- `jsonnet/scanner.c` — the external scanner's state is made `static
-  _Thread_local`. Upstream keeps it in plain globals and returns NULL from
-  `external_scanner_create`, which is a data race when the indexer parses files
-  on several threads at once.
+- `jsonnet/scanner.c` — the external scanner's state lives in a per-parser
+  payload allocated by `external_scanner_create`, and deserialize resets it at
+  the start of every parse. Upstream keeps it in plain globals and returns NULL
+  from `external_scanner_create`, which is a data race when the indexer parses
+  files on several threads at once, and its deserialize carries a previous
+  parse's state into the next one.
+- `cobol/scanner.c` — the `LINE_PREFIX_COMMENT` column loop stops at end of
+  input, and `COMMENT_ENTRY` is never emitted with zero length. Upstream spins
+  forever at 100% CPU on a file that ends at column 5 or earlier.
+
+Both are recorded with the reasons in `internal/cbm/vendored/grammars/MANIFEST.md`
+("Local patches to vendored sources"); re-vendoring must re-apply them.
 
 | Grammar | Upstream Repository | License | Copyright |
 |---------|-------------------|---------|-----------|
