@@ -8,6 +8,7 @@
 #include "foundation/platform.h" // cbm_normalize_path_sep (drive-canonicalization regression)
 #include "test_framework.h"
 #include "test_helpers.h"
+#include "helpers.h" /* cbm_is_test_file */
 #include "pipeline/pipeline.h"
 #include "pipeline/pipeline_internal.h"
 #include "pipeline/artifact.h" /* CBM_ARTIFACT_DIR */
@@ -1880,6 +1881,14 @@ TEST(testdetect_is_test_file) {
     ASSERT_TRUE(cbm_is_test_path("OrderTest.java"));
     ASSERT_TRUE(cbm_is_test_path("handler_test.rs"));
     ASSERT_TRUE(cbm_is_test_path("handler_test.cpp"));
+    ASSERT_TRUE(cbm_is_test_path("db/skiplist_test.cc"));
+    ASSERT_TRUE(cbm_is_test_path("handler_test.cxx"));
+    ASSERT_TRUE(cbm_is_test_path("handler_test.c"));
+    ASSERT_TRUE(cbm_is_test_path("util/env_unittest.cc"));
+    ASSERT_TRUE(cbm_is_test_path("util/env_unittest.cpp"));
+    ASSERT_TRUE(cbm_is_test_file("util/env_unittest.cc", CBM_LANG_CPP));
+    ASSERT_TRUE(cbm_is_test_file("util/env_test.cxx", CBM_LANG_CPP));
+    ASSERT_FALSE(cbm_is_test_path("util/env.cc"));
     ASSERT_TRUE(cbm_is_test_path("OrderTest.cs"));
     ASSERT_TRUE(cbm_is_test_path("OrderTest.php"));
     ASSERT_TRUE(cbm_is_test_path("OrderSpec.scala"));

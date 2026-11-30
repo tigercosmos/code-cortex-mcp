@@ -13780,7 +13780,28 @@ TEST(extraction_marker_round_trips_non_ascii_environment_path) {
 }
 #endif
 
+/* An OverloadSet anchor carries its members' test verdict: in a test file
+ * the zeroed anchor stored is_test:false while every overload was test code
+ * (leveldb db_test.cc). */
+TEST(extract_cpp_overload_set_carries_test_verdict) {
+    const char *src = "int f(int a) { return a; }\nint f(double a) { return 1; }\n";
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "proj", "db/db_unittest.cc");
+    ASSERT_NOT_NULL(r);
+    const CBMDefinition *set = declaration_test_find(r, "OverloadSet", "f");
+    ASSERT_NOT_NULL(set);
+    ASSERT_TRUE(set->is_test);
+    cbm_free_result(r);
+    r = extract(src, CBM_LANG_CPP, "proj", "db/db.cc");
+    ASSERT_NOT_NULL(r);
+    set = declaration_test_find(r, "OverloadSet", "f");
+    ASSERT_NOT_NULL(set);
+    ASSERT_FALSE(set->is_test);
+    cbm_free_result(r);
+    PASS();
+}
+
 SUITE(extraction) {
+    RUN_TEST(extract_cpp_overload_set_carries_test_verdict);
 #ifdef _WIN32
     RUN_TEST(extraction_marker_round_trips_non_ascii_environment_path);
 #endif

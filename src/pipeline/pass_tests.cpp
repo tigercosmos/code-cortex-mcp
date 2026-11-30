@@ -141,7 +141,9 @@ bool cbm_is_test_path(const char *path) {
     /* Suffix-based: _test.<ext> pattern (Go, Python, Rust, C++, Lua) */
     if (str_ends_with(path, len, "_test.go") || str_ends_with(path, len, "_test.py") ||
         str_ends_with(path, len, "_test.rs") || str_ends_with(path, len, "_test.cpp") ||
-        str_ends_with(path, len, "_test.lua")) {
+        str_ends_with(path, len, "_test.cc") || str_ends_with(path, len, "_test.cxx") ||
+        str_ends_with(path, len, "_test.c") || str_ends_with(path, len, "_unittest.cc") ||
+        str_ends_with(path, len, "_unittest.cpp") || str_ends_with(path, len, "_test.lua")) {
         return true;
     }
 

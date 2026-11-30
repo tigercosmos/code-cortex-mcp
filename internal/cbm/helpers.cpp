@@ -398,7 +398,9 @@ bool cbm_is_test_file(const char *rel_path, CBMLanguage lang) {
     case CBM_LANG_CPP:
     case CBM_LANG_C:
         return has_suffix(base, "_test.c") || has_suffix(base, "_test.cc") ||
-               has_suffix(base, "_test.cpp") || has_prefix(base, "test_");
+               has_suffix(base, "_test.cpp") || has_suffix(base, "_test.cxx") ||
+               has_suffix(base, "_unittest.cc") || has_suffix(base, "_unittest.cpp") ||
+               has_prefix(base, "test_");
     case CBM_LANG_MATLAB:
         return has_prefix(base, "test_") || has_prefix(base, "Test");
     default:

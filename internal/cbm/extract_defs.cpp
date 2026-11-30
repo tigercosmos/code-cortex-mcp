@@ -10117,6 +10117,11 @@ static void preserve_cpp_overloads(CBMExtractCtx *ctx) {
             anchor.label = "OverloadSet";
             anchor.file_path = ctx->rel_path;
             anchor.is_exported = callables[begin]->is_exported;
+            /* The family is test code when its members are (they carry the
+             * file's verdict); a zeroed anchor stored is_test:false. */
+            for (size_t i = begin; i < end; i++) {
+                anchor.is_test = anchor.is_test || callables[i]->is_test;
+            }
             families.push_back(anchor);
             for (size_t i = begin; i < end; i++) {
                 auto *d = callables[i];
