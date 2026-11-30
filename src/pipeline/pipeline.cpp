@@ -1632,6 +1632,14 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
         free(def_modules);
     }
     cbm_pipeline_sync_next_id(p->gbuf, &shared_ids);
+    /* The sequential calls pass ends with the FastAPI Depends() pass; the
+     * parallel resolve does not, so run it here while the results (or the
+     * result store's leases) are still held (#2945). */
+    if (rc == 0) {
+        ctx->result_cache = cache;
+        cbm_pipeline_pass_fastapi_depends(ctx, files, file_count);
+        ctx->result_cache = NULL;
+    }
     cbm_pipeline_extract_infra_routes(p->gbuf, files, cache, file_count);
     cbm_pipeline_process_infra_bindings(p->gbuf, files, cache, file_count);
     for (int i = 0; i < file_count; i++) {

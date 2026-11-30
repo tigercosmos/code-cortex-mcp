@@ -785,6 +785,13 @@ static void run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *change
             cbm_log_info("pass.timing", "pass", "incr_resolve", "elapsed_ms",
                          itoa_buf((int)elapsed_ms(t)));
 
+            /* FastAPI Depends() edges: the sequential calls pass runs this
+             * itself; the parallel resolve does not (#2945). */
+            CBMFileResult **saved_cache = ctx->result_cache;
+            ctx->result_cache = cache;
+            cbm_pipeline_pass_fastapi_depends(ctx, changed_files, ci);
+            ctx->result_cache = saved_cache;
+
             for (int j = 0; j < ci; j++) {
                 if (cache[j]) {
                     cbm_free_result(cache[j]);

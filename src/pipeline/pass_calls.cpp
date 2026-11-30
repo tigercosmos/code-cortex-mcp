@@ -33,6 +33,7 @@ enum {
 #include "foundation/str_util.h"
 #include "cbm.h"
 #include "service_patterns.h"
+#include "pipeline/result_store.h"
 
 #include "foundation/compat_regex.h"
 
@@ -1174,7 +1175,25 @@ void cbm_pipeline_pass_fastapi_depends(cbm_pipeline_ctx_t *ctx, const cbm_file_i
         }
 
         CBMFileResult *result = ctx->result_cache ? ctx->result_cache[i] : NULL;
-        if (!result || !file_has_depends_call(result)) {
+        if (!result) {
+            continue;
+        }
+        /* With the run-local result store (parallel path, CBM_RESULT_STORE=1)
+         * the cache holds a registry summary without calls or def lines; the
+         * full result must be leased from the store. */
+        cbm::ResultStore::Lease stored_result;
+        if (ctx->result_store) {
+            std::string error;
+            stored_result =
+                static_cast<cbm::ResultStore *>(ctx->result_store)->acquire((uint64_t)i, error);
+            if (!stored_result) {
+                cbm_log_warn("pass.fastapi_depends.load_failed", "path", files[i].rel_path,
+                             "reason", error.c_str());
+                continue;
+            }
+            result = stored_result.get();
+        }
+        if (!file_has_depends_call(result)) {
             continue;
         }
 

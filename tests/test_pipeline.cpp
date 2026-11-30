@@ -9011,6 +9011,75 @@ TEST(pipeline_fastapi_depends_edges) {
     PASS();
 }
 
+/* #2945: the parallel pipeline (more than 50 files) never ran the Depends()
+ * pass, and with the result store the cache holds summaries without calls.
+ * All three extraction modes must yield the same edge. */
+TEST(pipeline_fastapi_depends_edges_parallel_and_store) {
+    struct SavedEnv {
+        const char *name;
+        std::string value;
+        bool present;
+        explicit SavedEnv(const char *key)
+            : name(key), value(getenv(key) ? getenv(key) : ""), present(getenv(key) != nullptr) {}
+        ~SavedEnv() {
+            if (present)
+                cbm_setenv(name, value.c_str(), 1);
+            else
+                cbm_unsetenv(name);
+        }
+    } store_env("CBM_RESULT_STORE"), single_env("CBM_INDEX_SINGLE_THREAD"),
+        workers_env("CBM_WORKERS");
+    char root[256] = "/tmp/cbm_fastapi_par_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(root));
+    std::string repo = std::string(root) + "/source";
+    ASSERT_EQ(th_write_file((repo + "/app/deps.py").c_str(),
+                            "def get_db():\n    return 1\n"),
+              0);
+    ASSERT_EQ(th_write_file((repo + "/app/main.py").c_str(),
+                            "from fastapi import Depends\n"
+                            "from app.deps import get_db\n\n"
+                            "def read_items(db=Depends(get_db)):\n"
+                            "    return db\n"),
+              0);
+    for (int i = 0; i < 55; ++i)
+        ASSERT_EQ(th_write_file((repo + "/app/pad" + std::to_string(i) + ".py").c_str(),
+                                "def pad():\n    return 0\n"),
+                  0);
+    for (int mode = 0; mode < 3; ++mode) {
+        cbm_setenv("CBM_WORKERS", "2", 1);
+        cbm_setenv("CBM_RESULT_STORE", mode == 2 ? "1" : "0", 1);
+        if (mode == 0)
+            cbm_setenv("CBM_INDEX_SINGLE_THREAD", "1", 1);
+        else
+            cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+        std::string path = std::string(root) + "/graph" + std::to_string(mode) + ".db";
+        auto *pipeline = cbm_pipeline_new(repo.c_str(), path.c_str(), CBM_MODE_FAST);
+        ASSERT_NOT_NULL(pipeline);
+        int rc = cbm_pipeline_run(pipeline);
+        cbm_pipeline_free(pipeline);
+        ASSERT_EQ(rc, 0);
+        sqlite3 *db = nullptr;
+        ASSERT_EQ(sqlite3_open(path.c_str(), &db), SQLITE_OK);
+        sqlite3_stmt *stmt = nullptr;
+        ASSERT_EQ(sqlite3_prepare_v2(db,
+                                     "SELECT count(*) FROM edges e "
+                                     "JOIN nodes s ON s.id=e.source_id "
+                                     "JOIN nodes t ON t.id=e.target_id "
+                                     "WHERE e.type='CALLS' AND s.name='read_items' "
+                                     "AND t.name='get_db' AND "
+                                     "json_extract(e.properties,'$.strategy')='fastapi_depends'",
+                                     -1, &stmt, nullptr),
+                  SQLITE_OK);
+        ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+        int count = sqlite3_column_int(stmt, 0);
+        sqlite3_finalize(stmt);
+        sqlite3_close(db);
+        ASSERT_EQ(count, 1);
+    }
+    th_rmtree(root);
+    PASS();
+}
+
 /* DLL resolve test removed — feature removed due to Windows Defender
  * false positive (Wacatac.B!ml). See issue #89. */
 
@@ -19764,6 +19833,7 @@ SUITE(pipeline) {
     /* Incremental reindex */
     /* FastAPI Depends edge tracking (PR #66 port) */
     RUN_TEST(pipeline_fastapi_depends_edges);
+    RUN_TEST(pipeline_fastapi_depends_edges_parallel_and_store);
     /* Incremental */
     RUN_TEST(incremental_full_then_noop);
     RUN_TEST(incremental_format_two_rebuilds_template_declarations_once);
