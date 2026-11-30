@@ -46,8 +46,14 @@ typedef struct cbm_store cbm_store_t;
  *     operator definition names; Java record accessors and no phantom
  *     interface-method Functions; C# 14 extension members; Elixir guarded
  *     definitions and Phoenix channels; C-family .inc files as C++ and
- *     dep-info .d files out of D (2026-11-11 upstream sync). */
-#define CBM_INDEX_FORMAT_VERSION 6
+ *     dep-info .d files out of D (2026-11-11 upstream sync).
+ * 7 = GoogleTest bodies own their calls, C/C++ includes resolved from the
+ *     repository root, guarded header includes as IMPORTS (the C++ receiver
+ *     gate reads their closure), C++ callers in namespaces joined to the
+ *     engine, macro-renamed bodies, C# operator Methods and local-function
+ *     scopes, Go call sites, embedded and package-level Go typing
+ *     (2026-11-30 upstream sync). */
+#define CBM_INDEX_FORMAT_VERSION 7
 
 /* ── Data structures ────────────────────────────────────────────── */
 
