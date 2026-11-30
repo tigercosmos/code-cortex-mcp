@@ -754,8 +754,9 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
      * The textual registry would bind it to a same-named project method
      * instead, so skip it and let the empty-resolution service fallbacks below
      * classify the call. MUST match pass_parallel.cpp. */
-    bool rust_external = lsp && cbm_pipeline_rust_external_target(
-                                    lang, lsp->strategy, lsp->callee_qn, ctx->project_name);
+    bool rust_external = lsp && (cbm_pipeline_rust_external_target(
+                                     lang, lsp->strategy, lsp->callee_qn, ctx->project_name) ||
+                                 cbm_pipeline_cpp_std_target(lang, lsp->strategy, lsp->callee_qn));
     /* #1186: a PHP call on a vendor type (`new Request`, `Request::make`, or a
      * receiver the LSP typed as an imported vendor class) takes the LSP result
      * or no target: a same-named project symbol found by name alone is never

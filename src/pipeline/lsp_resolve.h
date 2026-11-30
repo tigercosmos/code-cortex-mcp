@@ -401,6 +401,23 @@ static inline bool cbm_pipeline_rust_external_target(CBMLanguage lang, const cha
     return !(strncmp(callee_qn, project_name, proj_len) == 0 && callee_qn[proj_len] == '.');
 }
 
+/* The C/C++ twin of the above: the C/C++ LSP typed the receiver as a standard
+ * library type and placed the call on its member (`logs_.size()` on a
+ * std::vector -> std.vector.size, `result.empty()` -> std.string.empty). The
+ * row has no graph node; the textual registry then bound the call to the
+ * project's same-named method (leveldb: Slice::size, BlockBuilder::empty),
+ * and once the receiver gate admits candidates from the caller's include
+ * closure nearly every std container call would do so again. A `std.` callee
+ * QN is never project code. */
+static inline bool cbm_pipeline_cpp_std_target(CBMLanguage lang, const char *strategy,
+                                               const char *callee_qn) {
+    if ((lang != CBM_LANG_CPP && lang != CBM_LANG_CUDA) || !strategy || !callee_qn) {
+        return false;
+    }
+    return strncmp(strategy, "lsp_", 4) == 0 && strcmp(strategy, "lsp_unresolved") != 0 &&
+           strncmp(callee_qn, "std.", 4) == 0;
+}
+
 /* A resolver row that proves the call's receiver is a type OUTSIDE the project:
  * PHP `$r->m()` / `R::m()` where `R` is imported from a vendor namespace
  * (#1186). When its target has no graph node, it rules out every name-only

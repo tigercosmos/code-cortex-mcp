@@ -2859,8 +2859,10 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
          * node. The textual registry would bind it to a same-named project
          * method instead, so it must not run for such a row. Mirrors
          * pass_calls.cpp; the service fallbacks below still see the call. */
-        bool rust_external = lsp && cbm_pipeline_rust_external_target(
-                                        lang, lsp->strategy, lsp->callee_qn, rc->project_name);
+        bool rust_external =
+            lsp && (cbm_pipeline_rust_external_target(lang, lsp->strategy, lsp->callee_qn,
+                                                      rc->project_name) ||
+                    cbm_pipeline_cpp_std_target(lang, lsp->strategy, lsp->callee_qn));
         /* #1186: a PHP call on a vendor type takes the LSP result or no
          * target. Mirrors pass_calls.cpp. */
         bool php_vendor_call = lang == CBM_LANG_PHP &&

@@ -12729,6 +12729,11 @@ static const char NS_CALLER_PATH[] = "test/format-test.cc";
 static const char NS_CALLER[] = "#include \"mock-allocator.h\"\n\n"
                                 "int run(int v) { int w = std::move(v); return w; }\n";
 static const char NS_MOCK[] = "test/mock-allocator.h";
+static const char STD_CALLER_PATH[] = "db/repair.cc";
+static const char STD_CALLER[] = "#include <vector>\n#include \"kv/slice.h\"\n\n"
+                                 "class Repairer {\n  std::vector<int> logs_;\n"
+                                 "  void Reset() { logs_.clear(); }\n};\n";
+static const char STD_SLICE_H[] = "include/kv/slice.h";
 static const char TCL_HELPER[] = "tests/test_helper.tcl";
 static const char TCL_FIELD_C[] = "src/stats.c";
 static const char TCL_CALLER_PATH[] = "tests/unit/acl.tcl";
@@ -12757,6 +12762,10 @@ static void group_c_fix_fixture(const char *tmp) {
                     "#pragma once\nstruct allocator_ref {\n"
                     "  int move(int v) { return v; }\n};\n");
     write_temp_file(tmp, NS_CALLER_PATH, NS_CALLER);
+    write_temp_file(tmp, STD_SLICE_H,
+                    "#pragma once\nclass Slice {\n public:\n  void clear() { n_ = 0; }\n"
+                    " private:\n  int n_ = 0;\n};\n");
+    write_temp_file(tmp, STD_CALLER_PATH, STD_CALLER);
     write_temp_file(tmp, TCL_HELPER, "proc s {field} {\n    return 1\n}\n");
     write_temp_file(tmp, TCL_FIELD_C,
                     "struct stat_t { int s; };\nint use(struct stat_t *p) { return p->s; }\n");
@@ -12779,6 +12788,7 @@ TEST(pipeline_group_c_bisect_fixes_full_incremental_parallel) {
          TSCOPE_CALLER, 1},
         {"run", "move", NS_MOCK, INCL_BUILDER_H, NS_CALLER_PATH, NS_CALLER, 0},
         {"check_acl", "s", TCL_HELPER, TCL_FIELD_C, TCL_CALLER_PATH, TCL_CALLER, 1},
+        {"Reset", "clear", STD_SLICE_H, TCL_FIELD_C, STD_CALLER_PATH, STD_CALLER, 0},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         char tmp[256];
