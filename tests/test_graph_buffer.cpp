@@ -162,6 +162,42 @@ TEST(gbuf_insert_edge) {
     PASS();
 }
 
+#ifdef CBM_ENABLE_TEST_SEAMS
+TEST(gbuf_edge_append_oom_is_not_success) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
+    ASSERT_NOT_NULL(gb);
+    int64_t source = cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.go", 1, 5, "{}");
+    int64_t target = cbm_gbuf_upsert_node(gb, "Function", "b", "pkg.b", "f.go", 6, 10, "{}");
+    ASSERT_GT(source, 0);
+    ASSERT_GT(target, 0);
+    ASSERT_EQ(cbm_gbuf_edge_count(gb), 0);
+
+    /* The first edge insertion must append to the primary edge array before
+     * registering any secondary edge index; make that append fail. */
+    cbm_gbuf_fail_next_edge_append_for_testing();
+    int64_t failed = cbm_gbuf_insert_edge(gb, source, target, "CALLS", "{}");
+    bool injected = cbm_gbuf_reset_edge_append_failure_for_testing();
+    int after_failure = cbm_gbuf_edge_count(gb);
+    const cbm_gbuf_edge_t **found = NULL;
+    int found_count = -1;
+    cbm_gbuf_find_edges_by_source_type(gb, source, "CALLS", &found, &found_count);
+
+    /* A failed append must not leave a dedup entry that makes retry appear to
+     * succeed while the array used by dump still contains no edge. */
+    int64_t retry = cbm_gbuf_insert_edge(gb, source, target, "CALLS", "{}");
+    int after_retry = cbm_gbuf_edge_count(gb);
+    cbm_gbuf_free(gb);
+
+    ASSERT(injected);
+    ASSERT_EQ(failed, 0);
+    ASSERT_EQ(after_failure, 0);
+    ASSERT_EQ(found_count, 0);
+    ASSERT_GT(retry, 0);
+    ASSERT_EQ(after_retry, 1);
+    PASS();
+}
+#endif
+
 TEST(gbuf_edge_dedup) {
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
     int64_t n1 = cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.go", 1, 5, "{}");
@@ -1531,6 +1567,9 @@ SUITE(graph_buffer) {
     RUN_TEST(gbuf_find_by_name);
     RUN_TEST(gbuf_delete_by_label);
     RUN_TEST(gbuf_insert_edge);
+#ifdef CBM_ENABLE_TEST_SEAMS
+    RUN_TEST(gbuf_edge_append_oom_is_not_success);
+#endif
     RUN_TEST(gbuf_edge_dedup);
     RUN_TEST(gbuf_find_edges_by_source_type);
     RUN_TEST(gbuf_find_edges_by_target_type);

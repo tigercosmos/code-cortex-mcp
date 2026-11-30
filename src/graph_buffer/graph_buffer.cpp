@@ -1709,6 +1709,23 @@ static char *merge_call_props(const char *existing, const char *incoming) {
     return result;
 }
 
+#ifdef CBM_ENABLE_TEST_SEAMS
+static thread_local bool tl_fail_next_edge_append;
+static thread_local bool tl_edge_append_failure_fired;
+
+void cbm_gbuf_fail_next_edge_append_for_testing(void) {
+    tl_edge_append_failure_fired = false;
+    tl_fail_next_edge_append = true;
+}
+
+bool cbm_gbuf_reset_edge_append_failure_for_testing(void) {
+    bool fired = tl_edge_append_failure_fired;
+    tl_fail_next_edge_append = false;
+    tl_edge_append_failure_fired = false;
+    return fired;
+}
+#endif
+
 int64_t cbm_gbuf_insert_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id, const char *type,
                              const char *properties_json) {
     if (!gb || !type) {
@@ -1758,8 +1775,23 @@ int64_t cbm_gbuf_insert_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_i
     edge->type = (char *)gb_intern(gb, type);
     edge->properties_json = heap_strdup(properties_json);
 
-    /* Store pointer in array */
-    cbm_da_push(&gb->edges, edge);
+    /* Publication reads this primary array. Do not register a missing edge
+     * in secondary indexes or report success when array growth fails. */
+    int before = gb->edges.count;
+#ifdef CBM_ENABLE_TEST_SEAMS
+    if (tl_fail_next_edge_append) {
+        tl_fail_next_edge_append = false;
+        tl_edge_append_failure_fired = true;
+    } else
+#endif
+    {
+        cbm_da_push(&gb->edges, edge);
+    }
+    if (gb->edges.count != before + 1) {
+        free(edge->properties_json);
+        free(edge);
+        return 0;
+    }
 
     /* Dedup index */
     (void)edge_key_map_set(&gb->edge_by_key, key, edge);

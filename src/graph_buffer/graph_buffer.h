@@ -189,6 +189,14 @@ void cbm_gbuf_foreach_edge(const cbm_gbuf_t *gb, cbm_gbuf_edge_visitor_fn fn, vo
 int64_t cbm_gbuf_insert_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id, const char *type,
                              const char *properties_json);
 
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* Make the calling thread's next new-edge append to the primary edge array
+ * fail as if its growth had run out of memory (one-shot). */
+void cbm_gbuf_fail_next_edge_append_for_testing(void);
+/* Disarm the failure; returns true when an append consumed it. */
+bool cbm_gbuf_reset_edge_append_failure_for_testing(void);
+#endif
+
 /* Find edges from source_id with given type.
  * Sets *out and *count. Caller does NOT free. */
 int cbm_gbuf_find_edges_by_source_type(const cbm_gbuf_t *gb, int64_t source_id, const char *type,
