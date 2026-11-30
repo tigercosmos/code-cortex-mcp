@@ -209,6 +209,7 @@ enum { RT_PAIR_SIZE = 2 };
 
 // Forward declarations
 static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec);
+static const char *go_type_param_names(CBMArena *a, TSNode node, const char *source);
 static void extract_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec);
 static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                            const char *kind, char *name);
@@ -5521,6 +5522,10 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
         def.is_entry_point = true;
     }
 
+    if (ctx->language == CBM_LANG_GO) {
+        def.go_type_params = go_type_param_names(a, node, ctx->source);
+    }
+
     cbm_defs_push(&ctx->result->defs, a, def);
     if (is_gtest && ctx->record_test_spans && def.qualified_name) {
         record_test_span(ctx, &def);
@@ -6414,6 +6419,65 @@ static const char *go_struct_embedded_text(CBMArena *a, TSNode spec, const char 
     return out;
 }
 
+/* Go: append "|name" for every type parameter name under `node` to *out. */
+static void go_type_param_note(CBMArena *a, TSNode name, const char *source, const char **out) {
+    const char *text = ts_node_is_null(name) ? NULL : cbm_node_text(a, name, source);
+    if (!text || !text[0] || strcmp(text, "_") == 0) {
+        return;
+    }
+    *out = *out ? cbm_arena_sprintf(a, "%s|%s", *out, text) : text;
+}
+
+/* `[K comparable, V any]`: every `name` of every type_parameter_declaration. */
+static void go_type_param_list(CBMArena *a, TSNode list, const char *source, const char **out) {
+    uint32_t n = ts_node_is_null(list) ? 0 : ts_node_named_child_count(list);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode decl = ts_node_named_child(list, i);
+        if (strcmp(ts_node_type(decl), "type_parameter_declaration") != 0) {
+            continue;
+        }
+        uint32_t cc = ts_node_child_count(decl);
+        for (uint32_t k = 0; k < cc; k++) {
+            const char *field = ts_node_field_name_for_child(decl, k);
+            if (field && strcmp(field, "name") == 0) {
+                go_type_param_note(a, ts_node_child(decl, k), source, out);
+            }
+        }
+    }
+}
+
+/* A generic receiver `(s *Set[K, V])` declares K and V: the type identifiers
+ * inside the receiver type's type arguments. */
+static void go_receiver_type_params(CBMArena *a, TSNode node, bool in_args, int depth,
+                                    const char *source, const char **out) {
+    if (ts_node_is_null(node) || depth > 16) {
+        return;
+    }
+    const char *kind = ts_node_type(node);
+    if (in_args && strcmp(kind, "type_identifier") == 0) {
+        go_type_param_note(a, node, source, out);
+        return;
+    }
+    bool args = in_args || strcmp(kind, "type_arguments") == 0;
+    uint32_t n = ts_node_named_child_count(node);
+    for (uint32_t i = 0; i < n; i++) {
+        go_receiver_type_params(a, ts_node_named_child(node, i), args, depth + 1, source, out);
+    }
+}
+
+/* The type parameter names a Go function, method (its receiver's) or type
+ * spec declares, '|'-joined, or NULL. */
+static const char *go_type_param_names(CBMArena *a, TSNode node, const char *source) {
+    const char *out = NULL;
+    go_type_param_list(a, ts_node_child_by_field_name(node, TS_FIELD("type_parameters")), source,
+                       &out);
+    if (strcmp(ts_node_type(node), "method_declaration") == 0) {
+        go_receiver_type_params(a, ts_node_child_by_field_name(node, TS_FIELD("receiver")), false,
+                                0, source, &out);
+    }
+    return out;
+}
+
 static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                            const char *kind, char *name) {
     CBMArena *a = ctx->arena;
@@ -6490,6 +6554,7 @@ static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *s
     }
     if (ctx->language == CBM_LANG_GO) {
         def.go_embedded = go_struct_embedded_text(a, node, ctx->source);
+        def.go_type_params = go_type_param_names(a, node, ctx->source);
     }
     def.decorators = extract_decorators(a, node, ctx->source, ctx->language, spec);
     def.docstring = extract_docstring(ctx, node, name);

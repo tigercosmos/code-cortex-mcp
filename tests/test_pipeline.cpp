@@ -20113,10 +20113,11 @@ TEST(pipeline_go_struct_fields_have_no_limit) {
  * parameter, of a function and of a generic receiver -- is never the
  * package's T, whose embedded p1.E would promote Hello (Local, Generic,
  * Direct: the false `Direct -> m.T.Own` goes too). Pkg uses the package's T
- * and keeps its promoted edge (upstream a1c00342). Upstream's fixture also
- * calls through another package's generic result (`m.First(...)`,
- * `m.Box[p2.E]{}.Get()`); that needs b8e7c1e4's type-parameter masking of
- * cross-file texts, which the fork does not take; the counts are printed. */
+ * and keeps its promoted edge (upstream a1c00342). Nor is another package's
+ * generic result or generic field typed `T` (Call through `m.First(...)`,
+ * Boxed through `m.Box[p2.E]{}.Get()`, Field through `.V`): the pipeline
+ * spells a declaration's own type parameters `any` (fork-side, upstream
+ * b8e7c1e4). */
 static const GoTwinFile go_shadowtype_files[] = {
     {"go.mod", go_twin_mod},
     {"p1/e.go", "package p1\n\ntype E struct{}\n\nfunc (E) Hello() string { return \"p1\" }\n"},
@@ -20131,13 +20132,14 @@ static const GoTwinFile go_shadowtype_files[] = {
      "func Direct[T interface{ Own() string }](x T) string { return x.Own() }\n\n"
      "func Pkg() string {\n\tvar t T\n\treturn t.Hello()\n}\n\n"
      "func First[T any](xs []T) T { return xs[0] }\n\n"
-     "type Box[T any] struct{ v T }\n\n"
-     "func (b Box[T]) Get() T { return b.v }\n\n"
+     "type Box[T any] struct{ V T }\n\n"
+     "func (b Box[T]) Get() T { return b.V }\n\n"
      "func (b Box[T]) Peek(x T) string { return x.Hello() }\n"},
     {"app/app.go",
      "package app\n\nimport (\n\t\"example.com/demo/m\"\n\t\"example.com/demo/p2\"\n)\n\n"
      "func Call() string { return m.First([]p2.E{{}}).Hello() }\n\n"
-     "func Boxed() string { return m.Box[p2.E]{}.Get().Hello() }\n"},
+     "func Boxed() string { return m.Box[p2.E]{}.Get().Hello() }\n\n"
+     "func Field() string { return m.Box[p2.E]{}.V.Hello() }\n"},
     {nullptr, nullptr}};
 
 static int go_shadowtype_check(sqlite3 *db, const char *mode) {
@@ -20146,12 +20148,16 @@ static int go_shadowtype_check(sqlite3 *db, const char *mode) {
                 go_twin_calls(db, "Direct", "m.T.Own", false) +
                 go_twin_calls(db, "Peek", "p1.E.Hello", false);
     int generic_results = go_twin_calls(db, "Call", "p1.E.Hello", false) +
-                          go_twin_calls(db, "Boxed", "p1.E.Hello", false);
+                          go_twin_calls(db, "Boxed", "p1.E.Hello", false) +
+                          go_twin_calls(db, "Field", "p1.E.Hello", false);
     int pkg = go_twin_calls(db, "Pkg", "p1.E.Hello", true);
-    printf("  go function-declared types (%s): wrong=%d, package T Pkg=%d, through generic "
-           "results (b8e7c1e4, not ported)=%d\n",
-           mode, wrong, pkg, generic_results);
-    return !(wrong == 0 && pkg == 1);
+    /* the generic calls themselves keep their edges */
+    int kept = go_twin_calls(db, "Call", "m.First", false) +
+               go_twin_calls(db, "Boxed", "m.Box.Get", false);
+    printf("  go function-declared types (%s): wrong=%d, through generic results=%d, "
+           "package T Pkg=%d, generic calls kept=%d\n",
+           mode, wrong, generic_results, pkg, kept);
+    return !(wrong == 0 && generic_results == 0 && pkg == 1 && kept == 2);
 }
 
 TEST(pipeline_go_function_declared_types_are_not_the_package_types) {

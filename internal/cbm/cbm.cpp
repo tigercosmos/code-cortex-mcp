@@ -3778,6 +3778,7 @@ static void reloc_definition(CBMArena *dst, const CBMArena *scratch, CBMDefiniti
     d->client_route_path = reloc_str(dst, scratch, d->client_route_path);
     d->value_type = reloc_str(dst, scratch, d->value_type);
     d->go_embedded = reloc_str(dst, scratch, d->go_embedded);
+    d->go_type_params = reloc_str(dst, scratch, d->go_type_params);
     d->decorators = reloc_str_array(dst, scratch, d->decorators);
     d->base_classes = reloc_str_array(dst, scratch, d->base_classes);
     d->param_names = reloc_str_array(dst, scratch, d->param_names);

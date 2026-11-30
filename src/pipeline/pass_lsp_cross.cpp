@@ -732,6 +732,80 @@ static void pxc_fold_py_field_types(CBMArena *arena, const CBMFileResult *result
     }
 }
 
+/* ── Go type parameters in cross-file texts ──────────────────────────
+ *
+ * The Go registrars qualify a bare type text against the defining package, so
+ * the result `T` of `func First[T any](xs []T) T`, of `func (b Box[T]) Get()
+ * T`, or a field `v T` of `type Box[T any]` became that package's own type T
+ * (if it has one), and embedded-member promotion carried a call through it to
+ * T's embedded members. A text whose whole type (after `*`, `[]`, `...`) is
+ * one of the declaration's own type parameters (CBMDefinition.go_type_params)
+ * is spelled `any` instead: the registrars type it as nothing of the project.
+ * Fork-side stand-in for upstream b8e7c1e4's masking. */
+static bool pxc_go_is_type_param(const char *params, const char *s, size_t n) {
+    for (const char *p = params; p && *p && n;) {
+        const char *bar = strchr(p, '|');
+        size_t len = bar ? (size_t)(bar - p) : strlen(p);
+        if (len == n && strncmp(p, s, n) == 0)
+            return true;
+        p = bar ? bar + 1 : NULL;
+    }
+    return false;
+}
+
+/* `text` ('|'-separated pieces; with `fields`, each "name:type") with every
+ * piece whose type is a bare type parameter rewritten to `any`; `text`
+ * itself when nothing changes, NULL on allocation failure. */
+static const char *pxc_go_mask_type_params(CBMArena *arena, const char *text, const char *params,
+                                           bool fields) {
+    if (!text || !text[0] || !params || !params[0])
+        return text;
+    size_t len = strlen(text);
+    size_t pieces = 1;
+    for (const char *p = text; *p; p++)
+        pieces += *p == '|';
+    /* each piece grows by at most strlen("any") */
+    char *out = (char *)cbm_arena_alloc(arena, len + pieces * 3 + 1);
+    if (!out)
+        return NULL;
+    size_t at = 0;
+    bool changed = false;
+    for (const char *p = text; p;) {
+        const char *bar = strchr(p, '|');
+        const char *end = bar ? bar : p + strlen(p);
+        const char *type = p;
+        if (fields) {
+            const char *colon = (const char *)memchr(p, ':', (size_t)(end - p));
+            type = colon ? colon + 1 : end;
+        }
+        const char *s = type;
+        for (;;) {
+            if (s < end && *s == '*')
+                s++;
+            else if (end - s >= 2 && s[0] == '[' && s[1] == ']')
+                s += 2;
+            else if (end - s >= 3 && strncmp(s, "...", 3) == 0)
+                s += 3;
+            else
+                break;
+        }
+        bool param = s < end && pxc_go_is_type_param(params, s, (size_t)(end - s));
+        size_t head = (size_t)((param ? s : end) - p);
+        memcpy(out + at, p, head);
+        at += head;
+        if (param) {
+            memcpy(out + at, "any", 3);
+            at += 3;
+            changed = true;
+        }
+        if (bar)
+            out[at++] = '|';
+        p = bar ? bar + 1 : NULL;
+    }
+    out[at] = '\0';
+    return changed ? out : text;
+}
+
 /* Convert one CBMDefinition into a CBMLSPDef. Returns 0 on success, -1
  * to skip (unsupported label or missing required field). dst gets borrowed
  * pointers into src and into `arena` for synthesised composites. A non-NULL
@@ -776,6 +850,11 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
                               ? pxc_go_result_list(arena, src->return_type)
                               : NULL;
     dst->return_types = go_list ? go_list : src->return_type;
+    if (lang == CBM_LANG_GO && src->go_type_params && dst->return_types) {
+        const char *masked =
+            pxc_go_mask_type_params(arena, dst->return_types, src->go_type_params, false);
+        dst->return_types = masked ? masked : NULL; /* NULL: no type rather than a wrong one */
+    }
     if (lang == CBM_LANG_GO && !dst->return_types && src->value_type) {
         /* A Go package-level value's type: the Go registrars register the
          * Variable as a value of it (go_lsp.cpp); the graph never sees it. */
@@ -1286,6 +1365,25 @@ CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMFileResult
         if (files[fi].language == CBM_LANG_C || files[fi].language == CBM_LANG_CPP ||
             files[fi].language == CBM_LANG_CUDA || files[fi].language == CBM_LANG_GO)
             pxc_attach_cpp_fields(cache[fi], defs + first_def, idx - first_def);
+        /* A generic Go type's fields typed by its own type parameters
+         * (`type Box[T any] struct{ v T }`): spelled `any`, as its methods'
+         * results are (pxc_go_mask_type_params). Defs and their sources pair
+         * by QN; a generic type is rare, so this pass is cheap. */
+        if (files[fi].language == CBM_LANG_GO) {
+            for (int di = 0; di < cache[fi]->defs.count; di++) {
+                const CBMDefinition *src = &cache[fi]->defs.items[di];
+                if (!src->go_type_params || !src->qualified_name ||
+                    !cbm_label_is_type_like(src->label))
+                    continue;
+                for (int k = first_def; k < idx; k++) {
+                    if (defs[k].field_defs && cbm_label_is_type_like(defs[k].label) &&
+                        strcmp(defs[k].qualified_name, src->qualified_name) == 0) {
+                        defs[k].field_defs = pxc_go_mask_type_params(
+                            &cache[fi]->arena, defs[k].field_defs, src->go_type_params, true);
+                    }
+                }
+            }
+        }
     }
     pxc_attach_cpp_identity(cache, files, file_count, defs, idx, def_files);
     *out_count = idx;

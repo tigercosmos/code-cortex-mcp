@@ -261,6 +261,14 @@ typedef struct {
      * NULL when none and in every other language (upstream 18d5f14e). Tail
      * field: zero-init stays valid. */
     const char *go_embedded;
+    /* Go only: the type parameters a declaration introduces, '|'-joined
+     * ("K|V"): a generic function's own, a generic receiver's
+     * (`func (b Box[T]) Get() T`), a generic type's (`type Box[T any]`). The
+     * pipeline spells them `any` in the texts it hands the cross-file LSP, so
+     * no registrar reads `T` as the package's type T (fork-side stand-in for
+     * upstream b8e7c1e4). NULL when none and in every other language. Tail
+     * field: zero-init stays valid. */
+    const char *go_type_params;
 } CBMDefinition;
 
 /* Node-properties key of CBMDefinition.generated. */
