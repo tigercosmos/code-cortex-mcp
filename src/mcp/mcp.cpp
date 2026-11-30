@@ -11978,18 +11978,28 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
     int hunk_count = 0;
     if (want_symbols) {
         char hunk_cmd[CBM_SZ_2K];
+        int hunk_len;
 #ifdef _WIN32
-        snprintf(hunk_cmd, sizeof(hunk_cmd),
-                 "git -C \"%s\" diff --relative --unified=0 \"%s\"...HEAD 2>NUL & "
-                 "git -C \"%s\" diff --relative --unified=0 2>NUL",
-                 root_path, base_branch, root_path);
+        hunk_len = snprintf(hunk_cmd, sizeof(hunk_cmd),
+                            "git -C \"%s\" diff --relative --unified=0 \"%s\"...HEAD 2>NUL & "
+                            "git -C \"%s\" diff --relative --unified=0 2>NUL",
+                            root_path, base_branch, root_path);
 #else
-        snprintf(hunk_cmd, sizeof(hunk_cmd),
-                 "{ git -C '%s' diff --relative --unified=0 '%s'...HEAD 2>/dev/null; "
-                 "git -C '%s' diff --relative --unified=0 2>/dev/null; }",
-                 root_path, base_branch, root_path);
+        hunk_len = snprintf(hunk_cmd, sizeof(hunk_cmd),
+                            "{ git -C '%s' diff --relative --unified=0 '%s'...HEAD 2>/dev/null; "
+                            "git -C '%s' diff --relative --unified=0 2>/dev/null; }",
+                            root_path, base_branch, root_path);
 #endif
-        FILE *hfp = cbm_popen_git(hunk_cmd);
+        /* A root path or base branch long enough to truncate the command would
+         * run a cut-off git command (a shell syntax error, or a diff against a
+         * shortened ref): skip hunk scoping instead, which leaves whole-file
+         * seeding (upstream 12ed5de7). */
+        bool hunk_cmd_fits = hunk_len > 0 && (size_t)hunk_len < sizeof(hunk_cmd);
+        if (!hunk_cmd_fits) {
+            cbm_log_info("detect_changes.hunks", "action", "scoping_disabled", "reason",
+                         "hunk_command_too_long");
+        }
+        FILE *hfp = hunk_cmd_fits ? cbm_popen_git(hunk_cmd) : NULL;
         if (hfp) {
             /* Slurp the diff into one growable buffer — cbm_parse_hunks takes
              * the whole text. Capped so a pathological diff cannot balloon the

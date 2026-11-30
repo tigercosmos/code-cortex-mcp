@@ -7725,6 +7725,40 @@ static const char *bm25_first_qn(const char *inner) {
     return qn;
 }
 
+/* Upstream 397f3f0f: an empty semantic_query array is ignored. The answer
+ * with `"semantic_query":[]` is byte-identical to the answer without it, for
+ * BM25, structural and unfiltered requests alike. */
+TEST(tool_search_graph_empty_semantic_query_is_ignored) {
+    cbm_mcp_server_t *srv = setup_bm25_findability_server("bf-empty-sq");
+    ASSERT_NOT_NULL(srv);
+    const char *cases[] = {
+        "\"query\":\"Table\",\"label\":\"Class\",",
+        "\"query\":\"Table\",",
+        "\"query\":\"\",",
+        "\"name_pattern\":\"^Table$\",",
+        "",
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char args[512];
+        snprintf(args, sizeof(args), "{\"project\":\"bf-empty-sq\",%s\"limit\":5}", cases[i]);
+        char *baseline = cbm_mcp_handle_tool(srv, "search_graph", args);
+        ASSERT_NOT_NULL(baseline);
+        ASSERT_NULL(strstr(baseline, "\"isError\":true"));
+        ASSERT_NOT_NULL(strstr(baseline, "Table"));
+
+        snprintf(args, sizeof(args),
+                 "{\"project\":\"bf-empty-sq\",%s\"semantic_query\":[],\"limit\":5}", cases[i]);
+        char *response = cbm_mcp_handle_tool(srv, "search_graph", args);
+        ASSERT_NOT_NULL(response);
+        ASSERT_NULL(strstr(response, "\"isError\":true"));
+        ASSERT_STR_EQ(response, baseline);
+        free(response);
+        free(baseline);
+    }
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
 /* The label filter must apply in query (BM25) mode exactly as in structural
  * mode: `query=Table label=Class` returns the class, and no Method; the
  * reported total describes the filtered rows. */
@@ -9555,6 +9589,7 @@ SUITE(mcp) {
     RUN_TEST(bm25_results_and_total_stay_consistent_issue518);
     RUN_TEST(bm25_identifier_match_outranks_prose_only_match_issue518);
     RUN_TEST(bm25_applies_label_filter);
+    RUN_TEST(tool_search_graph_empty_semantic_query_is_ignored);
     RUN_TEST(bm25_serves_unranked_labels_when_named);
     RUN_TEST(bm25_zero_hint_names_the_label);
     RUN_TEST(bm25_ranks_exact_name_first);
