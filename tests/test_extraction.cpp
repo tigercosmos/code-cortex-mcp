@@ -13800,7 +13800,35 @@ TEST(extract_cpp_overload_set_carries_test_verdict) {
     PASS();
 }
 
+/* A header's includes sit inside its include guard (and C headers often in
+ * `extern "C" { ... }` or an #if branch); all of them are imports. Only the
+ * top level was scanned, so a guarded header had none and no include
+ * closure could pass through it (upstream e37274f0). */
+TEST(extract_c_includes_inside_guards_and_branches) {
+    const char *src = "#ifndef KV_ENV_H_\n#define KV_ENV_H_\n#include <cstdint>\n"
+                      "#include \"kv/status.h\"\n#if defined(_WIN32)\n#include \"kv/win.h\"\n"
+                      "#else\n#include \"kv/posix.h\"\n#endif\n"
+                      "extern \"C\" {\n#include \"kv/c.h\"\n}\n#endif\n";
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "proj", "include/kv/env.h");
+    ASSERT_NOT_NULL(r);
+    const char *want[] = {"cstdint", "kv/status.h", "kv/win.h", "kv/posix.h", "kv/c.h"};
+    for (size_t w = 0; w < sizeof(want) / sizeof(want[0]); w++) {
+        bool found = false;
+        for (int i = 0; i < r->imports.count; i++) {
+            found = found || (r->imports.items[i].module_path &&
+                              strcmp(r->imports.items[i].module_path, want[w]) == 0);
+        }
+        if (!found) {
+            printf("  missing include %s\n", want[w]);
+        }
+        ASSERT_TRUE(found);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
 SUITE(extraction) {
+    RUN_TEST(extract_c_includes_inside_guards_and_branches);
     RUN_TEST(extract_cpp_overload_set_carries_test_verdict);
 #ifdef _WIN32
     RUN_TEST(extraction_marker_round_trips_non_ascii_environment_path);
