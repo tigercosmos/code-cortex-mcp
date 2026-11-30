@@ -20109,6 +20109,83 @@ TEST(pipeline_go_struct_fields_have_no_limit) {
     return go_twins("wide", files, go_wide_check);
 }
 
+/* A type the function declares itself -- a local `type T` and a type
+ * parameter, of a function and of a generic receiver -- is never the
+ * package's T, whose embedded p1.E would promote Hello (Local, Generic,
+ * Direct: the false `Direct -> m.T.Own` goes too). Pkg uses the package's T
+ * and keeps its promoted edge (upstream a1c00342). Upstream's fixture also
+ * calls through another package's generic result (`m.First(...)`,
+ * `m.Box[p2.E]{}.Get()`); that needs b8e7c1e4's type-parameter masking of
+ * cross-file texts, which the fork does not take; the counts are printed. */
+static const GoTwinFile go_shadowtype_files[] = {
+    {"go.mod", go_twin_mod},
+    {"p1/e.go", "package p1\n\ntype E struct{}\n\nfunc (E) Hello() string { return \"p1\" }\n"},
+    {"p2/e.go", "package p2\n\ntype E struct{}\n\nfunc (E) Hello() string { return \"p2\" }\n\n"
+                "func (E) Own() string { return \"p2own\" }\n"},
+    {"m/t.go", "package m\n\nimport \"example.com/demo/p1\"\n\ntype T struct{ p1.E }\n\n"
+               "func (T) Own() string { return \"m\" }\n"},
+    {"m/use.go",
+     "package m\n\nimport \"example.com/demo/p2\"\n\n"
+     "func Local() string {\n\ttype T struct{ p2.E }\n\tvar t T\n\treturn t.Hello()\n}\n\n"
+     "func Generic[T interface{ Hello() string }](x T) string { return x.Hello() }\n\n"
+     "func Direct[T interface{ Own() string }](x T) string { return x.Own() }\n\n"
+     "func Pkg() string {\n\tvar t T\n\treturn t.Hello()\n}\n\n"
+     "func First[T any](xs []T) T { return xs[0] }\n\n"
+     "type Box[T any] struct{ v T }\n\n"
+     "func (b Box[T]) Get() T { return b.v }\n\n"
+     "func (b Box[T]) Peek(x T) string { return x.Hello() }\n"},
+    {"app/app.go",
+     "package app\n\nimport (\n\t\"example.com/demo/m\"\n\t\"example.com/demo/p2\"\n)\n\n"
+     "func Call() string { return m.First([]p2.E{{}}).Hello() }\n\n"
+     "func Boxed() string { return m.Box[p2.E]{}.Get().Hello() }\n"},
+    {nullptr, nullptr}};
+
+static int go_shadowtype_check(sqlite3 *db, const char *mode) {
+    int wrong = go_twin_calls(db, "Local", "p1.E.Hello", false) +
+                go_twin_calls(db, "Generic", "p1.E.Hello", false) +
+                go_twin_calls(db, "Direct", "m.T.Own", false) +
+                go_twin_calls(db, "Peek", "p1.E.Hello", false);
+    int generic_results = go_twin_calls(db, "Call", "p1.E.Hello", false) +
+                          go_twin_calls(db, "Boxed", "p1.E.Hello", false);
+    int pkg = go_twin_calls(db, "Pkg", "p1.E.Hello", true);
+    printf("  go function-declared types (%s): wrong=%d, package T Pkg=%d, through generic "
+           "results (b8e7c1e4, not ported)=%d\n",
+           mode, wrong, pkg, generic_results);
+    return !(wrong == 0 && pkg == 1);
+}
+
+TEST(pipeline_go_function_declared_types_are_not_the_package_types) {
+    return go_twins("shadow", go_shadowtype_files, go_shadowtype_check);
+}
+
+/* A local type declared in an inner block or in a closure shadows the
+ * package's type only there (Go's block scope): after the `if` block and
+ * outside the closure, `T` is the package's again, whose embedded p1.E
+ * promotes Hello (`go run`: Block p1, Clo p2p1; upstream d2d4f028). */
+static const GoTwinFile go_blocktype_files[] = {
+    {"go.mod", go_twin_mod},
+    {"p1/e.go", "package p1\n\ntype E struct{}\n\nfunc (E) Hello() string { return \"p1\" }\n"},
+    {"p2/e.go", "package p2\n\ntype E struct{}\n\nfunc (E) Hello() string { return \"p2\" }\n"},
+    {"m/t.go", "package m\n\nimport \"example.com/demo/p1\"\n\ntype T struct{ p1.E }\n"},
+    {"m/use.go",
+     "package m\n\nimport \"example.com/demo/p2\"\n\n"
+     "func Block(c bool) string {\n\tif c {\n\t\ttype T struct{ p2.E }\n\t\tvar t T\n"
+     "\t\t_ = t\n\t}\n\tvar t T\n\treturn t.Hello()\n}\n\n"
+     "func Clo() string {\n\tf := func() string {\n\t\ttype T struct{ p2.E }\n"
+     "\t\tvar t T\n\t\treturn t.Hello()\n\t}\n\tvar t T\n\treturn f() + t.Hello()\n}\n"},
+    {nullptr, nullptr}};
+
+static int go_blocktype_check(sqlite3 *db, const char *mode) {
+    int block = go_twin_calls(db, "Block", "p1.E.Hello", false);
+    int clo = go_twin_calls(db, "Clo", "p1.E.Hello", false);
+    printf("  go block-local types (%s): Block p1=%d, Clo p1=%d\n", mode, block, clo);
+    return !(block == 1 && clo == 1);
+}
+
+TEST(pipeline_go_local_types_shadow_only_their_block) {
+    return go_twins("block", go_blocktype_files, go_blocktype_check);
+}
+
 SUITE(pipeline) {
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound);
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound_parallel);
@@ -20641,6 +20718,8 @@ SUITE(go_pipeline) {
     RUN_TEST(pipeline_go_promotion_takes_the_shallowest_depth);
     RUN_TEST(pipeline_go_embedded_field_names_are_fields);
     RUN_TEST(pipeline_go_struct_fields_have_no_limit);
+    RUN_TEST(pipeline_go_function_declared_types_are_not_the_package_types);
+    RUN_TEST(pipeline_go_local_types_shadow_only_their_block);
 }
 
 /* ══════════════════════════════════════════════════════════════════

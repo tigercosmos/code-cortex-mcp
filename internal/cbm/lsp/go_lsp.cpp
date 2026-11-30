@@ -121,6 +121,93 @@ static const CBMType* resolve_builtin_type(GoLSPContext* ctx, const char* name) 
 
 // --- go_parse_type_node: AST type node -> CBMType ---
 
+/* ── Type names a function declares itself (upstream a1c00342, d2d4f028) ──
+ *
+ * A function's type parameters (and its receiver's) and the types it declares
+ * in its body are not the package's types of those names: `func F[T any](x T)`
+ * and `func F() { type T struct{...}; var t T }` in a package with its own T.
+ * The walker types such a name as unknown (it abstains) instead of the
+ * package-level type. Each one is bound in the walker's own lexical scope
+ * under a key no identifier can spell ("#T"), so it holds exactly where Go's
+ * does: a type parameter for the function, a local type from its declaration
+ * to the end of its block or closure. */
+#define GO_SHADOW_KEY_MAX 256
+
+static bool go_shadow_key(const char *name, char *key) {
+    size_t n = name ? strlen(name) : 0;
+    if (n == 0 || n + 2 > GO_SHADOW_KEY_MAX) {
+        return false;
+    }
+    key[0] = '#';
+    memcpy(key + 1, name, n + 1);
+    return true;
+}
+
+static bool go_type_shadowed(const GoLSPContext *ctx, const char *name) {
+    char key[GO_SHADOW_KEY_MAX];
+    return go_shadow_key(name, key) && cbm_scope_contains(ctx->current_scope, key);
+}
+
+static void go_shadow_add(GoLSPContext *ctx, TSNode name_node) {
+    char *name = ts_node_is_null(name_node) ? NULL : lsp_node_text(ctx, name_node);
+    char key[GO_SHADOW_KEY_MAX];
+    if (!name || strcmp(name, "_") == 0 || !go_shadow_key(name, key)) {
+        return;
+    }
+    const char *owned = cbm_arena_strdup(ctx->arena, key);
+    if (owned) {
+        cbm_scope_bind(ctx->current_scope, owned, cbm_type_unknown());
+    }
+}
+
+/* `[K comparable, V any]`: every name of every type_parameter_declaration. */
+static void go_shadow_type_params(GoLSPContext *ctx, TSNode list) {
+    uint32_t n = ts_node_is_null(list) ? 0 : ts_node_named_child_count(list);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode decl = ts_node_named_child(list, i);
+        if (strcmp(ts_node_type(decl), "type_parameter_declaration") != 0) {
+            continue;
+        }
+        uint32_t cc = ts_node_child_count(decl);
+        for (uint32_t k = 0; k < cc; k++) {
+            const char *field = ts_node_field_name_for_child(decl, k);
+            if (field && strcmp(field, "name") == 0) {
+                go_shadow_add(ctx, ts_node_child(decl, k));
+            }
+        }
+    }
+}
+
+/* A generic receiver `(s *Set[K, V])` declares K and V: the type identifiers
+ * inside the receiver type's type arguments. */
+static void go_shadow_receiver_params(GoLSPContext *ctx, TSNode node, bool in_args, int depth) {
+    if (ts_node_is_null(node) || depth > CBM_LSP_MAX_LOOKUP_DEPTH) {
+        return;
+    }
+    const char *kind = ts_node_type(node);
+    if (in_args && strcmp(kind, "type_identifier") == 0) {
+        go_shadow_add(ctx, node);
+        return;
+    }
+    bool args = in_args || strcmp(kind, "type_arguments") == 0;
+    uint32_t n = ts_node_named_child_count(node);
+    for (uint32_t i = 0; i < n; i++) {
+        go_shadow_receiver_params(ctx, ts_node_named_child(node, i), args, depth + 1);
+    }
+}
+
+/* `type T struct{...}` / `type T = U` inside the function being walked. */
+static void go_shadow_declared_types(GoLSPContext *ctx, TSNode decl) {
+    uint32_t n = ts_node_named_child_count(decl);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode spec = ts_node_named_child(decl, i);
+        const char *sk = ts_node_type(spec);
+        if (strcmp(sk, "type_spec") == 0 || strcmp(sk, "type_alias") == 0) {
+            go_shadow_add(ctx, ts_node_child_by_field_name(spec, "name", 4));
+        }
+    }
+}
+
 const CBMType* go_parse_type_node(GoLSPContext* ctx, TSNode node) {
     if (ts_node_is_null(node)) return cbm_type_unknown();
 
@@ -130,6 +217,8 @@ const CBMType* go_parse_type_node(GoLSPContext* ctx, TSNode node) {
     if (strcmp(kind, "type_identifier") == 0) {
         char* name = lsp_node_text(ctx, node);
         if (!name) return cbm_type_unknown();
+        if (go_type_shadowed(ctx, name))
+            return cbm_type_unknown(); /* the function's own T, not the package's */
         const CBMType* builtin = resolve_builtin_type(ctx, name);
         if (builtin) return builtin;
         // Resolve as local type: package_qn.TypeName
@@ -407,6 +496,9 @@ const CBMType* go_eval_expr_type(GoLSPContext* ctx, TSNode node) {
         // Check scope first
         const CBMType* t = cbm_scope_lookup(ctx->current_scope, name);
         if (!cbm_type_is_unknown(t)) return t;
+        // A type the function declares itself (a conversion `T(x)`)
+        if (go_type_shadowed(ctx, name))
+            return cbm_type_unknown();
 
         // A package-level function or value (of any file of the package)
         const CBMType *st =
@@ -1333,6 +1425,11 @@ static void resolve_calls_in_node_inner(GoLSPContext* ctx, TSNode node) {
         go_walk_func_literal(ctx, node);
         return;
     }
+    /* A type declared in the function shadows the package's from here to the
+     * end of its block. */
+    if (ctx->in_function && strcmp(kind, "type_declaration") == 0) {
+        go_shadow_declared_types(ctx, node);
+    }
 
     // Process statements to build scope
     go_process_statement(ctx, node);
@@ -1746,6 +1843,17 @@ static void process_function(GoLSPContext* ctx, TSNode func_node) {
     CBMScope* saved_scope = ctx->current_scope;
     ctx->current_scope = cbm_scope_push(ctx->arena, ctx->current_scope);
 
+    // The function's type parameters (and its receiver's) shadow the
+    // package's types of those names, in its signature and its body (bound in
+    // the function scope just pushed).
+    bool saved_in_function = ctx->in_function;
+    ctx->in_function = true;
+    go_shadow_type_params(ctx, ts_node_child_by_field_name(func_node, "type_parameters", 15));
+    if (strcmp(ts_node_type(func_node), "method_declaration") == 0) {
+        go_shadow_receiver_params(ctx, ts_node_child_by_field_name(func_node, "receiver", 8), false,
+                                  0);
+    }
+
     // Bind parameters into scope (including variadic)
     TSNode params = ts_node_child_by_field_name(func_node, "parameters", 10);
     if (!ts_node_is_null(params)) {
@@ -1849,6 +1957,7 @@ static void process_function(GoLSPContext* ctx, TSNode func_node) {
 
     // Restore scope
     ctx->current_scope = saved_scope;
+    ctx->in_function = saved_in_function;
 }
 
 // --- Process entire file ---

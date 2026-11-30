@@ -26,6 +26,9 @@ typedef struct {
 
     // Current function context
     const char *enclosing_func_qn;
+    // Walking a function body: a type declaration met there shadows the
+    // package's type of its name in the current block (go_shadow_add).
+    bool in_function;
     const char *package_qn; // module QN for this file
     const char *rel_path;   // repo-relative file path: init() QN suffix (#1910); NULL = flat
 
