@@ -2462,35 +2462,39 @@ static void include_closure_build(void) {
     CBM_DYN_ARRAY(const cbm_gbuf_node_t *) stack = {};
     cbm_ht_set(_inc_closure, start->file_path, (void *)start);
     cbm_da_push(&stack, start);
-    while (stack.count > 0) {
+    /* One exit: a capped or unallocatable closure stops the walk and stays
+     * permissive (no refusal on a closure we could not finish). */
+    bool stop = stack.count == 0;
+    if (stop) {
+        _inc_unbounded = true;
+    }
+    while (!stop && stack.count > 0) {
         const cbm_gbuf_node_t *n = stack.items[--stack.count];
         const cbm_gbuf_edge_t **edges = NULL;
         int ec = 0;
         if (cbm_gbuf_find_edges_by_source_type(_inc_gbuf, n->id, "IMPORTS", &edges, &ec) != 0) {
             continue;
         }
-        for (int i = 0; i < ec; i++) {
+        for (int i = 0; i < ec && !stop; i++) {
             const cbm_gbuf_node_t *t = cbm_gbuf_find_by_id(_inc_gbuf, edges[i]->target_id);
             if (!t || !t->file_path || !t->label || strcmp(t->label, "File") != 0 ||
                 cbm_ht_get(_inc_closure, t->file_path)) {
                 continue;
             }
             if ((int)cbm_ht_count(_inc_closure) >= INCLUDE_CLOSURE_MAX) {
-                _inc_unbounded = true;
-                cbm_da_free(&stack);
-                return;
+                stop = true;
+                break;
             }
             cbm_ht_set(_inc_closure, t->file_path, (void *)t);
             int before = stack.count;
             cbm_da_push(&stack, t);
-            if (stack.count == before) {
-                _inc_unbounded = true; /* no memory: stay permissive */
-                cbm_da_free(&stack);
-                return;
-            }
+            stop = stack.count == before; /* no memory */
         }
     }
-    cbm_da_free(&stack);
+    if (stop) {
+        _inc_unbounded = true;
+    }
+    free(stack.items);
 }
 
 /* `qn`'s graph node is defined in a file of the caller's include closure. */
