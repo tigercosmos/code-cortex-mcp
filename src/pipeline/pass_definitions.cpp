@@ -26,6 +26,7 @@ enum { PD_JSON_FIELD_OVERHEAD = 6 };
 #include "foundation/limits.h"
 #include "foundation/sha256.h"
 #include "cbm.h"
+#include "helpers.h" /* cbm_is_test_file */
 #include "simhash/minhash.h"
 #include "semantic/ast_profile.h"
 #include "foundation/str_util.h" // cbm_json_escape, cbm_json_props_checked
@@ -545,15 +546,25 @@ static void process_def(cbm_pipeline_ctx_t *ctx, const CBMDefinition *def, const
      * Table/View (SQL FROM/JOIN lineage). pass_parallel.cpp and
      * pipeline_incremental.cpp seed through the SAME predicate, so the three
      * registries cannot diverge — which is what the old KEEP-IN-SYNC comments
-     * were asking three separate copies to guarantee by hand. */
+     * were asking three separate copies to guarantee by hand.
+     * The registry's test verdict is the extractor's, OR the extractor's own
+     * file rule (cbm_is_test_file) on the node's file and language, OR the
+     * test-double path rule (cbm_registry_test_double_path), at all three
+     * (upstream 6519e1a7, 7a0b0d25). The file rule is needed because the
+     * extractor gives a definition the file's verdict only for functions,
+     * methods and the module: a variable, field or class in a test file keeps
+     * is_test=false, and ranked as real code it beat production candidates on
+     * proximity. Ranking only: the stored is_test property is untouched. */
     if (node_id > 0 && cbm_label_is_registry_symbol(def->label)) {
         /* A generated member (a Java record's implicit accessor) is registered
          * by qualified name only, at all three seeding sites (upstream 729ce339). */
         if (cbm_def_generated(def)) {
             cbm_registry_add_qn_only(ctx->registry, def->qualified_name, def->label);
         } else {
+            bool is_test = def->is_test || cbm_is_test_file(def_rel, lang) ||
+                           cbm_registry_test_double_path(def_rel);
             cbm_registry_add_lang_in_module(ctx->registry, def->name, def->qualified_name,
-                                            def->label, lang, module_prefix_len);
+                                            def->label, lang, module_prefix_len, is_test);
         }
     }
     char *file_qn = cbm_pipeline_fqn_compute(ctx->project_name, rel, "__file__");

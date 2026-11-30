@@ -370,6 +370,20 @@ bool cbm_is_trackable_file(const char *path);
 /* Check if a file path looks like a test file (language-agnostic). */
 bool cbm_is_test_path(const char *path);
 
+/* True when a graph-buffer node carries is_test:true in its properties JSON.
+ * The incremental registry seed has only the persisted node, not the
+ * CBMDefinition the definition passes hand to the registry, and both must give
+ * the registry the same verdict for the same symbol (upstream f4efd0b8). */
+bool cbm_node_is_test(const cbm_gbuf_node_t *n);
+
+/* The test verdict of the code making a reference, by the same three rules the
+ * registry ranks candidates with: the extractor's verdict stored on the
+ * caller's node (cbm_node_is_test), the extractor's file rule
+ * (cbm_is_test_file on `rel` and `lang`) and the test-double path rule
+ * (cbm_registry_test_double_path). Both call resolvers and both reference
+ * resolvers ask it, so full and incremental indexes agree (upstream 799e8cd5). */
+bool cbm_pipeline_caller_is_test(const cbm_gbuf_node_t *source, const char *rel, CBMLanguage lang);
+
 /* Check if a function name looks like a test function (language-agnostic). */
 bool cbm_is_test_func_name(const char *name);
 

@@ -260,9 +260,28 @@ typedef struct {
 cbm_registry_t *cbm_registry_new(void);
 void cbm_registry_free(cbm_registry_t *r);
 
-/* Register a function/method/class. All strings are copied. */
+/* Register a function/method/class. All strings are copied. `is_test` is the
+ * caller's test verdict for this symbol: the graph seeders pass the
+ * extractor's (CBMDefinition.is_test) OR the extractor's file rule
+ * (cbm_is_test_file) OR cbm_registry_test_double_path. The registry stores it
+ * and ranks with it; it does not derive test-ness from the QN (upstream
+ * f4efd0b8). Defaults to production code for the unit tests' many plain
+ * registrations. */
 void cbm_registry_add(cbm_registry_t *r, const char *name, const char *qualified_name,
-                      const char *label);
+                      const char *label, bool is_test = false);
+
+/* The test-double path rule, for the registry's ranking only: true when the
+ * repo-relative path of a symbol's defining file has a directory segment named
+ * exactly `fake`, `mock`, `mocks`, `testing` or `testutil`, or its file name
+ * matches `mock_*.go` or `fake_*.go`. Go projects keep generated fake
+ * clientsets and mock packages in ordinary files the extractor rightly does
+ * not call tests; a call should still prefer real code over them. The three
+ * registry seeders (pass_definitions.cpp, pass_parallel.cpp,
+ * pipeline_incremental.cpp) pass the extractor's verdict OR its file rule OR
+ * this, so full and incremental indexes rank alike. Neither path rule decides
+ * what a node is: the stored is_test property, TESTS edges and importance
+ * stay with cbm_is_test_path (upstream 6519e1a7). */
+bool cbm_registry_test_double_path(const char *rel_path);
 
 /* cbm_registry_add with the definition's language (CBM_LANG_COUNT: unknown).
  * The language settles one suffix_match tie: a C# reference-assembly stub
@@ -296,7 +315,8 @@ bool cbm_node_props_generated(const char *properties_json);
  * full and incremental indexes agree. 0 = no local detection. */
 void cbm_registry_add_lang_in_module(cbm_registry_t *r, const char *name,
                                      const char *qualified_name, const char *label,
-                                     CBMLanguage lang, size_t module_prefix_len);
+                                     CBMLanguage lang, size_t module_prefix_len,
+                                     bool is_test = false);
 
 /* Resolve a callee name using prioritized strategies.
  * import_map: NULL-terminated array of {local_name, resolved_qn} pairs, or NULL.
@@ -434,13 +454,24 @@ cbm_resolution_t cbm_registry_resolve_lexical(const cbm_registry_t *r, const cha
 /* The registry step of BOTH call resolvers once the LSP has not answered:
  * for Python, the def or class `callee_name` binds in the nearest def enclosing
  * `scope_qn` (cbm_registry_resolve_lexical, "lexical_scope"); otherwise, or
- * when there is no such local, cbm_registry_resolve_call_lang. */
+ * when there is no such local, cbm_registry_resolve_call_lang. `caller_test`:
+ * the calling definition's test verdict, as for cbm_registry_resolve_ref. */
 cbm_resolution_t cbm_registry_resolve_call_scoped(const cbm_registry_t *r, const char *callee_name,
                                                   const char *module_qn,
                                                   const char **import_map_keys,
                                                   const char **import_map_vals,
                                                   int import_map_count, CBMLanguage lang,
-                                                  const char *scope_qn);
+                                                  const char *scope_qn, bool caller_test);
+
+/* As cbm_registry_resolve_lang, for a reference made by a definition (USAGE,
+ * READS, WRITES): `caller_test` is that definition's test verdict
+ * (cbm_pipeline_caller_is_test). Test or test-double code may use test code
+ * as freely as real code, so for it no candidate takes the registry's test
+ * penalty; a production reference keeps the full rule (upstream 799e8cd5). */
+cbm_resolution_t cbm_registry_resolve_ref(const cbm_registry_t *r, const char *ref_name,
+                                          const char *module_qn, const char **import_map_keys,
+                                          const char **import_map_vals, int import_map_count,
+                                          CBMLanguage lang, bool caller_test);
 
 /* Per-file memoization cache for is_import_reachable. Thread-local —
  * each resolve worker owns its own cache. Call _begin at the start

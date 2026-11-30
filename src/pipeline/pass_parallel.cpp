@@ -1407,14 +1407,19 @@ static int register_and_link_def(cbm_pipeline_ctx_t *ctx, const CBMDefinition *d
         return 0;
     }
     /* Registry membership is defined ONCE by cbm_label_is_registry_symbol
-     * (helpers.cpp) — see pass_definitions.cpp for the per-label rationale. */
+     * (helpers.cpp) — see pass_definitions.cpp for the per-label rationale,
+     * and for the test verdict (the extractor's, its file rule, the
+     * test-double path rule), judged on the path the def's node stores. */
     if (cbm_label_is_registry_symbol(def->label)) {
         /* A generated member: qualified name only (see pass_definitions.cpp). */
         if (cbm_def_generated(def)) {
             cbm_registry_add_qn_only(ctx->registry, def->qualified_name, def->label);
         } else {
+            const char *def_rel = def->file_path ? def->file_path : rel;
+            bool is_test = def->is_test || cbm_is_test_file(def_rel, lang) ||
+                           cbm_registry_test_double_path(def_rel);
             cbm_registry_add_lang_in_module(ctx->registry, def->name, def->qualified_name,
-                                            def->label, lang, module_prefix_len);
+                                            def->label, lang, module_prefix_len, is_test);
         }
         (*reg_entries)++;
     }
@@ -2863,9 +2868,9 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                                 (lsp && !lsp_target && cbm_pipeline_lsp_external_receiver(lsp)));
         if ((!res.qualified_name || !res.qualified_name[0]) && !rust_external && !php_vendor_call) {
             /* Python LEGB fallback first (#1548; MUST match pass_calls.cpp). */
-            res = cbm_registry_resolve_call_scoped(rc->registry, call->callee_name, module_qn,
-                                                   imp_keys, imp_vals, imp_count, lang,
-                                                   call->enclosing_func_qn);
+            res = cbm_registry_resolve_call_scoped(
+                rc->registry, call->callee_name, module_qn, imp_keys, imp_vals, imp_count, lang,
+                call->enclosing_func_qn, cbm_pipeline_caller_is_test(source_node, rel, lang));
         }
         atomic_fetch_add_explicit(&rc->time_ns_rc_resolve, extract_now_ns() - _rc_t0,
                                   memory_order_relaxed);
@@ -3175,8 +3180,9 @@ static void resolve_file_usages(resolve_ctx_t *rc, resolve_worker_state_t *ws,
             (lang == CBM_LANG_SQL)
                 ? cbm_registry_resolve_lineage(rc->registry, usage->ref_name, module_qn, imp_keys,
                                                imp_vals, imp_count)
-                : cbm_registry_resolve_lang(rc->registry, usage->ref_name, module_qn, imp_keys,
-                                            imp_vals, imp_count, lang);
+                : cbm_registry_resolve_ref(rc->registry, usage->ref_name, module_qn, imp_keys,
+                                           imp_vals, imp_count, lang,
+                                           cbm_pipeline_caller_is_test(src, rel, lang));
         if (!res.qualified_name || res.qualified_name[0] == '\0') {
             continue;
         }
@@ -3287,8 +3293,9 @@ static void resolve_file_rw(resolve_ctx_t *rc, resolve_worker_state_t *ws, CBMFi
             }
             continue;
         }
-        cbm_resolution_t res = cbm_registry_resolve_lang(rc->registry, rw->var_name, module_qn,
-                                                         imp_keys, imp_vals, imp_count, lang);
+        cbm_resolution_t res =
+            cbm_registry_resolve_ref(rc->registry, rw->var_name, module_qn, imp_keys, imp_vals,
+                                     imp_count, lang, cbm_pipeline_caller_is_test(src, rel, lang));
         if (!res.qualified_name || res.qualified_name[0] == '\0') {
             continue;
         }

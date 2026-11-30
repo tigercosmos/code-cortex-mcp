@@ -12111,6 +12111,231 @@ TEST(pipeline_csharp_keyword_receiver_no_name_guess_issue2121_parallel) {
     PASS();
 }
 
+/* #2427 rank probes (upstream cf4f117d, 7a0b0d25, 799e8cd5): one call, two
+ * same-named candidates, and the registry's test ranking alone decides which
+ * one the call binds. Three runs: a sequential full index, an incremental run
+ * after a comment-only edit of the caller (its calls re-resolve against a
+ * registry seeded from stored nodes, which is where a seeder that loses the
+ * verdict shows), and a fresh parallel full index of the same files padded
+ * past the parallel threshold (pass_parallel.cpp's own seeder). Fork: upstream
+ * has two incremental routes (closure repair, legacy partial); this fork has
+ * one, so the probe runs it once. -1 marks a run that failed. */
+typedef struct {
+    int want[3];
+    int other[3];
+} rank_probe_t;
+
+static int rank_probe_count(const char *db, const char *project, const char *source,
+                            const char *target, const char *file) {
+    cbm_store_t *s = cbm_store_open_path(db);
+    if (!s) {
+        return -1;
+    }
+    int n = rs_edge_to_file(s, project, "CALLS", source, target, file);
+    cbm_store_close(s);
+    return n;
+}
+
+static void rank_probe_run(const char *tmp, const char *db_name, bool parallel, const char *source,
+                           const char *target, const char *want_file, const char *other_file,
+                           int *want, int *other) {
+    *want = -1;
+    *other = -1;
+    const char *old_workers = getenv("CBM_WORKERS");
+    std::string saved = old_workers ? old_workers : "";
+    bool had = old_workers != NULL;
+    if (parallel) {
+        cbm_setenv("CBM_WORKERS", "4", 1);
+    }
+    char db[512];
+    snprintf(db, sizeof(db), "%s/%s", tmp, db_name);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    int rc = p ? cbm_pipeline_run(p) : -1;
+    if (parallel) {
+        if (had) {
+            cbm_setenv("CBM_WORKERS", saved.c_str(), 1);
+        } else {
+            cbm_unsetenv("CBM_WORKERS");
+        }
+    }
+    char project[256];
+    snprintf(project, sizeof(project), "%s", p ? cbm_pipeline_project_name(p) : "");
+    if (p) {
+        cbm_pipeline_free(p);
+    }
+    if (rc != 0) {
+        return;
+    }
+    *want = rank_probe_count(db, project, source, target, want_file);
+    *other = rank_probe_count(db, project, source, target, other_file);
+}
+
+static void rank_probe(const char *tmp, const char *caller_path, const char *caller_src,
+                       const char *source, const char *target, const char *want_file,
+                       const char *other_file, rank_probe_t *out) {
+    /* 0: sequential full; 1: incremental after an edit of the caller. */
+    for (int run = 0; run < 2; run++) {
+        if (run > 0) {
+            char edited[1024];
+            snprintf(edited, sizeof(edited), "%s// edit %d\n", caller_src, run);
+            write_temp_file(tmp, caller_path, edited);
+        }
+        rank_probe_run(tmp, "rank.db", false, source, target, want_file, other_file,
+                       &out->want[run], &out->other[run]);
+    }
+    /* 2: parallel full, on its own database. */
+    for (int i = 0; i < 55; i++) {
+        char path[64];
+        char body[96];
+        snprintf(path, sizeof(path), "pad/rank_pad_%02d.js", i);
+        snprintf(body, sizeof(body), "function rankPad%02d() { return %d; }\n", i, i);
+        write_temp_file(tmp, path, body);
+    }
+    rank_probe_run(tmp, "rank_parallel.db", true, source, target, want_file, other_file,
+                   &out->want[2], &out->other[2]);
+}
+
+static int rank_probe_ok(const rank_probe_t *r, const char *what) {
+    bool ok = true;
+    for (int run = 0; run < 3; run++) {
+        ok = ok && r->want[run] == 1 && r->other[run] == 0;
+    }
+    if (!ok) {
+        printf("  %s: full want=%d other=%d, incremental want=%d other=%d, "
+               "parallel want=%d other=%d\n",
+               what, r->want[0], r->other[0], r->want[1], r->other[1], r->want[2], r->other[2]);
+    }
+    return ok ? 0 : 1;
+}
+
+/* "latest" spells "test", so the QN scan the extractor's verdict replaced
+ * ranked the production Parse below a helper in a _test.go file, whose Go QN
+ * names only its package and so spells nothing. The verdict ranks them the
+ * right way round, and the incremental seed must read the same verdict back
+ * from the stored nodes. */
+TEST(pipeline_registry_ranks_by_extractor_verdict_full_and_incremental) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rank_verdict_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    static const char caller[] = "package app\n\nfunc Run() int { return Parse() }\n";
+    write_temp_file(tmp, "go.mod", "module example.com/rank\n\ngo 1.22\n");
+    write_temp_file(tmp, "latest/parse.go", "package latest\n\nfunc Parse() int { return 1 }\n");
+    write_temp_file(tmp, "harness/parse_test.go",
+                    "package harness\n\nfunc Parse() int { return 2 }\n");
+    write_temp_file(tmp, "app/run.go", caller);
+    rank_probe_t r;
+    rank_probe(tmp, "app/run.go", caller, "Run", "Parse", "latest/parse.go",
+               "harness/parse_test.go", &r);
+    th_rmtree(tmp);
+    ASSERT_EQ(rank_probe_ok(&r, "verdict"), 0);
+    PASS();
+}
+
+/* A generated fake beside its callers: client/fake shares more of the caller's
+ * package path than the real store does, so on the extractor's verdict alone
+ * (a fake is not a test file) the fake wins on proximity. The test-double path
+ * rule ranks it last in the full index and, through the incremental seed's own
+ * use of the rule, after an edit. */
+TEST(pipeline_registry_ranks_test_doubles_last_full_and_incremental) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rank_double_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    static const char caller[] = "package client\n\nfunc Run() int { return Load() }\n";
+    write_temp_file(tmp, "go.mod", "module example.com/rank\n\ngo 1.22\n");
+    write_temp_file(tmp, "store/load.go", "package store\n\nfunc Load() int { return 1 }\n");
+    write_temp_file(tmp, "client/fake/load.go", "package fake\n\nfunc Load() int { return 2 }\n");
+    write_temp_file(tmp, "client/run.go", caller);
+    rank_probe_t r;
+    rank_probe(tmp, "client/run.go", caller, "Run", "Load", "store/load.go", "client/fake/load.go",
+               &r);
+    th_rmtree(tmp);
+    ASSERT_EQ(rank_probe_ok(&r, "test double"), 0);
+    PASS();
+}
+
+/* Every definition in a test file ranks as test, not only its callables. The
+ * extractor gives a definition the file's test verdict only for functions,
+ * methods and the module, so a package-level variable in a _test.go file
+ * carries is_test=false. On that verdict alone the variable, one package
+ * nearer the caller, beat the production function on proximity. The registry
+ * applies the extractor's own file rule (cbm_is_test_file) as well. */
+TEST(pipeline_registry_ranks_test_file_variable_last_full_and_incremental) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rank_tfvar_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    static const char caller[] = "package app\n\nfunc Run() int { return Parse() }\n";
+    write_temp_file(tmp, "go.mod", "module example.com/rank\n\ngo 1.22\n");
+    write_temp_file(tmp, "lib/parse.go", "package lib\n\nfunc Parse() int { return 1 }\n");
+    write_temp_file(tmp, "app/sub/parse_test.go",
+                    "package sub\n\nvar Parse = func() int { return 2 }\n");
+    write_temp_file(tmp, "app/run.go", caller);
+    rank_probe_t r;
+    rank_probe(tmp, "app/run.go", caller, "Run", "Parse", "lib/parse.go", "app/sub/parse_test.go",
+               &r);
+    th_rmtree(tmp);
+    ASSERT_EQ(rank_probe_ok(&r, "test-file variable"), 0);
+    PASS();
+}
+
+/* The same for a class, in the layout of a multi-module Java build: a class
+ * nested in a test under streams/src/test shares more of the caller's path
+ * than the production class in another module, and carries is_test=false. The
+ * QN scan caught it by the "Test" in RunTest; the file rule catches it by the
+ * src/test directory, as the extractor's own verdict does. */
+TEST(pipeline_registry_ranks_test_file_class_last_full_and_incremental) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rank_tfcls_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    static const char caller_path[] = "streams/src/main/java/org/acme/streams/Run.java";
+    static const char caller[] = "package org.acme.streams;\n\n"
+                                 "public class Run {\n"
+                                 "    Object go() { return new Codec(); }\n"
+                                 "}\n";
+    static const char prod_path[] = "clients/src/main/java/org/acme/clients/Codec.java";
+    static const char test_path[] = "streams/src/test/java/org/acme/streams/RunTest.java";
+    write_temp_file(tmp, prod_path, "package org.acme.clients;\n\npublic class Codec {}\n");
+    write_temp_file(tmp, test_path,
+                    "package org.acme.streams;\n\npublic class RunTest {\n"
+                    "    static class Codec {}\n}\n");
+    write_temp_file(tmp, caller_path, caller);
+    rank_probe_t r;
+    rank_probe(tmp, caller_path, caller, "go", "Codec", prod_path, test_path, &r);
+    th_rmtree(tmp);
+    ASSERT_EQ(rank_probe_ok(&r, "test-file class"), 0);
+    PASS();
+}
+
+/* Test code ranks test candidates like any other: the test penalty is for
+ * production callers. kafka's clients tests call `new MockTime()`, meaning the
+ * clients test helper next to them; with every test-file definition ranked as
+ * test, a same-named class in a test-support module under src/main (which no
+ * test rule marks) won instead. For a test caller no candidate takes the
+ * penalty, so proximity picks the helper again. */
+TEST(pipeline_registry_test_caller_ranks_test_helpers_full_and_incremental) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rank_tcaller_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    static const char caller_path[] = "clients/src/test/java/org/acme/clients/ClientTest.java";
+    static const char caller[] = "package org.acme.clients;\n\n"
+                                 "public class ClientTest {\n"
+                                 "    Object make() { return new MockTime(); }\n"
+                                 "}\n";
+    static const char helper_path[] = "clients/src/test/java/org/acme/common/utils/MockTime.java";
+    static const char support_path[] =
+        "streams/test-utils/src/main/java/org/acme/streams/TopologyTestDriver.java";
+    write_temp_file(tmp, helper_path,
+                    "package org.acme.common.utils;\n\npublic class MockTime {}\n");
+    write_temp_file(tmp, support_path,
+                    "package org.acme.streams;\n\npublic class TopologyTestDriver {\n"
+                    "    static class MockTime {\n        MockTime() {}\n    }\n}\n");
+    write_temp_file(tmp, caller_path, caller);
+    rank_probe_t r;
+    rank_probe(tmp, caller_path, caller, "make", "MockTime", helper_path, support_path, &r);
+    th_rmtree(tmp);
+    ASSERT_EQ(rank_probe_ok(&r, "test caller"), 0);
+    PASS();
+}
+
 /* Edges of `type` into `target_id`. */
 static int jgen_edges_into(cbm_store_t *s, int64_t target_id, const char *type) {
     cbm_edge_t *edges = NULL;
@@ -18680,6 +18905,11 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_rust_grouped_import_resolves_assoc_call_issue2922_parallel);
     RUN_TEST(pipeline_php_receiver_suppresses_weak_method_edge);
     RUN_TEST(pipeline_php_receiver_parallel_suppresses_weak_method_edge);
+    RUN_TEST(pipeline_registry_ranks_by_extractor_verdict_full_and_incremental);
+    RUN_TEST(pipeline_registry_ranks_test_doubles_last_full_and_incremental);
+    RUN_TEST(pipeline_registry_ranks_test_file_variable_last_full_and_incremental);
+    RUN_TEST(pipeline_registry_ranks_test_file_class_last_full_and_incremental);
+    RUN_TEST(pipeline_registry_test_caller_ranks_test_helpers_full_and_incremental);
     RUN_TEST(pipeline_csharp_keyword_receiver_no_name_guess_issue2121);
     RUN_TEST(pipeline_csharp_keyword_receiver_no_name_guess_issue2121_parallel);
     RUN_TEST(pipeline_java_record_accessor_binds_the_record);

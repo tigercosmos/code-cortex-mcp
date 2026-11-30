@@ -27,6 +27,7 @@ enum { INCR_RING_BUF = 4, INCR_RING_MASK = 3, INCR_TS_BUF = 24, INCR_WAL_BUF = 1
 #include "foundation/platform.h"
 #include "foundation/sha256.h"
 #include "foundation/str_util.h" // cbm_json_escape, cbm_json_props_checked
+#include "helpers.h"             /* cbm_is_test_file */
 
 #include <errno.h>
 #include <cctype>
@@ -685,13 +686,18 @@ static bool incr_label_is_registry_symbol(const char *label) {
 typedef struct {
     cbm_registry_t *registry;
     const char *project;        /* bounds Python function-local detection per file */
-    CBMHashTable *python_paths; /* rel_path of every discovered Python file; keys borrowed */
+    CBMHashTable *lang_by_path; /* rel_path -> (CBMLanguage + 1) of every discovered file;
+                                 * keys borrowed */
 } registry_seed_t;
 
-/* A stored node of a discovered Python file: the language discovery gave the
- * file (user extension mappings included), as the full index records it. */
-static bool incr_node_is_python(const registry_seed_t *seed, const cbm_gbuf_node_t *node) {
-    return seed->python_paths && node->file_path && cbm_ht_get(seed->python_paths, node->file_path);
+/* The language discovery gave a stored node's file (user extension mappings
+ * included), as the full index extracted it with; CBM_LANG_COUNT when the file
+ * is not in the current discovery. */
+static CBMLanguage incr_node_language(const registry_seed_t *seed, const cbm_gbuf_node_t *node) {
+    void *v = seed->lang_by_path && node->file_path
+                  ? cbm_ht_get(seed->lang_by_path, node->file_path)
+                  : NULL;
+    return v ? (CBMLanguage)((uintptr_t)v - SKIP_ONE) : CBM_LANG_COUNT;
 }
 
 static void registry_visitor(const cbm_gbuf_node_t *node, void *userdata) {
@@ -710,11 +716,12 @@ static void registry_visitor(const cbm_gbuf_node_t *node, void *userdata) {
     /* The language matters to a C# reference-assembly stub (a `.ref.` QN) and
      * to a Python def's function-local detection (#1548), so only those pay
      * for the filename lookup. */
+    CBMLanguage file_lang = incr_node_language(seed, node);
     CBMLanguage lang = CBM_LANG_COUNT;
     if (node->qualified_name && strstr(node->qualified_name, ".ref.") && node->file_path) {
         const char *slash = strrchr(node->file_path, '/');
         lang = cbm_language_for_filename(slash ? slash + 1 : node->file_path);
-    } else if (incr_node_is_python(seed, node)) {
+    } else if (file_lang == CBM_LANG_PYTHON) {
         lang = CBM_LANG_PYTHON;
     }
     /* Same per-file bound as the full index (pass_definitions.cpp). Nodes load
@@ -723,8 +730,13 @@ static void registry_visitor(const cbm_gbuf_node_t *node, void *userdata) {
     size_t prefix_len = lang == CBM_LANG_PYTHON
                             ? cbm_pipeline_fqn_symbol_prefix_len(seed->project, node->file_path)
                             : 0;
+    /* The full index's test verdict (pass_definitions.cpp): the extractor's
+     * (stored as is_test) OR its file rule on the node's file and the language
+     * the full index extracted it with OR the test-double path rule. */
+    bool is_test = cbm_node_is_test(node) || cbm_is_test_file(node->file_path, file_lang) ||
+                   cbm_registry_test_double_path(node->file_path);
     cbm_registry_add_lang_in_module(r, node->name, node->qualified_name, node->label, lang,
-                                    prefix_len);
+                                    prefix_len, is_test);
 }
 
 /* Run parallel or sequential extract+resolve for changed files. */
@@ -1091,14 +1103,15 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     cbm_registry_t *registry = cbm_registry_new();
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     registry_seed_t seed = {registry, project, cbm_ht_create((uint32_t)file_count * PAIR_LEN)};
-    for (int i = 0; seed.python_paths && i < file_count; i++) {
-        if (files[i].language == CBM_LANG_PYTHON && files[i].rel_path) {
-            cbm_ht_set(seed.python_paths, files[i].rel_path, (void *)files[i].rel_path);
+    for (int i = 0; seed.lang_by_path && i < file_count; i++) {
+        if (files[i].rel_path) {
+            cbm_ht_set(seed.lang_by_path, files[i].rel_path,
+                       (void *)((uintptr_t)files[i].language + SKIP_ONE));
         }
     }
     cbm_gbuf_foreach_node(existing, registry_visitor, &seed);
-    if (seed.python_paths) {
-        cbm_ht_free(seed.python_paths);
+    if (seed.lang_by_path) {
+        cbm_ht_free(seed.lang_by_path);
     }
     cbm_log_info("incremental.registry_seed", "symbols", itoa_buf(cbm_registry_size(registry)),
                  "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
