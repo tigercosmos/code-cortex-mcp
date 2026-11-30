@@ -57,6 +57,67 @@ bool cbm_pipeline_caller_is_test(const cbm_gbuf_node_t *source, const char *rel,
            cbm_registry_test_double_path(rel);
 }
 
+/* A directory that roots a project's tests. */
+static bool test_root_dir_segment(const char *seg, size_t len) {
+    static const char *const roots[] = {"test", "tests", "spec", "specs", "__tests__"};
+    for (size_t i = 0; i < sizeof(roots) / sizeof(roots[0]); i++) {
+        if (strlen(roots[i]) == len && memcmp(seg, roots[i], len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+const char *cbm_pipeline_caller_test_scope(const cbm_gbuf_node_t *source, const char *project,
+                                           const char *rel, CBMLanguage lang, char *buf,
+                                           size_t cap) {
+    if (!buf || cap == 0 || !project || !rel || !cbm_pipeline_caller_is_test(source, rel, lang)) {
+        return NULL;
+    }
+    const char *file = strrchr(rel, '/');
+    const char *dir_end = file ? file : rel;
+    /* Default: the caller's own directory. Below a test root (tests/,
+     * src/test/, spec/, ...) the scope is the root plus the next directory --
+     * the test package or app (tests/custom_managers, src/test/java); a file
+     * directly in the root scopes to the root itself. */
+    const char *scope_end = dir_end;
+    for (const char *seg = rel; seg < dir_end;) {
+        const char *slash = (const char *)memchr(seg, '/', (size_t)(dir_end - seg));
+        if (!slash) {
+            slash = dir_end;
+        }
+        if (test_root_dir_segment(seg, (size_t)(slash - seg))) {
+            scope_end = slash;
+            if (slash < dir_end) {
+                const char *next = slash + SKIP_ONE;
+                const char *nslash = (const char *)memchr(next, '/', (size_t)(dir_end - next));
+                scope_end = nslash ? nslash : dir_end;
+            }
+            break;
+        }
+        seg = slash + SKIP_ONE;
+    }
+    char dir[CBM_SZ_1K];
+    size_t len = (size_t)(scope_end - rel);
+    if (len >= sizeof(dir)) {
+        return NULL;
+    }
+    memcpy(dir, rel, len);
+    dir[len] = '\0';
+    char *qn = cbm_pipeline_fqn_folder(project, dir);
+    if (!qn) {
+        return NULL;
+    }
+    size_t qlen = strlen(qn);
+    const char *out = NULL;
+    if (qlen < cap) {
+        memcpy(buf, qn, qlen + SKIP_ONE);
+        out = buf;
+    }
+    free(qn);
+    return out;
+}
+
 /* Helper to check suffix. */
 static bool str_ends_with(const char *s, size_t slen, const char *suffix) {
     size_t sflen = strlen(suffix);

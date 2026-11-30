@@ -461,17 +461,18 @@ cbm_resolution_t cbm_registry_resolve_call_scoped(const cbm_registry_t *r, const
                                                   const char **import_map_keys,
                                                   const char **import_map_vals,
                                                   int import_map_count, CBMLanguage lang,
-                                                  const char *scope_qn, bool caller_test);
+                                                  const char *scope_qn, const char *caller_test);
 
 /* As cbm_registry_resolve_lang, for a reference made by a definition (USAGE,
- * READS, WRITES): `caller_test` is that definition's test verdict
- * (cbm_pipeline_caller_is_test). Test or test-double code may use test code
- * as freely as real code, so for it no candidate takes the registry's test
- * penalty; a production reference keeps the full rule (upstream 799e8cd5). */
+ * READS, WRITES): `caller_test` is that definition's test scope
+ * (cbm_pipeline_caller_test_scope), NULL for production code. A test
+ * candidate inside the scope takes no test penalty, so tests bind their own
+ * helpers by proximity (upstream 799e8cd5); every other test candidate, and
+ * every candidate of a production reference, keeps the full rule. */
 cbm_resolution_t cbm_registry_resolve_ref(const cbm_registry_t *r, const char *ref_name,
                                           const char *module_qn, const char **import_map_keys,
                                           const char **import_map_vals, int import_map_count,
-                                          CBMLanguage lang, bool caller_test);
+                                          CBMLanguage lang, const char *caller_test);
 
 /* Per-file memoization cache for is_import_reachable. Thread-local —
  * each resolve worker owns its own cache. Call _begin at the start

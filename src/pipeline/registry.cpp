@@ -202,13 +202,26 @@ static bool registry_qn_is_test(const cbm_registry_t *r, const char *qn) {
  * The test verdict is the one stored at registration (upstream f4efd0b8): the
  * QN substring scan this replaces read `inspect`, `latest` and `contest` as
  * test code and missed every test helper whose path spells none of its words.
- * `caller_test`: the reference comes from test or test-double code, which may
- * use test code as freely as real code, so no candidate takes the penalty
- * there and proximity alone ranks (upstream 799e8cd5). */
+ * `caller_test`: the reference comes from test or test-double code (NULL for
+ * production code), given as that code's test scope QN
+ * (cbm_pipeline_caller_test_scope): its test package below the test root
+ * (`proj.tests.custom_managers`), or its own directory. Tests use their own
+ * helpers, so a test candidate inside that scope takes no penalty there and
+ * proximity ranks it like real code (upstream 799e8cd5). A test candidate
+ * anywhere else keeps the penalty: under upstream's blanket waiver any two
+ * modules below `tests/` shared `proj.tests`, and django's
+ * `Book.objects.filter` from every test app bound tests/custom_managers'
+ * BaseCustomManager.filter instead of QuerySet.filter. */
+static bool candidate_in_test_scope(const char *candidate_qn, const char *scope) {
+    size_t n = strlen(scope);
+    return strncmp(candidate_qn, scope, n) == 0 && candidate_qn[n] == '.';
+}
+
 static int candidate_score(const cbm_registry_t *r, const char *candidate_qn, const char *module_qn,
-                           bool caller_test) {
+                           const char *caller_test) {
     int score = 0;
-    if (caller_test || !registry_qn_is_test(r, candidate_qn)) {
+    if (!registry_qn_is_test(r, candidate_qn) ||
+        (caller_test && candidate_in_test_scope(candidate_qn, caller_test))) {
         score += REG_TEST_PENALTY;
     }
     score += common_prefix_len(candidate_qn, module_qn);
@@ -342,7 +355,8 @@ static bool candidate_outranks_on_tie(const cbm_registry_t *r, const char *candi
  * proximity), ties settled by candidate_outranks_on_tie. `caller_test`: see
  * candidate_score. */
 static const char *best_by_import_distance(const cbm_registry_t *r, const char **candidates,
-                                           int count, const char *module_qn, bool caller_test) {
+                                           int count, const char *module_qn,
+                                           const char *caller_test) {
     const char *best = NULL;
     int best_score = CBM_NOT_FOUND;
     int best_rank = REG_RANK_UNKNOWN;
@@ -1739,7 +1753,7 @@ static cbm_resolution_t resolve_same_module(const cbm_registry_t *r, const char 
 /* Strategy 4: multiple candidates with import filtering. */
 static cbm_resolution_t resolve_multi_with_imports(const cbm_registry_t *r, const qn_array_t *arr,
                                                    const char *module_qn, const char **import_vals,
-                                                   int import_count, bool caller_test) {
+                                                   int import_count, const char *caller_test) {
     const char *filtered[CBM_SZ_256];
     int fcount = 0;
     for (int i = 0; i < arr->count && fcount < CBM_SZ_256; i++) {
@@ -2507,6 +2521,9 @@ static bool value_receiver_blind(const cbm_registry_t *r, const qn_array_t *arr,
         if (caller_declares_owner(r, chosen, module_qn)) {
             return false;
         }
+        if (include_closure_reaches(r, chosen)) {
+            return false; /* declared in a header the caller includes */
+        }
     }
     if (gate_chain_any(callee_name, seg_names_ancestry, chosen)) {
         return false;
@@ -2516,9 +2533,6 @@ static bool value_receiver_blind(const cbm_registry_t *r, const qn_array_t *arr,
             if (arr->items[i] != chosen && seg_is_hint_owner(root, arr->items[i])) {
                 return false;
             }
-        }
-        if (include_closure_reaches(r, chosen)) {
-            return false; /* declared in a header the caller includes */
         }
     }
     return true;
@@ -2579,6 +2593,77 @@ static bool type_receiver_blind(const qn_array_t *arr, const char *callee_name, 
 /* The same-name candidates without the members -- Field and Method nodes --
  * in `view`, backed by the caller's buffer of at most REG_MAX_CANDIDATES
  * entries. */
+/* `qn` has a dot-separated segment equal to `seg[0, len)`. */
+static bool qn_has_segment(const char *qn, const char *seg, size_t len) {
+    for (const char *p = qn; *p;) {
+        const char *dot = strchr(p, '.');
+        size_t n = dot ? (size_t)(dot - p) : strlen(p);
+        if (n == len && memcmp(p, seg, len) == 0) {
+            return true;
+        }
+        if (!dot) {
+            break;
+        }
+        p = dot + SKIP_ONE;
+    }
+    return false;
+}
+
+/* C/C++ CALLS: a callee written with an explicit namespace qualifier
+ * (`std::move`, `fmt::format`, `port::AcquireLoad`) names a symbol of that
+ * namespace. Definition QNs spell a namespace only where a directory mirrors
+ * it (include/fmt/...), so each qualifier segment restricts the candidates
+ * only when some candidate spells it -- then the ones that do not are not
+ * the call's target (fmt: `fmt::format` bound a test file's
+ * formatter<copy_throwable>.format). `std` is never project code: a `std::`
+ * callee keeps only candidates that spell `std` (fmt: `std::move` bound
+ * test/mock-allocator.h's allocator_ref.move 67 times). The surviving
+ * candidates go to `view` (backed by `items`, at most REG_MAX_CANDIDATES);
+ * returns false when the callee has no such qualifier (view untouched). */
+static bool candidates_in_cpp_namespace(const qn_array_t *arr, const char *callee_name,
+                                        qn_array_t *view, char **items) {
+    const char *last = NULL;
+    for (const char *p = strstr(callee_name, "::"); p; p = strstr(p + 2, "::")) {
+        last = p;
+    }
+    if (!last || strchr(callee_name, '.') || strstr(callee_name, "->")) {
+        return false;
+    }
+    int n = 0;
+    for (int i = 0; i < arr->count && n < REG_MAX_CANDIDATES; i++) {
+        items[n++] = arr->items[i];
+    }
+    for (const char *seg = callee_name; seg < last;) {
+        const char *end = strstr(seg, "::");
+        size_t len = strcspn(seg, "<:");
+        if (len > (size_t)(end - seg)) {
+            len = (size_t)(end - seg);
+        }
+        if (len > 0) {
+            bool is_std = len == 3 && memcmp(seg, "std", 3) == 0;
+            bool any = is_std;
+            for (int i = 0; i < n && !any; i++) {
+                any = qn_has_segment(items[i], seg, len);
+            }
+            if (any) {
+                int kept = 0;
+                for (int i = 0; i < n; i++) {
+                    if (qn_has_segment(items[i], seg, len)) {
+                        items[kept++] = items[i];
+                    }
+                }
+                n = kept;
+            }
+        }
+        seg = end + 2;
+    }
+    memset(view, 0, sizeof(*view));
+    view->items = items;
+    view->count = n;
+    view->cap = n;
+    return true;
+}
+
 static void candidates_without_members(const cbm_registry_t *r, const qn_array_t *arr,
                                        qn_array_t *view, char **items) {
     int n = 0;
@@ -2605,7 +2690,7 @@ static void candidates_without_members(const cbm_registry_t *r, const qn_array_t
 static cbm_resolution_t resolve_name_lookup(const cbm_registry_t *r, const char *callee_name,
                                             const char *module_qn, const char **import_vals,
                                             int import_count, bool skip_members, CBMLanguage lang,
-                                            bool caller_test) {
+                                            const char *caller_test) {
     gate_scope_t gate = gate_scope(lang);
     const char *lookup = simple_name(callee_name);
     qn_array_t *arr = (qn_array_t *)cbm_ht_get(r->by_name, lookup);
@@ -2624,6 +2709,16 @@ static cbm_resolution_t resolve_name_lookup(const cbm_registry_t *r, const char 
             return empty_result();
         }
         arr = &view;
+    }
+    qn_array_t ns_view;
+    // cppcheck-suppress variableScope ; ns_view.items points here
+    char *ns_items[REG_MAX_CANDIDATES];
+    if ((lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA) &&
+        candidates_in_cpp_namespace(arr, callee_name, &ns_view, ns_items)) {
+        if (ns_view.count == 0) {
+            return empty_result();
+        }
+        arr = &ns_view;
     }
 
     /* Strategy 3.5: a qualified callee disambiguates among multiple same-name
@@ -2690,7 +2785,7 @@ static cbm_resolution_t registry_resolve_chain(const cbm_registry_t *r, const ch
                                                const char *module_qn, const char **import_map_keys,
                                                const char **import_map_vals, int import_map_count,
                                                size_t scope_len, bool skip_members,
-                                               CBMLanguage lang, bool caller_test) {
+                                               CBMLanguage lang, const char *caller_test) {
     /* Split callee at the first path separator: "pkg.Func" → prefix="pkg",
      * suffix="Func".  Rust/C++ use "::" rather than ".", so honor whichever
      * separator appears first ("lib::square" → prefix="lib", suffix="square").
@@ -2741,7 +2836,7 @@ static cbm_resolution_t registry_resolve_scoped(const cbm_registry_t *r, const c
                                                 const char *module_qn, const char **import_map_keys,
                                                 const char **import_map_vals, int import_map_count,
                                                 size_t scope_len, bool skip_members,
-                                                CBMLanguage call_lang, bool caller_test) {
+                                                CBMLanguage call_lang, const char *caller_test) {
     if (!r || !callee_name) {
         return empty_result();
     }
@@ -2760,7 +2855,7 @@ static cbm_resolution_t registry_resolve_scoped(const cbm_registry_t *r, const c
         _resolve_cache ? (resolve_cache_entry_t *)cbm_ht_get(_resolve_cache, callee_name) : NULL;
     if (cached && cached->scope_len == scope_len && cached->skip_members == skip_members &&
         cached->calls_path == calls_path && cached->cs_keywords == cs_keywords &&
-        cached->caller_test == caller_test) {
+        cached->caller_test == (caller_test != NULL)) {
         return cached->res;
     }
 
@@ -2787,7 +2882,7 @@ static cbm_resolution_t registry_resolve_scoped(const cbm_registry_t *r, const c
         cached->skip_members = skip_members;
         cached->calls_path = calls_path;
         cached->cs_keywords = cs_keywords;
-        cached->caller_test = caller_test;
+        cached->caller_test = caller_test != NULL;
     } else if (_resolve_cache) {
         resolve_cache_entry_t *e = (resolve_cache_entry_t *)malloc(sizeof(*e));
         if (e) {
@@ -2796,7 +2891,7 @@ static cbm_resolution_t registry_resolve_scoped(const cbm_registry_t *r, const c
             e->skip_members = skip_members;
             e->calls_path = calls_path;
             e->cs_keywords = cs_keywords;
-            e->caller_test = caller_test;
+            e->caller_test = caller_test != NULL;
             char *kdup = strdup(callee_name);
             if (kdup) {
                 cbm_ht_set(_resolve_cache, kdup, e);
@@ -2813,7 +2908,7 @@ cbm_resolution_t cbm_registry_resolve(const cbm_registry_t *r, const char *calle
                                       const char **import_map_vals, int import_map_count) {
     return registry_resolve_scoped(r, callee_name, module_qn, import_map_keys, import_map_vals,
                                    import_map_count, module_qn ? strlen(module_qn) : 0, false,
-                                   CBM_LANG_COUNT, false);
+                                   CBM_LANG_COUNT, NULL);
 }
 
 static size_t lang_scope_len(const char *module_qn, CBMLanguage lang) {
@@ -2827,13 +2922,13 @@ cbm_resolution_t cbm_registry_resolve_lang(const cbm_registry_t *r, const char *
                                            CBMLanguage lang) {
     return registry_resolve_scoped(r, callee_name, module_qn, import_map_keys, import_map_vals,
                                    import_map_count, lang_scope_len(module_qn, lang), false,
-                                   CBM_LANG_COUNT, false);
+                                   CBM_LANG_COUNT, NULL);
 }
 
 cbm_resolution_t cbm_registry_resolve_ref(const cbm_registry_t *r, const char *ref_name,
                                           const char *module_qn, const char **import_map_keys,
                                           const char **import_map_vals, int import_map_count,
-                                          CBMLanguage lang, bool caller_test) {
+                                          CBMLanguage lang, const char *caller_test) {
     return registry_resolve_scoped(r, ref_name, module_qn, import_map_keys, import_map_vals,
                                    import_map_count, lang_scope_len(module_qn, lang), false,
                                    CBM_LANG_COUNT, caller_test);
@@ -2842,7 +2937,7 @@ cbm_resolution_t cbm_registry_resolve_ref(const cbm_registry_t *r, const char *r
 static cbm_resolution_t resolve_call_lang(const cbm_registry_t *r, const char *callee_name,
                                           const char *module_qn, const char **import_map_keys,
                                           const char **import_map_vals, int import_map_count,
-                                          CBMLanguage lang, bool caller_test) {
+                                          CBMLanguage lang, const char *caller_test) {
     /* A bare C call never names a member: a struct member is reached through
      * its object (cbm_call_onto_field_policy refuses every Field it lands on)
      * and C has no methods. So its Field and Method namesakes do not compete
@@ -2859,7 +2954,7 @@ cbm_resolution_t cbm_registry_resolve_call_lang(const cbm_registry_t *r, const c
                                                 const char **import_map_vals, int import_map_count,
                                                 CBMLanguage lang) {
     return resolve_call_lang(r, callee_name, module_qn, import_map_keys, import_map_vals,
-                             import_map_count, lang, false);
+                             import_map_count, lang, NULL);
 }
 
 cbm_resolution_t cbm_registry_resolve_lineage(const cbm_registry_t *r, const char *callee_name,
@@ -2875,7 +2970,7 @@ cbm_resolution_t cbm_registry_resolve_lineage(const cbm_registry_t *r, const cha
      * distinct relation refs, so the chain walk stays cheap. */
     return registry_resolve_chain(r, callee_name, module_qn, import_map_keys, import_map_vals,
                                   import_map_count, module_qn ? strlen(module_qn) : 0, false,
-                                  CBM_LANG_COUNT, false);
+                                  CBM_LANG_COUNT, NULL);
 }
 
 /* ── Fuzzy Resolve ──────────────────────────────────────────────── */
@@ -2937,7 +3032,7 @@ cbm_fuzzy_result_t cbm_registry_fuzzy_resolve(const cbm_registry_t *r, const cha
     if (fcount == 0) {
         /* No import-reachable — use originals with penalty */
         const char *best =
-            best_by_import_distance(r, (const char **)arr->items, arr->count, module_qn, false);
+            best_by_import_distance(r, (const char **)arr->items, arr->count, module_qn, NULL);
         if (!best) {
             return no_match;
         }
@@ -2951,7 +3046,7 @@ cbm_fuzzy_result_t cbm_registry_fuzzy_resolve(const cbm_registry_t *r, const cha
             {fptr[0], "fuzzy", candidate_count_penalty(CONF_FUZZY_SINGLE, arr->count), arr->count},
             true};
     }
-    const char *best = best_by_import_distance(r, fptr, fcount, module_qn, false);
+    const char *best = best_by_import_distance(r, fptr, fcount, module_qn, NULL);
     if (!best) {
         return no_match;
     }
@@ -3337,7 +3432,7 @@ cbm_resolution_t cbm_registry_resolve_call_scoped(const cbm_registry_t *r, const
                                                   const char **import_map_keys,
                                                   const char **import_map_vals,
                                                   int import_map_count, CBMLanguage lang,
-                                                  const char *scope_qn, bool caller_test) {
+                                                  const char *scope_qn, const char *caller_test) {
     if (lang == CBM_LANG_PYTHON) {
         cbm_resolution_t lexical =
             cbm_registry_resolve_lexical(r, callee_name, scope_qn, module_qn);

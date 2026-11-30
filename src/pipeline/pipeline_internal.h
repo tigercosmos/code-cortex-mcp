@@ -388,6 +388,16 @@ bool cbm_node_is_test(const cbm_gbuf_node_t *n);
  * resolvers ask it, so full and incremental indexes agree (upstream 799e8cd5). */
 bool cbm_pipeline_caller_is_test(const cbm_gbuf_node_t *source, const char *rel, CBMLanguage lang);
 
+/* The test scope the registry waives its test penalty in for this caller, as
+ * a QN prefix written into `buf`; NULL for production code (or a scope that
+ * does not fit). Below a test root directory (test/, tests/, spec/, specs/,
+ * __tests__/) it is the root plus the next directory -- the test package or
+ * app (`proj.tests.custom_managers`); a file directly in the root, or a test
+ * outside any root (`db/skiplist_test.cc`), scopes to its own directory. */
+const char *cbm_pipeline_caller_test_scope(const cbm_gbuf_node_t *source, const char *project,
+                                           const char *rel, CBMLanguage lang, char *buf,
+                                           size_t cap);
+
 /* Check if a function name looks like a test function (language-agnostic). */
 bool cbm_is_test_func_name(const char *name);
 

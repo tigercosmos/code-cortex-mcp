@@ -298,9 +298,13 @@ TEST(registry_test_double_path_table) {
     PASS();
 }
 
-/* A reference made by test code takes no test penalty: proximity alone ranks
- * (upstream 799e8cd5). The same name asked from production code keeps the
- * penalty, so the per-file resolve cache must not hand one answer to both. */
+/* A reference made by test code ranks the test candidates of its own test
+ * scope like real code (upstream 799e8cd5): proximity picks the helper beside
+ * it. A test candidate outside that scope keeps the penalty -- django: every
+ * test app's `Book.objects.filter` bound tests/custom_managers'
+ * BaseCustomManager.filter once all of tests/ shared `proj.tests`. The same
+ * name asked from production code keeps the penalty, so the per-file resolve
+ * cache must not hand one answer to both. */
 TEST(registry_test_caller_ranks_test_candidates_like_real_code) {
     cbm_registry_t *r = cbm_registry_new();
     cbm_registry_add(r, "MockTime", "proj.streams.support.MockTime", "Class", false);
@@ -308,12 +312,58 @@ TEST(registry_test_caller_ranks_test_candidates_like_real_code) {
 
     cbm_registry_resolve_cache_begin(8);
     cbm_resolution_t res = cbm_registry_resolve_ref(r, "MockTime", "proj.clients.tests.ClientTest",
-                                                    NULL, NULL, 0, CBM_LANG_JAVA, true);
+                                                    NULL, NULL, 0, CBM_LANG_JAVA,
+                                                    "proj.clients.tests");
     ASSERT_STR_EQ(res.qualified_name, "proj.clients.tests.utils.MockTime");
     res = cbm_registry_resolve_ref(r, "MockTime", "proj.clients.tests.ClientTest", NULL, NULL, 0,
-                                   CBM_LANG_JAVA, false);
+                                   CBM_LANG_JAVA, NULL);
     ASSERT_STR_EQ(res.qualified_name, "proj.streams.support.MockTime");
     cbm_registry_resolve_cache_end();
+    cbm_registry_free(r);
+    PASS();
+}
+
+TEST(registry_test_caller_keeps_penalty_outside_its_scope) {
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add(r, "filter", "proj.django.db.models.query.QuerySet.filter", "Method", false);
+    cbm_registry_add(r, "filter", "proj.tests.custom_managers.models.BaseCustomManager.filter",
+                     "Method", true);
+    /* Another test app: the shared `proj.tests` root is not its scope. */
+    cbm_resolution_t res =
+        cbm_registry_resolve_ref(r, "books.filter", "proj.tests.admin_inlines.tests", NULL,
+                                 NULL, 0, CBM_LANG_PYTHON, "proj.tests.admin_inlines");
+    ASSERT_STR_EQ(res.qualified_name, "proj.django.db.models.query.QuerySet.filter");
+    /* The app's own tests bind its own manager. */
+    res = cbm_registry_resolve_ref(r, "books.filter", "proj.tests.custom_managers.tests",
+                                   NULL, NULL, 0, CBM_LANG_PYTHON, "proj.tests.custom_managers");
+    ASSERT_STR_EQ(res.qualified_name,
+                  "proj.tests.custom_managers.models.BaseCustomManager.filter");
+    cbm_registry_free(r);
+    PASS();
+}
+
+/* C++: an explicit namespace qualifier restricts the candidates when some
+ * candidate spells it, and `std::` binds no project candidate that does not
+ * (fmt: `std::move` -> test/mock-allocator.h allocator_ref.move,
+ * `fmt::format` -> a test file's formatter<copy_throwable>.format). */
+TEST(registry_cpp_namespace_qualifier_restricts_candidates) {
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add(r, "move", "proj.test.mock-allocator.allocator_ref.move", "Method", true);
+    cbm_registry_add(r, "format", "proj.include.fmt.format.format", "Function", false);
+    cbm_registry_add(r, "format", "proj.test.format-test.formatter.format", "Method", true);
+    const char *mod = "proj.test.format-test";
+    cbm_resolution_t res = cbm_registry_resolve_call_lang(r, "std::move", mod, NULL, NULL, 0,
+                                                          CBM_LANG_CPP);
+    ASSERT_NULL(res.qualified_name);
+    res = cbm_registry_resolve_call_lang(r, "fmt::format", mod, NULL, NULL, 0, CBM_LANG_CPP);
+    ASSERT_STR_EQ(res.qualified_name, "proj.include.fmt.format.format");
+    /* A qualifier no candidate spells (namespaces not mirrored by
+     * directories) restricts nothing. */
+    res = cbm_registry_resolve_call_lang(r, "detail::move", mod, NULL, NULL, 0, CBM_LANG_CPP);
+    ASSERT_STR_EQ(res.qualified_name, "proj.test.mock-allocator.allocator_ref.move");
+    /* Not a C++ call: unchanged. */
+    res = cbm_registry_resolve_call_lang(r, "std::move", mod, NULL, NULL, 0, CBM_LANG_RUST);
+    ASSERT_STR_EQ(res.qualified_name, "proj.test.mock-allocator.allocator_ref.move");
     cbm_registry_free(r);
     PASS();
 }
@@ -2773,6 +2823,8 @@ SUITE(registry) {
     RUN_TEST(registry_sole_test_candidate_still_resolves);
     RUN_TEST(registry_test_double_path_table);
     RUN_TEST(registry_test_caller_ranks_test_candidates_like_real_code);
+    RUN_TEST(registry_test_caller_keeps_penalty_outside_its_scope);
+    RUN_TEST(registry_cpp_namespace_qualifier_restricts_candidates);
     RUN_TEST(registry_label_of);
     RUN_TEST(registry_find_by_name);
     RUN_TEST(registry_no_duplicates);

@@ -2868,9 +2868,12 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                                 (lsp && !lsp_target && cbm_pipeline_lsp_external_receiver(lsp)));
         if ((!res.qualified_name || !res.qualified_name[0]) && !rust_external && !php_vendor_call) {
             /* Python LEGB fallback first (#1548; MUST match pass_calls.cpp). */
+            char tscope[CBM_SZ_1K];
             res = cbm_registry_resolve_call_scoped(
                 rc->registry, call->callee_name, module_qn, imp_keys, imp_vals, imp_count, lang,
-                call->enclosing_func_qn, cbm_pipeline_caller_is_test(source_node, rel, lang));
+                call->enclosing_func_qn,
+                cbm_pipeline_caller_test_scope(source_node, rc->project_name, rel, lang, tscope,
+                                               sizeof(tscope)));
         }
         atomic_fetch_add_explicit(&rc->time_ns_rc_resolve, extract_now_ns() - _rc_t0,
                                   memory_order_relaxed);
@@ -3176,13 +3179,15 @@ static void resolve_file_usages(resolve_ctx_t *rc, resolve_worker_state_t *ws,
         if (lang == CBM_LANG_PHP && cbm_pipeline_php_vendor_ref(result, usage->ref_name)) {
             continue;
         }
+        char tscope[CBM_SZ_1K];
         cbm_resolution_t res =
             (lang == CBM_LANG_SQL)
                 ? cbm_registry_resolve_lineage(rc->registry, usage->ref_name, module_qn, imp_keys,
                                                imp_vals, imp_count)
-                : cbm_registry_resolve_ref(rc->registry, usage->ref_name, module_qn, imp_keys,
-                                           imp_vals, imp_count, lang,
-                                           cbm_pipeline_caller_is_test(src, rel, lang));
+                : cbm_registry_resolve_ref(
+                      rc->registry, usage->ref_name, module_qn, imp_keys, imp_vals, imp_count, lang,
+                      cbm_pipeline_caller_test_scope(src, rc->project_name, rel, lang, tscope,
+                                                     sizeof(tscope)));
         if (!res.qualified_name || res.qualified_name[0] == '\0') {
             continue;
         }
@@ -3293,9 +3298,11 @@ static void resolve_file_rw(resolve_ctx_t *rc, resolve_worker_state_t *ws, CBMFi
             }
             continue;
         }
-        cbm_resolution_t res =
-            cbm_registry_resolve_ref(rc->registry, rw->var_name, module_qn, imp_keys, imp_vals,
-                                     imp_count, lang, cbm_pipeline_caller_is_test(src, rel, lang));
+        char tscope[CBM_SZ_1K];
+        cbm_resolution_t res = cbm_registry_resolve_ref(
+            rc->registry, rw->var_name, module_qn, imp_keys, imp_vals, imp_count, lang,
+            cbm_pipeline_caller_test_scope(src, rc->project_name, rel, lang, tscope,
+                                           sizeof(tscope)));
         if (!res.qualified_name || res.qualified_name[0] == '\0') {
             continue;
         }

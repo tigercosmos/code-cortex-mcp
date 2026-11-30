@@ -12686,13 +12686,20 @@ TEST(pipeline_unresolved_route_verb_call_is_no_self_call) {
     PASS();
 }
 
-/* Integration graph bisect, fork-side fix to group C (seq, incremental and
- * parallel through rank_probe): the C++ receiver gate takes a candidate
- * declared in the caller's include closure as evidence. leveldb's `s.ok()`
- * binds Status::ok in include/leveldb/status.h, which db_impl.cc reaches only
- * through include/leveldb/db.h; the gate's import test compared header File
- * QNs with member QNs and never matched (590 refusals, ~45% right). A file
- * whose closure holds no candidate is still refused. */
+/* Integration graph bisect, fork-side fixes to group C (seq, incremental and
+ * parallel through rank_probe).
+ *
+ * A: the C++ receiver gate takes a candidate declared in the caller's include
+ * closure as evidence. leveldb's `s.ok()` binds Status::ok in
+ * include/leveldb/status.h, which db_impl.cc reaches only through
+ * include/leveldb/db.h; the gate's import test compared header File QNs with
+ * member QNs and never matched (590 refusals, ~45% right). A file whose
+ * closure holds no candidate is still refused.
+ *
+ * B: a test caller waives the test penalty only inside its own test scope:
+ * tests/admin_inlines binds QuerySet.filter, not tests/custom_managers'
+ * BaseCustomManager.filter (django: ~95 test -> production edges moved), and
+ * a C++ `std::move` never binds a test helper's `move` (fmt: 67). */
 static const char INCL_STATUS_H[] = "include/kv/status.h";
 static const char INCL_BUILDER_H[] = "other/builder.h";
 static const char INCL_CALLER_PATH[] = "db/db_impl.cc";
@@ -12701,6 +12708,16 @@ static const char INCL_CALLER[] = "#include \"kv/db.h\"\n\nnamespace kv {\n"
                                   "  return s.ok();\n}\n}  // namespace kv\n";
 static const char INCL_LONELY_PATH[] = "db/lonely.cc";
 static const char INCL_LONELY[] = "bool Lonely(int s) { return s.ok(); }\n";
+static const char TSCOPE_CALLER_PATH[] = "tests/admin_inlines/tests.py";
+static const char TSCOPE_CALLER[] = "from .models import Book\n\n\n"
+                                    "def test_inline():\n    return Book.objects.filter(x=1)\n";
+static const char TSCOPE_QUERY[] = "django/db/models/query.py";
+static const char TSCOPE_MANAGER[] = "tests/custom_managers/models.py";
+static const char NS_CALLER_PATH[] = "test/format-test.cc";
+static const char NS_CALLER[] = "#include \"mock-allocator.h\"\n\n"
+                                "int run(int v) { int w = std::move(v); return w; }\n";
+static const char NS_MOCK[] = "test/mock-allocator.h";
+
 static void group_c_fix_fixture(const char *tmp) {
     write_temp_file(tmp, INCL_STATUS_H,
                     "#pragma once\nnamespace kv {\nclass Status {\n public:\n"
@@ -12714,6 +12731,16 @@ static void group_c_fix_fixture(const char *tmp) {
                     "  bool ok() const { return true; }\n};\n");
     write_temp_file(tmp, INCL_CALLER_PATH, INCL_CALLER);
     write_temp_file(tmp, INCL_LONELY_PATH, INCL_LONELY);
+    write_temp_file(tmp, TSCOPE_QUERY,
+                    "class QuerySet:\n    def filter(self, **kw):\n        return self\n");
+    write_temp_file(tmp, TSCOPE_MANAGER,
+                    "class BaseCustomManager:\n    def filter(self, **kw):\n        return self\n");
+    write_temp_file(tmp, "tests/admin_inlines/models.py", "class Book:\n    objects = None\n");
+    write_temp_file(tmp, TSCOPE_CALLER_PATH, TSCOPE_CALLER);
+    write_temp_file(tmp, NS_MOCK,
+                    "#pragma once\nstruct allocator_ref {\n"
+                    "  int move(int v) { return v; }\n};\n");
+    write_temp_file(tmp, NS_CALLER_PATH, NS_CALLER);
 }
 
 TEST(pipeline_group_c_bisect_fixes_full_incremental_parallel) {
@@ -12728,6 +12755,9 @@ TEST(pipeline_group_c_bisect_fixes_full_incremental_parallel) {
     } cases[] = {
         {"Recover", "ok", INCL_STATUS_H, INCL_BUILDER_H, INCL_CALLER_PATH, INCL_CALLER, 1},
         {"Lonely", "ok", INCL_STATUS_H, INCL_BUILDER_H, INCL_LONELY_PATH, INCL_LONELY, 0},
+        {"test_inline", "filter", TSCOPE_QUERY, TSCOPE_MANAGER, TSCOPE_CALLER_PATH,
+         TSCOPE_CALLER, 1},
+        {"run", "move", NS_MOCK, INCL_BUILDER_H, NS_CALLER_PATH, NS_CALLER, 0},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         char tmp[256];

@@ -766,9 +766,12 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
     cbm_resolution_t res = {0};
     if (!rust_external && !php_vendor_call) {
         /* Python LEGB fallback first (#1548; MUST match pass_parallel.cpp). */
+        char tscope[CBM_SZ_1K];
         res = cbm_registry_resolve_call_scoped(
             ctx->registry, call->callee_name, module_qn, imp_keys, imp_vals, imp_count, lang,
-            call->enclosing_func_qn, cbm_pipeline_caller_is_test(source_node, rel, lang));
+            call->enclosing_func_qn,
+            cbm_pipeline_caller_test_scope(source_node, ctx->project_name, rel, lang, tscope,
+                                           sizeof(tscope)));
     }
     if (!res.qualified_name || res.qualified_name[0] == '\0') {
         /* Resolution is empty when the callee belongs to an EXTERNAL client
