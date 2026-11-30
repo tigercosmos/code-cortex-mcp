@@ -780,14 +780,17 @@ static const char *pxc_go_mask_type_params(CBMArena *arena, const char *text, co
         }
         const char *s = type;
         for (;;) {
-            if (s < end && *s == '*')
-                s++;
-            else if (end - s >= 2 && s[0] == '[' && s[1] == ']')
-                s += 2;
-            else if (end - s >= 3 && strncmp(s, "...", 3) == 0)
-                s += 3;
-            else
+            size_t rem = s < end ? (size_t)(end - s) : 0;
+            size_t skip = 0;
+            if (rem >= 1 && s[0] == '*')
+                skip = 1;
+            else if (rem >= 2 && memcmp(s, "[]", 2) == 0)
+                skip = 2;
+            else if (rem >= 3 && memcmp(s, "...", 3) == 0)
+                skip = 3;
+            if (skip == 0)
                 break;
+            s += skip;
         }
         bool param = s < end && pxc_go_is_type_param(params, s, (size_t)(end - s));
         size_t head = (size_t)((param ? s : end) - p);
