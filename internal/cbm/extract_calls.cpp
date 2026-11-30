@@ -6,6 +6,7 @@
 #include "foundation/constants.h"
 #include "extract_node_stack.h"
 #include "service_patterns.h" // cbm_service_pattern_route_method (Go group prefixes)
+#include "lsp/lsp_work.h"     // CBM_SYNTAX_WORK (seam builds only)
 #include "tree_sitter/api.h"  // TSNode, ts_node_*
 #include <stdint.h>           // uint32_t
 #include <stdio.h>
@@ -1902,19 +1903,248 @@ static bool go_is_function_boundary(const char *k) {
            strcmp(k, "func_literal") == 0 || strcmp(k, "source_file") == 0;
 }
 
+/* Upstream 0a61c594's sibling d5ff4229: a function of route registrations asks
+ * what each receiver is bound to, and a walk back over every earlier statement
+ * per question made a block of n routes quadratic. One block's bindings are
+ * read once instead: every name each statement binds, sorted by name and then
+ * source order, in the extraction scratch arena. A statement that names a
+ * variable but gives it no value has no row, as go_stmt_binding has no answer.
+ * When memory runs out the walk below answers, exactly as before. */
+struct GoBinding {
+    const char *name;
+    uint32_t statement_start;
+    uint32_t order;
+    TSNode value;
+};
+
+struct GoBlockBindings {
+    const void *block;
+    GoBinding *rows;
+    size_t count, capacity;
+};
+
+struct GoBindingsTable {
+    const void *root; /* the tree the slots' node ids belong to */
+    GoBlockBindings **slots;
+    size_t capacity, used;
+    bool failed; /* memory ran out once: every later question walks */
+};
+
+static bool go_binding_add(CBMArena *a, GoBlockBindings *block, TSNode statement, const char *name,
+                           const char *source) {
+    TSNode value = go_stmt_binding(a, statement, name, source);
+    if (ts_node_is_null(value)) {
+        return true;
+    }
+    if (block->count == block->capacity) {
+        size_t capacity = block->capacity ? block->capacity * 2 : 16;
+        auto *rows = (GoBinding *)cbm_arena_alloc(a, capacity * sizeof(GoBinding));
+        if (!rows) {
+            return false;
+        }
+        if (block->count) {
+            memcpy(rows, block->rows, block->count * sizeof(GoBinding));
+        }
+        block->rows = rows;
+        block->capacity = capacity;
+    }
+    GoBinding row;
+    row.name = name;
+    row.statement_start = ts_node_start_byte(statement);
+    row.order = (uint32_t)block->count;
+    row.value = value;
+    block->rows[block->count++] = row;
+    return true;
+}
+
+/* Every name a `var` statement declares, through its specs and their lists. */
+static bool go_var_names_add(CBMArena *a, GoBlockBindings *block, TSNode statement, TSNode list,
+                             const char *source) { // NOLINT(misc-no-recursion)
+    uint32_t count = ts_node_named_child_count(list);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode child = ts_node_named_child(list, i);
+        const char *kind = ts_node_type(child);
+        if (strcmp(kind, "var_spec") == 0) {
+            uint32_t parts = ts_node_named_child_count(child);
+            for (uint32_t p = 0; p < parts; p++) {
+                TSNode part = ts_node_named_child(child, p);
+                const char *name = strcmp(ts_node_type(part), "identifier") == 0
+                                       ? cbm_node_text(a, part, source)
+                                       : NULL;
+                if (name && !go_binding_add(a, block, statement, name, source)) {
+                    return false;
+                }
+            }
+        } else if (strcmp(kind, "var_spec_list") == 0 &&
+                   !go_var_names_add(a, block, statement, child, source)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool go_statement_names_add(CBMArena *a, GoBlockBindings *block, TSNode statement,
+                                   const char *source) {
+    const char *kind = ts_node_type(statement);
+    if (strcmp(kind, "var_declaration") == 0 || strcmp(kind, "var_spec_list") == 0) {
+        return go_var_names_add(a, block, statement, statement, source);
+    }
+    if (strcmp(kind, "short_var_declaration") != 0 && strcmp(kind, "assignment_statement") != 0) {
+        return true;
+    }
+    TSNode left = ts_node_child_by_field_name(statement, TS_FIELD("left"));
+    uint32_t count = ts_node_is_null(left) ? 0 : ts_node_named_child_count(left);
+    for (uint32_t i = 0; i < count; i++) {
+        const char *name = cbm_node_text(a, ts_node_named_child(left, i), source);
+        if (name && !go_binding_add(a, block, statement, name, source)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static GoBlockBindings *go_block_bindings_build(CBMArena *a, TSNode node, const char *source) {
+    auto *block = (GoBlockBindings *)cbm_arena_alloc(a, sizeof(GoBlockBindings));
+    if (!block) {
+        return NULL;
+    }
+    *block = GoBlockBindings{node.id, NULL, 0, 0};
+    bool ok = true;
+    TSTreeCursor cursor = ts_tree_cursor_new(node);
+    if (ts_tree_cursor_goto_first_child(&cursor)) {
+        do {
+            TSNode statement = ts_tree_cursor_current_node(&cursor);
+            CBM_SYNTAX_WORK(1);
+            ok =
+                !ts_node_is_named(statement) || go_statement_names_add(a, block, statement, source);
+        } while (ok && ts_tree_cursor_goto_next_sibling(&cursor));
+    }
+    ts_tree_cursor_delete(&cursor);
+    if (!ok) {
+        return NULL;
+    }
+    /* Stable by construction: ties on the name fall back to the row order. */
+    std::sort(block->rows, block->rows + block->count, [](const GoBinding &l, const GoBinding &r) {
+        int order = strcmp(l.name, r.name);
+        return order != 0 ? order < 0 : l.order < r.order;
+    });
+    return block;
+}
+
+static size_t go_block_hash(const void *id, size_t capacity) {
+    uint64_t value = (uint64_t)(uintptr_t)id >> 3;
+    value *= UINT64_C(0x9E3779B97F4A7C15);
+    return (size_t)(value ^ (value >> 29)) & (capacity - 1);
+}
+
+/* This block's bindings, read the first time anything in it asks; NULL when
+ * memory ran out (the caller walks instead). */
+static GoBlockBindings *go_block_bindings_of(CBMExtractCtx *ctx, TSNode node) {
+    enum { GO_BLOCKS_FIRST = 16 };
+    CBMArena *a = ctx->scratch ? ctx->scratch : ctx->arena;
+    auto *table = (GoBindingsTable *)ctx->go_block_bindings;
+    if (table && (table->failed || table->root != ctx->root.id)) {
+        return NULL;
+    }
+    if (!table) {
+        table = (GoBindingsTable *)cbm_arena_alloc(a, sizeof(GoBindingsTable));
+        auto **slots = table ? (GoBlockBindings **)cbm_arena_alloc(a, GO_BLOCKS_FIRST *
+                                                                          sizeof(GoBlockBindings *))
+                             : NULL;
+        if (!slots) {
+            return NULL;
+        }
+        memset(slots, 0, GO_BLOCKS_FIRST * sizeof(GoBlockBindings *));
+        *table = GoBindingsTable{ctx->root.id, slots, GO_BLOCKS_FIRST, 0, false};
+        ctx->go_block_bindings = table;
+    }
+    size_t at = go_block_hash(node.id, table->capacity);
+    while (table->slots[at]) {
+        if (table->slots[at]->block == node.id) {
+            return table->slots[at];
+        }
+        at = (at + 1) & (table->capacity - 1);
+    }
+    if (table->used * 2 + 2 > table->capacity) {
+        size_t capacity = table->capacity * 2;
+        auto **slots = (GoBlockBindings **)cbm_arena_alloc(a, capacity * sizeof(GoBlockBindings *));
+        if (!slots) {
+            table->failed = true;
+            return NULL;
+        }
+        memset(slots, 0, capacity * sizeof(GoBlockBindings *));
+        for (size_t i = 0; i < table->capacity; i++) {
+            if (table->slots[i]) {
+                size_t place = go_block_hash(table->slots[i]->block, capacity);
+                while (slots[place]) {
+                    place = (place + 1) & (capacity - 1);
+                }
+                slots[place] = table->slots[i];
+            }
+        }
+        table->slots = slots;
+        table->capacity = capacity;
+        at = go_block_hash(node.id, capacity);
+        while (table->slots[at]) {
+            at = (at + 1) & (capacity - 1);
+        }
+    }
+    GoBlockBindings *block = go_block_bindings_build(a, node, ctx->source);
+    if (!block) {
+        table->failed = true;
+        return NULL;
+    }
+    table->slots[at] = block;
+    table->used++;
+    return block;
+}
+
+/* The binding of `name` by the last statement in this block that starts before `before`. */
+static TSNode go_block_binding(const GoBlockBindings *block, const char *name, uint32_t before) {
+    size_t low = 0, high = block->count;
+    while (low < high) {
+        CBM_SYNTAX_WORK(1);
+        size_t middle = low + (high - low) / 2;
+        const GoBinding *row = &block->rows[middle];
+        int order = strcmp(row->name, name);
+        if (order < 0 || (order == 0 && row->statement_start < before)) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    if (low == 0 || strcmp(block->rows[low - 1].name, name) != 0) {
+        TSNode none = {};
+        return none;
+    }
+    return block->rows[low - 1].value;
+}
+
 /* Latest binding of `name` among the statements preceding `use` in its
- * enclosing blocks, innermost block first; a null node when none. */
-static TSNode go_find_binding(CBMArena *a, TSNode use, const char *name, const char *source) {
+ * enclosing blocks, innermost block first; a null node when none. A block
+ * whose bindings could not be read is walked statement by statement. */
+static TSNode go_find_binding(CBMExtractCtx *ctx, TSNode use, const char *name) {
+    CBMArena *a = ctx->arena;
+    const char *source = ctx->source;
     TSNode child = use;
     TSNode cur = ts_node_parent(use);
     while (!ts_node_is_null(cur) && !go_is_function_boundary(ts_node_type(cur))) {
         const char *k = ts_node_type(cur);
         if (strcmp(k, "block") == 0 || strcmp(k, "statement_list") == 0) {
-            for (TSNode s = ts_node_prev_named_sibling(child); !ts_node_is_null(s);
-                 s = ts_node_prev_named_sibling(s)) {
-                TSNode v = go_stmt_binding(a, s, name, source);
+            const GoBlockBindings *block = go_block_bindings_of(ctx, cur);
+            if (block) {
+                TSNode v = go_block_binding(block, name, ts_node_start_byte(child));
                 if (!ts_node_is_null(v)) {
                     return v;
+                }
+            } else {
+                for (TSNode s = ts_node_prev_named_sibling(child); !ts_node_is_null(s);
+                     s = ts_node_prev_named_sibling(s)) {
+                    CBM_SYNTAX_WORK(1);
+                    TSNode v = go_stmt_binding(a, s, name, source);
+                    if (!ts_node_is_null(v)) {
+                        return v;
+                    }
                 }
             }
         }
@@ -1925,7 +2155,9 @@ static TSNode go_find_binding(CBMArena *a, TSNode use, const char *name, const c
     return none;
 }
 
-static const char *go_group_prefix_for_call(CBMArena *a, TSNode call, const char *source) {
+static const char *go_group_prefix_for_call(CBMExtractCtx *ctx, TSNode call) {
+    CBMArena *a = ctx->arena;
+    const char *source = ctx->source;
     TSNode fn = ts_node_child_by_field_name(call, TS_FIELD("function"));
     if (ts_node_is_null(fn) || strcmp(ts_node_type(fn), "selector_expression") != 0) {
         return NULL;
@@ -1945,7 +2177,7 @@ static const char *go_group_prefix_for_call(CBMArena *a, TSNode call, const char
         if (strcmp(k, "identifier") == 0) {
             const char *name = cbm_node_text(a, recv, source);
             TSNode none = {};
-            recv = name ? go_find_binding(a, recv, name, source) : none;
+            recv = name ? go_find_binding(ctx, recv, name) : none;
             continue; /* unbound (parameter, package var): root reached */
         }
         TSNode inner = {};
@@ -1974,7 +2206,7 @@ static const char *route_path_with_group_prefix(CBMExtractCtx *ctx, TSNode node,
         cbm_service_pattern_route_method(callee_name) == NULL) {
         return path;
     }
-    const char *gp = go_group_prefix_for_call(ctx->arena, node, ctx->source);
+    const char *gp = go_group_prefix_for_call(ctx, node);
     return (gp && gp[0]) ? route_path_with_prefix(ctx->arena, gp, path) : path;
 }
 

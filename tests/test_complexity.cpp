@@ -1,7 +1,7 @@
 /*
  * test_complexity.cpp — growth guards for extraction and LSP work.
  *
- * Ported from upstream tests/test_complexity.c.
+ * Ported from upstream tests/test_complexity.c (0a61c594, d5ff4229, 835c806d).
  * Each test extracts one generated file at a size and at twice that size and
  * compares counted work (lsp/lsp_work.h), never time: work that grows linearly
  * shows about 2x, a scan per row about 4x. Seam builds only: product builds
@@ -91,10 +91,47 @@ TEST(complexity_doc_lookup_keeps_a_wide_root_cached) {
     PASS();
 }
 
+/* ── Upstream d5ff4229: Go route bindings ───────────────────────────────
+ * For every route call the receiver's binding was found by walking back over
+ * all earlier statements in the block. A block's bindings are now read once;
+ * each question is a binary search. A receiver that is a parameter (no
+ * binding at all), a local bound once, and a group bound per route. */
+static const char *cx_line_go_route(char *out, size_t cap, int i) {
+    snprintf(out, cap, "  r.GET(\"/p%d\", h)\n", i);
+    return out;
+}
+static const char *cx_line_go_group(char *out, size_t cap, int i) {
+    snprintf(out, cap, "  g%d := r.Group(\"/g%d\")\n  g%d.GET(\"/x\", h)\n", i, i, i);
+    return out;
+}
+TEST(complexity_go_route_bindings_are_near_linear) {
+    static const char head_param[] = "package main\nimport \"github.com/gin-gonic/gin\"\n"
+                                     "func h(c *gin.Context) {}\n"
+                                     "func routes(r *gin.Engine) {\n";
+    static const char head_local[] = "package main\nimport \"github.com/gin-gonic/gin\"\n"
+                                     "func h(c *gin.Context) {}\n"
+                                     "func main() {\n  r := gin.Default()\n";
+    uint64_t param_base = 0, local_base = 0, group_base = 0;
+    double param_ratio =
+        cx_extract_ratio(CBM_LANG_GO, "param.go", head_param, cx_line_go_route, "}\n", &param_base);
+    double local_ratio =
+        cx_extract_ratio(CBM_LANG_GO, "local.go", head_local, cx_line_go_route, "}\n", &local_base);
+    double group_ratio =
+        cx_extract_ratio(CBM_LANG_GO, "group.go", head_local, cx_line_go_group, "}\n", &group_base);
+    ASSERT_GTE(param_base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_GTE(local_base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_GTE(group_base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(param_ratio >= CX_RATIO_LO && param_ratio <= CX_RATIO_HI);
+    ASSERT_TRUE(local_ratio >= CX_RATIO_LO && local_ratio <= CX_RATIO_HI);
+    ASSERT_TRUE(group_ratio >= CX_RATIO_LO && group_ratio <= CX_RATIO_HI);
+    PASS();
+}
+
 #endif /* CBM_ENABLE_TEST_SEAMS */
 
 SUITE(complexity) {
 #ifdef CBM_ENABLE_TEST_SEAMS
     RUN_TEST(complexity_doc_lookup_keeps_a_wide_root_cached);
+    RUN_TEST(complexity_go_route_bindings_are_near_linear);
 #endif
 }

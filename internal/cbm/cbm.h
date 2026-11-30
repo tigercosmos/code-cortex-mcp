@@ -811,6 +811,9 @@ typedef struct {
     /* The preprocessed second view only: the raw view's test definitions and
      * the line map (cbm_test_span_owner_qn). NULL in every raw view. */
     const CBMTestSpanMap *pp_test_spans;
+    /* Go: what each block's statements bind (extract_calls.cpp), NULL until a
+     * route call asks; allocated in `scratch`. */
+    void *go_block_bindings;
 } CBMExtractCtx;
 
 // --- Public API ---
