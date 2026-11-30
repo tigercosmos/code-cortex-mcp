@@ -718,8 +718,16 @@ TEST(lrp_rust_s6_trait_method) {
                    "    fn show(&self) -> String { self.name.clone() }\n}\n"},
         {"main.rs", "mod dog;\n\nfn run(d: &dog::Dog) -> String {\n    d.show()\n}\n"}};
     /* RED: d.show() on &Dog requires knowing Dog implements Display and that
-     * show() maps to Dog's impl — needs lsp_cross + trait resolution. */
-    ASSERT_TRUE(lrp_assert_calls(f, 3, 1, "rust/S6/trait_method", 0));
+     * show() maps to Dog's impl — needs lsp_cross + trait resolution.
+     * Fork: this fork's Rust LSP does not type `d` here, and the probe's one
+     * CALLS edge was a suffix_match name guess onto the trait declaration
+     * Display.show. Rust suffix_match picks pass the receiver gate (upstream
+     * 0c1b4567 / ff1fa7d5) only on evidence -- an import reaching the
+     * candidate, the caller's own module, a receiver naming its owner -- and
+     * `mod dog;` with a receiver named `d` gives none, so the guess is refused
+     * and the probe is RED in fact. It asserts that state: when the Rust LSP
+     * binds the call, this flips and the probe should be promoted to GREEN. */
+    ASSERT_FALSE(lrp_assert_calls(f, 3, 1, "rust/S6/trait_method", 0));
     PASS();
 }
 
