@@ -2065,9 +2065,15 @@ static void cs_process_type_decl(CSLSPContext *ctx, TSNode node) {
 
 static void cs_collect_imports(CSLSPContext *ctx, TSNode root) {
     /* Walk the entire tree once at top — using directives can appear at file
-     * scope or inside namespace blocks. */
-    TSNode stack[256];
+     * scope or inside namespace blocks. The pending set starts inline and
+     * doubles on the file's arena: a fixed stack silently skipped every child
+     * it had no room for, so a wide file (300 namespace blocks) lost the
+     * usings in its last subtrees. */
+    enum { CS_IMPORT_WALK_INLINE = 256 };
+    TSNode held[CS_IMPORT_WALK_INLINE];
+    TSNode *stack = held;
     int top = 0;
+    int capacity = CS_IMPORT_WALK_INLINE;
     stack[top++] = root;
     while (top > 0) {
         TSNode n = stack[--top];
@@ -2150,7 +2156,7 @@ static void cs_collect_imports(CSLSPContext *ctx, TSNode root) {
          * (using directives can't appear there), but namespace bodies may
          * contain more usings. */
         uint32_t cnc = ts_node_child_count(n);
-        for (uint32_t i = 0; i < cnc && top < 256; i++) {
+        for (uint32_t i = 0; i < cnc; i++) {
             TSNode c = ts_node_child(n, i);
             if (ts_node_is_null(c)) continue;
             const char *ck = ts_node_type(c);
@@ -2158,6 +2164,15 @@ static void cs_collect_imports(CSLSPContext *ctx, TSNode root) {
                 strcmp(ck, "constructor_declaration") == 0 ||
                 strcmp(ck, "block") == 0) {
                 continue;
+            }
+            if (top == capacity) {
+                auto *grown = static_cast<TSNode *>(
+                    cbm_arena_alloc(ctx->arena, (size_t)capacity * 2 * sizeof(TSNode)));
+                if (!grown)
+                    return; /* arena OOM: keep the usings found so far */
+                memcpy(grown, stack, (size_t)top * sizeof(TSNode));
+                stack = grown;
+                capacity *= 2;
             }
             stack[top++] = c;
         }
