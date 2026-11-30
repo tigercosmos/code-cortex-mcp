@@ -9,6 +9,7 @@
 #include "foundation/str_util.h"   // cbm_str_ends_with
 #include "foundation/hash_table.h" // drop_c_typedefs_shadowed_by_tags
 #include "extract_node_stack.h"
+#include "lsp/lsp_work.h" // CBM_SYNTAX_WORK (seam builds only)
 #include "simhash/minhash.h"
 #include "semantic/ast_profile.h"
 #include "tree_sitter/api.h" // TSNode, ts_node_*
@@ -1749,6 +1750,7 @@ static bool doc_memo_fill(CBMArena *a, doc_memo_ent_t *e, TSNode parent) {
         } while (k < n && ts_tree_cursor_goto_next_sibling(&cur));
     }
     ts_tree_cursor_delete(&cur);
+    CBM_SYNTAX_WORK(k);
     e->node = parent;
     e->n = k;
     e->used = true;
@@ -1854,6 +1856,10 @@ static TSNode doc_parent(CBMExtractCtx *ctx, TSNode node) {
     const doc_memo_ent_t *e = doc_memo_ancestor((const doc_memo_t *)ctx->doc_memo, node);
     if (!e) {
         e = doc_memo_get(ctx, ctx->root);
+    } else {
+        /* Use keeps it cached: a wide root evicted by its children's narrow
+         * lists is listed again every few definitions (upstream 0a61c594). */
+        ((doc_memo_ent_t *)e)->stamp = ++((doc_memo_t *)ctx->doc_memo)->clock;
     }
     while (e) {
         int k = doc_memo_containing(e, node);

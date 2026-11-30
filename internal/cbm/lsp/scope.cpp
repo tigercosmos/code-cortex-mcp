@@ -12,6 +12,12 @@ uint64_t cbm_lsp_work_take(void) {
     cbm_lsp_work_steps = 0;
     return v;
 }
+thread_local uint64_t cbm_syntax_work_steps = 0;
+uint64_t cbm_syntax_work_take(void) {
+    uint64_t v = cbm_syntax_work_steps;
+    cbm_syntax_work_steps = 0;
+    return v;
+}
 #endif
 
 enum {
