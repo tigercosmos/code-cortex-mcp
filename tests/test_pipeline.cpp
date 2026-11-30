@@ -18784,6 +18784,70 @@ static int check_crlf_splice_edges(cbm_store_t *s, const char *project, bool par
     return 0;
 }
 
+/* The def walk does not qualify by C++ namespace: a method of `namespace fmt {
+ * struct S }` in module m is m.S.f, a free function in `namespace demo::inner`
+ * is m.f. The C/C++ engine named the same callers m.fmt.S.f and
+ * m.demo.inner.f, and the enclosing class m.fmt.S is no registered type: the
+ * implicit-this lookup missed, the caller QN missed the exact join with the
+ * text call, and every such call fell back to a name guess (fmt:
+ * text_style::operator!= -> operator==, get_emphasis -> has_emphasis bound to
+ * another class's has_emphasis). Sequential and parallel resolver. */
+static void write_cpp_namespace_caller_fixture(const char *tmp) {
+    write_temp_file(tmp, "lib/shapes.h",
+                    "namespace fmt {\n"
+                    "struct S {\n"
+                    "  bool eq(S r) const { return true; }\n"
+                    "  bool ne(S r) const { return !eq(r); }\n"
+                    "  bool has() const { return true; }\n"
+                    "  bool ge() const { return has(); }\n"
+                    "};\n"
+                    "}\n"
+                    "struct T { bool has() const { return false; } };\n");
+    write_temp_file(tmp, "lib/run.cc",
+                    "namespace demo {\n"
+                    "namespace inner {\n"
+                    "static int helper(int v) { return v + 1; }\n"
+                    "int run(int v) { return helper(v); }\n"
+                    "}\n"
+                    "}\n");
+}
+
+static int check_cpp_namespace_caller_edges(cbm_store_t *s, const char *project, bool parallel) {
+    static const struct {
+        const char *caller;
+        const char *callee;
+        const char *props;
+        int want;
+    } rows[] = {
+        {".lib.shapes.S.ge", ".lib.shapes.S.has", "\"strategy\":\"lsp_", 1},
+        {".lib.shapes.S.ne", ".lib.shapes.S.eq", "\"strategy\":\"lsp_", 1},
+        {".lib.run.run", ".lib.run.helper", "\"strategy\":\"lsp_", 1},
+        {".lib.shapes.S.ge", ".lib.shapes.T.has", NULL, 0},
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        int got =
+            gt_edges_between(s, project, "CALLS", rows[i].caller, rows[i].callee, rows[i].props);
+        if (got != rows[i].want) {
+            printf("  [%s] %s -> %s%s: %d, want %d\n", parallel ? "parallel" : "sequential",
+                   rows[i].caller, rows[i].callee, rows[i].props ? " (lsp_)" : "", got,
+                   rows[i].want);
+            bad++;
+        }
+    }
+    return bad; /* RED before: unique_name / suffix_match / same_module guesses */
+}
+
+TEST(pipeline_cpp_namespace_callers_join_the_engine) {
+    ASSERT_EQ(gt_run_fixture("/tmp/cbm_cpp_ns_caller_XXXXXX", write_cpp_namespace_caller_fixture,
+                             false, check_cpp_namespace_caller_edges),
+              0);
+    ASSERT_EQ(gt_run_fixture("/tmp/cbm_cpp_ns_callerp_XXXXXX", write_cpp_namespace_caller_fixture,
+                             true, check_cpp_namespace_caller_edges),
+              0);
+    PASS();
+}
+
 TEST(pipeline_cpp_crlf_string_splice_both_drivers_issue1546) {
     int verdicts[2][2] = {{-1, -1}, {-1, -1}};
     for (int crlf = 0; crlf < 2; crlf++) {
@@ -20793,6 +20857,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_cpp_gtest_view_guard_local_class_method);
     RUN_TEST(pipeline_cpp_gtest_view_guard_helper_on_test_line);
     RUN_TEST(pipeline_cpp_gtest_view_guard_shared_line_macro_head);
+    RUN_TEST(pipeline_cpp_namespace_callers_join_the_engine);
     RUN_TEST(pipeline_cpp_crlf_string_splice_both_drivers_issue1546);
     RUN_TEST(pipeline_c_include_lookup_uses_repo_root);
     RUN_TEST(pipeline_c_include_error_keeps_expansion_without_includes);

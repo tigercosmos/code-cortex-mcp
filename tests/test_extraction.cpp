@@ -3356,17 +3356,7 @@ TEST(cpp_gtest_body_caller_is_test_node) {
         int calls = 0;
         int lsp = 0;
         int refs = 0;
-        int ignored = 0;
         gtest_rows(r, "helper_sum", "kLimit", def->qualified_name, &calls, &lsp, &refs);
-        /* FORK: the def walk does not qualify a free function by its namespace
-         * (t.widget_test.f), the engine does (t.widget_test.demo.f), for every
-         * function alike; the engine row of the namespaced test follows that
-         * rule, under the test's name. */
-        if (strcmp(gtest_caller_names[i], "TEST_NsSuite_Inside") == 0) {
-            char ns_qn[256];
-            snprintf(ns_qn, sizeof(ns_qn), "%s.demo.%s", r->module_qn, gtest_caller_names[i]);
-            gtest_rows(r, "helper_sum", "kLimit", ns_qn, &ignored, &lsp, &ignored);
-        }
         if (calls != 1 || refs != 1 || lsp != 1) {
             printf("  %s: calls %d, references %d, engine %d\n", def->qualified_name, calls, refs,
                    lsp);

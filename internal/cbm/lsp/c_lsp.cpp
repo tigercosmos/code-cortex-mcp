@@ -4839,7 +4839,14 @@ static void c_process_function(CLSPContext* ctx, TSNode func_node) {
              * so non-namespaced free functions are unchanged. */
             const char* scope = ctx->current_namespace ? ctx->current_namespace : ctx->module_qn;
             if (scope) {
-                func_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", scope, func_qn);
+                const char* scoped = cbm_arena_sprintf(ctx->arena, "%s.%s", scope, func_qn);
+                /* FORK: the def walk does not qualify by C++ namespace (m.f,
+                 * not m.ns.f; see c_process_class). The namespace-qualified
+                 * name stands only when the registry knows it. */
+                if (ctx->current_namespace && ctx->module_qn &&
+                    !cbm_registry_lookup_func(ctx->registry, scoped))
+                    scoped = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, func_qn);
+                func_qn = scoped;
             }
         }
         // Changing the receiver identity must not change the caller graph node.
@@ -5154,7 +5161,16 @@ static void c_process_class(CLSPContext* ctx, TSNode class_node) {
         if (class_name) {
             const char* class_qn;
             if (ctx->current_namespace) {
+                /* The def walk does not qualify by C++ namespace: a class in
+                 * `namespace fmt` of module m is m.S, and so are its methods
+                 * (m.S.f). The registry is built from those defs, so the
+                 * namespace-qualified m.fmt.S names no type, misses every
+                 * implicit-this lookup, and makes each method's caller QN
+                 * miss the exact join with the text call. Use the
+                 * namespace-qualified QN only when it is a registered type. */
                 class_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->current_namespace, class_name);
+                if (ctx->module_qn && !cbm_registry_lookup_type(ctx->registry, class_qn))
+                    class_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, class_name);
             } else if (ctx->module_qn) {
                 class_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, class_name);
             } else {
