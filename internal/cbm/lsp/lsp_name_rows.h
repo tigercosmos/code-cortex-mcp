@@ -72,7 +72,8 @@ static inline bool cbm_name_rows_add(CBMArena *arena, CBMNameRows *rows, const v
     if (!arena)
         return false;
     if (row >= rows->next_capacity) {
-        int capacity = rows->next_capacity ? rows->next_capacity * 2 : CBM_NAME_ROWS_FIRST_SLOTS;
+        int capacity =
+            rows->next_capacity ? rows->next_capacity * 2 : (int)CBM_NAME_ROWS_FIRST_SLOTS;
         while (capacity <= row)
             capacity *= 2;
         int *next = (int *)cbm_arena_alloc(arena, (size_t)capacity * sizeof(*next));
@@ -84,7 +85,8 @@ static inline bool cbm_name_rows_add(CBMArena *arena, CBMNameRows *rows, const v
         rows->next_capacity = capacity;
     }
     if (rows->used * 2 >= rows->capacity) {
-        uint32_t capacity = rows->capacity ? rows->capacity * 2 : CBM_NAME_ROWS_FIRST_SLOTS;
+        uint32_t capacity =
+            rows->capacity ? rows->capacity * 2 : (uint32_t)CBM_NAME_ROWS_FIRST_SLOTS;
         CBMNameRowSlot *slots =
             (CBMNameRowSlot *)cbm_arena_alloc(arena, (size_t)capacity * sizeof(*slots));
         if (!slots)
