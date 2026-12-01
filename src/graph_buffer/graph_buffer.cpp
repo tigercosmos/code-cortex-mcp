@@ -1410,24 +1410,28 @@ void cbm_gbuf_mem_stats(const cbm_gbuf_t *gb, cbm_gbuf_mem_t *out) {
  * primary key (unique among live nodes), so the remaining fields only break
  * ties between a live node and a stale same-QN entry left in the array by a
  * delete. */
+/* strcmp with NULL read as "". */
+static int gb_strcmp_nullable(const char *a, const char *b) {
+    return strcmp(a ? a : "", b ? b : "");
+}
+
 static int node_canon_cmp(const cbm_gbuf_node_t *a, const cbm_gbuf_node_t *b) {
-    int c = strcmp(a->qualified_name ? a->qualified_name : "",
-                   b->qualified_name ? b->qualified_name : "");
-    if (c != 0) {
-        return c;
+    int by_qn = gb_strcmp_nullable(a->qualified_name, b->qualified_name);
+    if (by_qn != 0) {
+        return by_qn;
     }
-    c = strcmp(a->file_path ? a->file_path : "", b->file_path ? b->file_path : "");
-    if (c != 0) {
-        return c;
+    int by_file = gb_strcmp_nullable(a->file_path, b->file_path);
+    if (by_file != 0) {
+        return by_file;
     }
     if (a->start_line != b->start_line) {
         return a->start_line < b->start_line ? -1 : 1;
     }
-    c = strcmp(a->label ? a->label : "", b->label ? b->label : "");
-    if (c != 0) {
-        return c;
+    int by_label = gb_strcmp_nullable(a->label, b->label);
+    if (by_label != 0) {
+        return by_label;
     }
-    return strcmp(a->name ? a->name : "", b->name ? b->name : "");
+    return gb_strcmp_nullable(a->name, b->name);
 }
 
 /* Node rank table: temp node id → position in the canonically sorted node
