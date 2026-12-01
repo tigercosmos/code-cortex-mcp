@@ -18863,7 +18863,16 @@ static void write_crlf_text(const char *tmp, const char *name, const char *lf_te
         }
         text.push_back(*p);
     }
-    write_temp_file(tmp, name, text.c_str());
+    /* Binary mode: a text-mode write on Windows turns every LF into CR LF, so
+     * the CRLF fixture would reach the indexer as CR CR LF (no splice at all)
+     * and the LF control as CRLF. */
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%s", tmp, name);
+    FILE *f = fopen(path, "wb");
+    if (f) {
+        fwrite(text.data(), 1, text.size(), f);
+        fclose(f);
+    }
 }
 
 static void write_crlf_splice_fixture(const char *tmp) {
