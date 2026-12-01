@@ -86,7 +86,16 @@ CMAKE_ARGS=(-DCBM_SANITIZE=OFF -DCBM_WERROR=OFF -DCMAKE_BUILD_TYPE=None
 [[ -n "${CXX:-}" ]] && CMAKE_ARGS+=(-DCMAKE_CXX_COMPILER="$CXX")
 # Windows (msys2): use Unix Makefiles + the msys2 clang toolchain, not the
 # default Visual Studio/MSVC generator (which rejects the GCC-style flags).
-[[ "$OS" == "windows" ]] && CMAKE_ARGS+=(-G "Unix Makefiles")
+if [[ "$OS" == "windows" ]]; then
+    CMAKE_ARGS+=(-G "Unix Makefiles")
+    # Pin MSYS2's own make. CMake picks a `gmake` on PATH before `make`, and
+    # with path-type: inherit the windows-2025 runner image (20261123) puts a
+    # MinGW-built gmake there; its sub-makes reject the empty --sync-mutex
+    # they are handed, so the build stops before compiling anything.
+    if [[ -x /usr/bin/make.exe ]]; then
+        CMAKE_ARGS+=(-DCMAKE_MAKE_PROGRAM="$(cygpath -m /usr/bin/make.exe)")
+    fi
+fi
 [[ -n "$VERSION" ]] && CMAKE_ARGS+=(-DCBM_VERSION="${VERSION#v}")
 for a in "${EXTRA_MAKE_ARGS[@]+"${EXTRA_MAKE_ARGS[@]}"}"; do
     case "$a" in
