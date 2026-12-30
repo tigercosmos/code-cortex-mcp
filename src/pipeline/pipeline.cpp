@@ -178,8 +178,11 @@ struct cbm_pipeline {
     bool db_committed;
     /* The database under this project's name was indexed from another
      * directory (a derived-name collision): this checkout has no index, so
-     * the run rebuilds in full and carries nothing over from it. */
+     * the run rebuilds in full and carries nothing over from it -- except the
+     * ADR when it is another checkout of the same repository
+     * (foreign_same_repo), as worktrees that share one project name do. */
     bool foreign_db;
+    bool foreign_same_repo;
 };
 
 /* ── Global pkgmap (one active pipeline at a time) ─────────────── */
@@ -1733,7 +1736,7 @@ static int try_incremental_or_delete_db(cbm_pipeline_t *p, cbm_file_info_t *file
     cbm_log_info("pipeline.route", "path", "reindex", "action", "deleting old db");
     /* Capture any ADR before deleting the DB so the full-reindex rebuild can
      * restore it (project_summaries is otherwise lost). Issue #516. */
-    if (!p->foreign_db) {
+    if (!p->foreign_db || p->foreign_same_repo) {
         cbm_store_t *adr_store = cbm_store_open_path(db_path);
         if (adr_store) {
             cbm_adr_t existing;
@@ -2275,6 +2278,7 @@ static int pipeline_run_claimed(cbm_pipeline_t *p);
  * small query per run; a database without a recorded root is accepted. */
 static void pipeline_check_foreign_db(cbm_pipeline_t *p) {
     p->foreign_db = false;
+    p->foreign_same_repo = false;
     char *db_path = resolve_db_path(p);
     cbm_store_t *s =
         db_path && cbm_file_exists(db_path) ? cbm_store_open_path_query(db_path) : NULL;
@@ -2282,6 +2286,8 @@ static void pipeline_check_foreign_db(cbm_pipeline_t *p) {
     if (s && cbm_store_get_project(s, p->project_name, &proj) == CBM_STORE_OK) {
         p->foreign_db = !cbm_root_matches(proj.root_path, p->repo_path);
         if (p->foreign_db) {
+            p->foreign_same_repo =
+                cbm_branch_db_same_repository(s, p->project_name, proj.root_path, p->repo_path);
             cbm_log_warn("pipeline.foreign_db", "project", p->project_name, "indexed_root",
                          proj.root_path ? proj.root_path : "", "root", p->repo_path);
         }

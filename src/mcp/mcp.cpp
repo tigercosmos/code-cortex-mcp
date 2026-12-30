@@ -8448,16 +8448,96 @@ static bool wait_for_pipeline_lock(int timeout_ms) {
     return false;
 }
 
-static char *index_repository_in_process(cbm_mcp_server_t *srv, const char *args) {
+/* The directory an index_repository call names: repo_path, else the root the
+ * named project records; canonical when it exists. NULL when neither is
+ * given. Caller frees. */
+static char *index_repo_path_arg(const char *args) {
     char *repo_path = cbm_mcp_get_string_arg(args, "repo_path");
-    char *mode_str = cbm_mcp_get_string_arg(args, "mode");
-    char *name_override = cbm_mcp_get_string_arg(args, "name");
-    cbm_normalize_path_sep(repo_path);
-
     if (!repo_path) {
         repo_path = resolved_repo_path_from_project_arg(args);
-        cbm_normalize_path_sep(repo_path);
     }
+    cbm_normalize_path_sep(repo_path);
+    return canonicalize_repo_path_if_exists(repo_path);
+}
+
+/* The workspace boundary: when CBM_ALLOWED_ROOT is set (agentic /
+ * multi-tenant deployments where repo_path may be influenced by an untrusted
+ * caller), a path that resolves outside it is not indexed. Unset by default. */
+static bool index_path_allowed(const char *repo_path) {
+    const char *allowed_root = getenv("CBM_ALLOWED_ROOT");
+    return !allowed_root || !allowed_root[0] || cbm_path_within_root(allowed_root, repo_path);
+}
+
+/* Upstream #1578: a `name` that already names another directory's index. The
+ * run would replace that graph and drop its ADR without a word, so it is
+ * refused. Not refused: another checkout of the same repository (worktrees
+ * that share one name on purpose; cbm_branch_db_same_repository), and a
+ * database that is damaged or records no root, which re-indexing repairs.
+ * Returns the error result, or NULL to go on. */
+static char *index_name_collision(const char *name_override, const char *repo_path) {
+    enum { OWNER_BUSY_MS = 2000 };
+    if (!name_override || !name_override[0] || !repo_path || !repo_path[0]) {
+        return NULL;
+    }
+    char *project = cbm_project_name_from_path(name_override); /* as the pipeline names it */
+    char db_path[CBM_SZ_1K];
+    db_path[0] = '\0';
+    if (project) {
+        project_db_path(project, db_path, sizeof(db_path));
+    }
+    if (!db_path[0] || !cbm_file_exists(db_path)) {
+        free(project);
+        return NULL; /* nothing to replace; an invalid name is reported by the run */
+    }
+    bool busy = false;
+    cbm_store_t *s = cbm_store_open_path_query_wait(db_path, OWNER_BUSY_MS, &busy);
+    if (busy) {
+        free(project);
+        return cbm_mcp_text_result("the database under this project name is locked by another "
+                                   "process, so its owner is unknown; retry index_repository",
+                                   true);
+    }
+    /* A renamed database file holds another internal name (#704): its one
+     * project owns the file all the same. */
+    std::string owner;
+    std::string owner_root;
+    cbm_project_t *projs = NULL;
+    int count = 0;
+    if (s && cbm_store_list_projects(s, &projs, &count) == CBM_STORE_OK) {
+        for (int i = 0; i < count; i++) {
+            const char *name = projs[i].name ? projs[i].name : "";
+            bool exact = strcmp(name, project) == 0;
+            if (exact || (owner.empty() && name[0] && !strstr(name, "::"))) {
+                owner = name;
+                owner_root = projs[i].root_path ? projs[i].root_path : "";
+            }
+            if (exact) {
+                break;
+            }
+        }
+    }
+    cbm_store_free_projects(projs, count);
+    bool refused = !owner_root.empty() && !cbm_root_matches(owner_root.c_str(), repo_path) &&
+                   !cbm_branch_db_same_repository(s, owner.c_str(), owner_root.c_str(), repo_path);
+    cbm_store_close(s);
+    free(project);
+    if (!refused) {
+        return NULL;
+    }
+    cbm_log_warn("index.name_collision_refused", "project", owner.c_str(), "existing_root",
+                 owner_root.c_str(), "requested_root", repo_path);
+    std::string msg = "project name '" + owner + "' already indexes '" + owner_root +
+                      "' and cannot be overwritten with '" + repo_path +
+                      "'. Pass a different name, or call delete_project('" + owner +
+                      "') first (this also deletes its ADR; export it with manage_adr first if "
+                      "you want to keep it).";
+    return cbm_mcp_text_result(msg.c_str(), true);
+}
+
+static char *index_repository_in_process(cbm_mcp_server_t *srv, const char *args) {
+    char *repo_path = index_repo_path_arg(args);
+    char *mode_str = cbm_mcp_get_string_arg(args, "mode");
+    char *name_override = cbm_mcp_get_string_arg(args, "name");
 
     if (!repo_path) {
         free(mode_str);
@@ -8465,16 +8545,7 @@ static char *index_repository_in_process(cbm_mcp_server_t *srv, const char *args
         return cbm_mcp_text_result("repo_path is required", true);
     }
 
-    repo_path = canonicalize_repo_path_if_exists(repo_path);
-
-    /* Optional workspace boundary: when CBM_ALLOWED_ROOT is set (agentic /
-     * multi-tenant deployments where repo_path may be influenced by an
-     * untrusted caller), refuse to index a path that resolves outside it.
-     * Unset by default, so the standard "index the path I gave you" behaviour
-     * is unchanged. */
-    const char *allowed_root = getenv("CBM_ALLOWED_ROOT");
-    if (allowed_root && allowed_root[0] && repo_path &&
-        !cbm_path_within_root(allowed_root, repo_path)) {
+    if (!index_path_allowed(repo_path)) {
         free(mode_str);
         free(name_override);
         free(repo_path);
@@ -8511,7 +8582,6 @@ static char *index_repository_in_process(cbm_mcp_server_t *srv, const char *args
         free(repo_path);
         return cbm_mcp_text_result("invalid project name", true);
     }
-    free(name_override);
     cbm_pipeline_set_persistence(p, persistence);
     apply_branch_index_config(srv, p);
 
@@ -8524,9 +8594,20 @@ static char *index_repository_in_process(cbm_mcp_server_t *srv, const char *args
         cbm_pipeline_free(p);
         free(project_name);
         free(repo_path);
+        free(name_override);
         return claim_rc == CBM_INDEX_BUSY
                    ? index_busy_result()
                    : cbm_mcp_text_result("failed to acquire database indexing lease", true);
+    }
+    /* Again under the lease: another run may have published this name for its
+     * own directory since handle_index_repository asked. */
+    char *collision = index_name_collision(name_override, repo_path);
+    free(name_override);
+    if (collision) {
+        cbm_pipeline_free(p);
+        free(project_name);
+        free(repo_path);
+        return collision;
     }
 
     /* Bootstrap from artifact if no local DB exists */
@@ -8651,6 +8732,22 @@ static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
     char *mode_peek = cbm_mcp_get_string_arg(args, "mode");
     bool cross_repo = mode_peek && strcmp(mode_peek, "cross-repo-intelligence") == 0;
     free(mode_peek);
+
+    /* Asked here as well as under the lease (index_repository_in_process), so
+     * that the refusal reaches the caller instead of a failed worker. */
+    char *name_override = cross_repo ? NULL : cbm_mcp_get_string_arg(args, "name");
+    if (name_override && name_override[0]) {
+        char *repo_path = index_repo_path_arg(args);
+        char *collision = repo_path && index_path_allowed(repo_path)
+                              ? index_name_collision(name_override, repo_path)
+                              : NULL;
+        free(repo_path);
+        if (collision) {
+            free(name_override);
+            return collision;
+        }
+    }
+    free(name_override);
 
     /* Supervisor gate: run the index in a crash/hang-isolating worker subprocess
      * unless this process IS the worker or the kill switch (CBM_INDEX_SUPERVISOR=0)

@@ -1111,6 +1111,48 @@ bool cbm_branch_db_root_matches(const char *path, const char *project, const cha
     return ok;
 }
 
+/* The part of `path` below `base` ("" when they are the same directory);
+ * NULL when path is not inside base. */
+static const char *path_below(const char *path, const char *base) {
+    size_t n = strlen(base);
+    while (n > 1 && (base[n - 1] == '/' || base[n - 1] == '\\')) {
+        n--;
+    }
+    if (strncmp(path, base, n) == 0 && (path[n] == '\0' || path[n] == '/' || path[n] == '\\')) {
+        return path + n;
+    }
+    return cbm_root_matches(path, base) ? "" : NULL;
+}
+
+bool cbm_branch_db_same_repository(cbm_store_t *s, const char *project, const char *recorded_root,
+                                   const char *root) {
+    if (!s || !recorded_root || !recorded_root[0] || !root || !root[0]) {
+        return false;
+    }
+    char *props = NULL;
+    if (cbm_store_get_branch_dup(s, project, NULL, NULL, &props) != CBM_STORE_OK) {
+        return false;
+    }
+    yyjson_doc *doc = props ? yyjson_read(props, strlen(props), 0) : NULL;
+    yyjson_val *obj = yyjson_doc_get_root(doc);
+    const char *repo = yyjson_get_str(yyjson_obj_get(obj, "canonical_root"));
+    const char *tree = yyjson_get_str(yyjson_obj_get(obj, "worktree_root"));
+    bool same = false;
+    cbm_git_context_t ctx;
+    if (nz(repo)[0] && nz(tree)[0] && cbm_git_context_resolve(root, &ctx) == 0) {
+        if (ctx.is_git && nz(ctx.canonical_root)[0] && nz(ctx.worktree_root)[0] &&
+            cbm_root_matches(repo, ctx.canonical_root)) {
+            const char *was = path_below(recorded_root, tree);
+            const char *now = path_below(root, ctx.worktree_root);
+            same = was && now && strcmp(was, now) == 0;
+        }
+        cbm_git_context_free(&ctx);
+    }
+    yyjson_doc_free(doc);
+    free(props);
+    return same;
+}
+
 /* Earlier builds parked slots directly under branches/<project>/, shared by
  * every root with that derived name, always uncompressed. Move such a slot
  * into this root's directory (as <slot>.db, `incoming`) when it records this

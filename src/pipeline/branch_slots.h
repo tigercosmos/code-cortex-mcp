@@ -221,6 +221,15 @@ int cbm_branch_slots_delete_all(const char *db_path, const char *project);
  * foreign database is logged (branch.foreign_db). */
 bool cbm_branch_db_root_matches(const char *path, const char *project, const char *root);
 
+/* Whether the open database, which records `recorded_root` for project, was
+ * built from another checkout of root's repository: the same git common
+ * directory, and the same directory inside the worktree (two packages of one
+ * monorepo are two projects). Compares the identity the Branch node records,
+ * so it still answers after the recorded worktree was removed; runs git on
+ * root only. False when either side is not a git checkout. */
+bool cbm_branch_db_same_repository(cbm_store_t *s, const char *project, const char *recorded_root,
+                                   const char *root);
+
 /* Delete only the parked databases of project that belong to the checkout
  * at root (its root-key directory), then the directories left empty. Two
  * checkouts that derive the same project name keep separate slots; a prune

@@ -7421,6 +7421,70 @@ static std::string mcp_tool_text(cbm_mcp_server_t *srv, const char *tool, const 
     return text;
 }
 
+/* Upstream #1578: indexing B under a name that is A's replaced A's graph and
+ * dropped its ADR. It is refused; the same directory, another checkout of the
+ * same repository, a free name and a damaged database are not. */
+TEST(mcp_index_name_of_another_root_is_refused_issue1578) {
+    char *made = th_mktempdir("cbm_name_owner");
+    ASSERT_NOT_NULL(made);
+    std::string base = made;
+    std::string cache = base + "/cache";
+    ASSERT_EQ(th_mkdir_p(cache.c_str()), 0);
+    deletion_cache_env env(cache.c_str());
+    std::string a = base + "/a";
+    std::string b = base + "/b";
+    ASSERT_EQ(th_write_file((a + "/m.py").c_str(), "def from_a():\n    return 1\n"), 0);
+    ASSERT_EQ(th_write_file((a + "/pkg/p.py").c_str(), "def from_pkg():\n    return 1\n"), 0);
+    ASSERT_EQ(th_write_file((b + "/m.py").c_str(), "def from_b():\n    return 1\n"), 0);
+    ASSERT_EQ(dc1363_git_init(a.c_str()), 0);
+    ASSERT_EQ(dc1363_git_init(b.c_str()), 0);
+    std::string wt = base + "/a-side";
+    ASSERT_EQ(system(("git -C \"" + a + "\" worktree add -q -b side \"" + wt + "\"").c_str()), 0);
+
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    auto index = [srv](const std::string &root, const char *name) {
+        return mcp_tool_text(srv, "index_repository",
+                             "{\"repo_path\":\"" + root + "\",\"name\":\"" + name + "\"}");
+    };
+    auto has = [](const std::string &text, const char *what) {
+        return text.find(what) != std::string::npos;
+    };
+    const std::string shared = "{\"project\":\"shared\"";
+    ASSERT(has(index(a, "shared"), "indexed"));
+    ASSERT(!has(mcp_tool_text(srv, "manage_adr",
+                              shared + ",\"mode\":\"update\",\"content\":\"ADR-OF-A\"}"),
+                "\"isError\":true"));
+
+    std::string refused = index(b, "shared");
+    ASSERT(has(refused, "\"isError\":true"));
+    ASSERT(has(refused, "already indexes"));
+    ASSERT(has(refused, "delete_project"));
+    ASSERT(has(refused, "also deletes its ADR"));
+    /* A subdirectory of the same repository is another project. */
+    ASSERT(has(index(a + "/pkg", "shared"), "already indexes"));
+    ASSERT(has(mcp_tool_text(srv, "search_graph", shared + ",\"name_pattern\":\"from_a\"}"),
+               "shared.m.from_a"));
+    ASSERT(has(mcp_tool_text(srv, "manage_adr", shared + ",\"mode\":\"get\"}"), "ADR-OF-A"));
+
+    ASSERT(has(index(b, "other"), "indexed"));
+    ASSERT(has(index(a, "shared"), "indexed"));
+    /* A worktree of A, there and back; the repository's ADR stays. */
+    ASSERT(has(index(wt, "shared"), "indexed"));
+    ASSERT(has(mcp_tool_text(srv, "manage_adr", shared + ",\"mode\":\"get\"}"), "ADR-OF-A"));
+    /* The recorded worktree may be gone by the time the next one takes over. */
+    ASSERT_EQ(system(("git -C \"" + a + "\" worktree remove --force \"" + wt + "\"").c_str()), 0);
+    ASSERT(has(index(b, "shared"), "already indexes"));
+    ASSERT(has(index(a, "shared"), "indexed"));
+    ASSERT(has(mcp_tool_text(srv, "manage_adr", shared + ",\"mode\":\"get\"}"), "ADR-OF-A"));
+
+    /* A damaged database has no owner to protect: re-indexing repairs it. */
+    ASSERT_EQ(th_write_file((cache + "/broken.db").c_str(), "not a database"), 0);
+    ASSERT(has(index(b, "broken"), "indexed"));
+    cbm_mcp_server_free(srv);
+    th_rmtree(base.c_str());
+    PASS();
+}
+
 /* A database another process holds locked is reported as busy, not as "not
  * indexed", and is never read around the lock. */
 TEST(mcp_locked_database_is_an_incomplete_lookup) {
@@ -9467,6 +9531,7 @@ SUITE(mcp) {
 #endif
     RUN_TEST(mcp_delete_busy_preserves_explicit_target);
     RUN_TEST(mcp_corrupt_quarantine_busy_preserves_generation);
+    RUN_TEST(mcp_index_name_of_another_root_is_refused_issue1578);
     RUN_TEST(mcp_locked_database_is_an_incomplete_lookup);
 
     /* JSON-RPC parsing */
