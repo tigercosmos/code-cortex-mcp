@@ -1298,6 +1298,73 @@ static int dc1363_git_init(const char *repo) {
     return 0;
 }
 
+/* Upstream #3466: detect_changes only reads. A tracked file whose mtime alone
+ * changed made its worktree `git diff` refresh and rewrite .git/index, and is
+ * not a change. A path git quotes (a space, a non-ASCII byte) is reported as
+ * the file system spells it, once. */
+TEST(detect_changes_does_not_rewrite_git_index_issue3466) {
+    char *made = th_mktempdir("cbm-detect-no-index-write");
+    ASSERT_NOT_NULL(made);
+    std::string repo = made;
+    std::string src = repo + "/mod.py";
+    std::string spaced = repo + "/caf\xc3\xa9 one.py";
+    const char *orig = "def foo():\n    return 1\n\ndef bar():\n    return 2\n";
+    ASSERT_EQ(th_write_file(src.c_str(), orig), 0);
+    ASSERT_EQ(th_write_file(spaced.c_str(), "def spaced():\n    return 1\n"), 0);
+    if (dc1363_git_init(repo.c_str()) != 0) {
+        th_rmtree(repo.c_str());
+        FAIL("git fixture setup failed");
+    }
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    char *resp = cbm_mcp_handle_tool(
+        srv, "index_repository", ("{\"repo_path\":\"" + repo + "\",\"mode\":\"full\"}").c_str());
+    ASSERT_NOT_NULL(resp);
+    free(resp);
+
+    std::string git_index = repo + "/.git/index";
+    auto stamp = [&git_index]() {
+        cbm_stat_t st = {};
+        return cbm_stat(git_index.c_str(), &st) == 0
+                   ? std::pair<long long, long long>(st.st_ino, st.st_mtime)
+                   : std::pair<long long, long long>(-1, -1);
+    };
+    auto before = stamp();
+    ASSERT_TRUE(before.second > 0);
+    /* The same content, written a second later: stat-dirty only. */
+    cbm_usleep(1100000);
+    ASSERT_EQ(th_write_file(src.c_str(), orig), 0);
+
+    char *project = cbm_project_name_from_path(repo.c_str());
+    ASSERT_NOT_NULL(project);
+    std::string args = std::string("{\"project\":\"") + project + "\",\"depth\":1}";
+    free(project);
+    char *clean = cbm_mcp_handle_tool(srv, "detect_changes", args.c_str());
+    auto after_clean = stamp();
+    ASSERT_EQ(th_write_file(src.c_str(), "def foo():\n    return 9\n\ndef bar():\n    return 2\n"),
+              0);
+    ASSERT_EQ(th_write_file(spaced.c_str(), "def spaced():\n    return 2\n"), 0);
+    char *edited = cbm_mcp_handle_tool(srv, "detect_changes", args.c_str());
+    auto after_edit = stamp();
+    bool clean_ok = clean && strstr(clean, "\"changed_count\":0");
+    /* foo and spaced, not bar: the hunk diff still scopes the seeds. */
+    bool edited_ok = edited && strstr(edited, "\"changed_count\":2") &&
+                     strstr(edited, "\"caf\xc3\xa9 one.py\"") && strstr(edited, "\"mod.py\"") &&
+                     strstr(edited, "\"seed_count\":2");
+    if (!clean_ok || !edited_ok) {
+        fprintf(stderr, "  clean: %s\n  edited: %s\n", clean ? clean : "", edited ? edited : "");
+    }
+    free(clean);
+    free(edited);
+    cbm_mcp_server_free(srv);
+    th_rmtree(repo.c_str());
+    ASSERT_TRUE(clean_ok);
+    ASSERT_TRUE(edited_ok);
+    ASSERT_TRUE(before == after_clean);
+    ASSERT_TRUE(before == after_edit);
+    PASS();
+}
+
 /* End-to-end regression test for issue #1363: a same-line-count edit inside
  * one function must seed only that function, not every definition in the
  * file. A flat file with two independent top-level functions (no enclosing
@@ -9685,6 +9752,7 @@ SUITE(mcp) {
     RUN_TEST(search_code_multi_word);
     RUN_TEST(search_code_literal_pipe_warns_issue282);
     RUN_TEST(search_code_ampersand_accepted_issue272);
+    RUN_TEST(detect_changes_does_not_rewrite_git_index_issue3466);
     RUN_TEST(tool_detect_changes_no_project);
     RUN_TEST(detect_changes_node_in_hunks_overlap_issue1363);
     RUN_TEST(detect_changes_seeds_only_touched_symbol_issue1363);

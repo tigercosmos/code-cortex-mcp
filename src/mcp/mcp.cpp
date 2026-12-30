@@ -11903,6 +11903,41 @@ static bool detect_default_base(const char *root_path, char *out, size_t out_siz
     return false;
 }
 
+/* Undo git's C-style path quoting in place. `git status --porcelain` quotes a
+ * path that holds a space, and both commands quote one that holds a quote, a
+ * backslash, a control character or (core.quotePath) a non-ASCII byte:
+ * "caf\303\251 x.py". A path without the surrounding quotes is left alone. */
+static void detect_unquote_git_path(char *path) {
+    enum { OCTAL_DIGITS = 3, OCTAL_BITS = 3 };
+    size_t len = strlen(path);
+    if (len < PAIR_LEN || path[0] != '"' || path[len - SKIP_ONE] != '"') {
+        return;
+    }
+    const char *end = path + len - SKIP_ONE;
+    char *out = path;
+    for (const char *p = path + SKIP_ONE; p < end; p++) {
+        if (*p != '\\' || p + SKIP_ONE >= end) {
+            *out++ = *p;
+            continue;
+        }
+        p++;
+        if (*p >= '0' && *p <= '3' && end - p >= OCTAL_DIGITS) {
+            unsigned value = 0;
+            for (int i = 0; i < OCTAL_DIGITS; i++) {
+                value = (value << OCTAL_BITS) | (unsigned)((p[i] - '0') & 7);
+            }
+            *out++ = (char)value;
+            p += OCTAL_DIGITS - SKIP_ONE;
+            continue;
+        }
+        static const char CODES[] = "abtnvfr";
+        static const char BYTES[] = "\a\b\t\n\v\f\r";
+        const char *code = strchr(CODES, *p);
+        *out++ = code ? BYTES[code - CODES] : *p;
+    }
+    *out = '\0';
+}
+
 /* Upstream #1951: the project root may be a SUBDIRECTORY of the Git worktree.
  * `git diff --name-only` and `git status --porcelain` report paths relative to
  * the Git ROOT, graph file_paths are relative to the project root. Fills
@@ -12017,12 +12052,13 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
     detect_git_prefix(root_path, git_prefix, sizeof(git_prefix));
 
     /* Get changed files via git (-C avoids cd + quoting issues on Windows).
-     * Three sources are merged:
+     * Two sources are merged:
      *   1. committed changes vs base   (diff <base>...HEAD)
-     *   2. unstaged tracked changes    (diff)
-     *   3. untracked + staged-new files (status --porcelain) — these are
-     *      invisible to `git diff` and were silently missed before, so a
-     *      brand-new file never appeared until a manual re-index (#520).
+     *   2. working tree changes        (status --porcelain): unstaged, staged
+     *      and untracked files (#520).
+     * Not a worktree `git diff --name-only`: it refreshes the index and
+     * rewrites .git/index when a file's mtime alone changed, and status, run
+     * without optional locks, reports the same files (upstream #3466).
      * status --porcelain prefixes each path with a 2-char code + space
      * ("?? path", "A  path"); the prefix is stripped when parsing below. */
     char cmd[CBM_SZ_2K];
@@ -12030,17 +12066,15 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
 #ifdef _WIN32
     cmd_len = snprintf(cmd, sizeof(cmd),
                        "git -C \"%s\" diff --name-only \"%s\"...HEAD 2>NUL & "
-                       "git -C \"%s\" diff --name-only 2>NUL & "
                        "git --no-optional-locks -C \"%s\" status --porcelain "
                        "--untracked-files=normal 2>NUL",
-                       root_path, base_branch, root_path, root_path);
+                       root_path, base_branch, root_path);
 #else
     cmd_len = snprintf(cmd, sizeof(cmd),
                        "{ git -C '%s' diff --name-only '%s'...HEAD 2>/dev/null; "
-                       "git -C '%s' diff --name-only 2>/dev/null; "
                        "git --no-optional-locks -C '%s' status --porcelain "
                        "--untracked-files=normal 2>/dev/null; } | sort -u",
-                       root_path, base_branch, root_path, root_path);
+                       root_path, base_branch, root_path);
 #endif
     /* A truncated command would run a cut-off shell group (a syntax error, or
      * a diff against a shortened ref) and report an empty or wrong change set.
@@ -12126,12 +12160,14 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
 #ifdef _WIN32
         hunk_len = snprintf(hunk_cmd, sizeof(hunk_cmd),
                             "git -C \"%s\" diff --relative --unified=0 \"%s\"...HEAD 2>NUL & "
-                            "git -C \"%s\" diff --relative --unified=0 2>NUL",
+                            "git -c diff.autoRefreshIndex=false -C \"%s\" diff --relative "
+                            "--unified=0 2>NUL",
                             root_path, base_branch, root_path);
 #else
         hunk_len = snprintf(hunk_cmd, sizeof(hunk_cmd),
                             "{ git -C '%s' diff --relative --unified=0 '%s'...HEAD 2>/dev/null; "
-                            "git -C '%s' diff --relative --unified=0 2>/dev/null; }",
+                            "git -c diff.autoRefreshIndex=false -C '%s' diff --relative "
+                            "--unified=0 2>/dev/null; }",
                             root_path, base_branch, root_path);
 #endif
         /* A root path or base branch long enough to truncate the command would
@@ -12209,13 +12245,13 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
         }
 
         /* `git status --porcelain` prefixes each path with a two-character
-         * status code and a space ("?? path", "A  path", " M path"). The two
-         * `git diff --name-only` sources emit bare paths. Strip the porcelain
-         * prefix when present so all three sources yield clean paths; for a
+         * status code and a space ("?? path", "A  path", " M path"). The
+         * `git diff --name-only` source emits bare paths. Strip the porcelain
+         * prefix when present so both sources yield clean paths; for a
          * rename ("R  old -> new") keep the post-arrow destination path. */
         char *path_line = line;
-        if (len > PAIR_LEN && line[PAIR_LEN] == ' ' && strchr(" MADRCU?!", line[0]) &&
-            strchr(" MADRCU?!", line[1])) {
+        if (len > PAIR_LEN && line[PAIR_LEN] == ' ' && strchr(" MTADRCU?!", line[0]) &&
+            strchr(" MTADRCU?!", line[1])) {
             path_line = line + PAIR_LEN + SKIP_ONE;
             char *arrow = strstr(path_line, " -> ");
             if (arrow) {
@@ -12223,6 +12259,7 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
                 path_line = arrow + ARROW_LEN;
             }
         }
+        detect_unquote_git_path(path_line);
         /* Git-root coordinates -> project-relative ones (#1951); a change
          * outside the project has no graph nodes and is left out. */
         path_line = (char *)detect_project_relative_path(path_line, git_prefix);
@@ -12230,7 +12267,7 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
             continue;
         }
 
-        /* Dedup: the three git sources are sorted+unioned on POSIX but not on
+        /* Dedup: the two git sources are sorted+unioned on POSIX but not on
          * Windows (separate commands), and a path can repeat. */
         bool dup = false;
         for (int i = 0; i < file_count; i++) {
