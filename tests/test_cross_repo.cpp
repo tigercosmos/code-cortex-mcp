@@ -17,6 +17,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <string>
+
 typedef struct {
     char cache[256];
     char *saved_cache;
@@ -958,6 +960,258 @@ TEST(cross_repo_angular_http_client_exact_verb_matching_issue2768) {
     PASS();
 }
 
+/* One integer from project's database, -1 on any error. */
+static int cross_repo_query_int(const cross_repo_fixture_t *fixture, const char *project,
+                                const char *sql) {
+    char path[512];
+    if (!cross_repo_project_path(fixture, project, path, sizeof(path))) {
+        return -1;
+    }
+    cbm_store_t *store = cbm_store_open_path_query(path);
+    if (!store) {
+        return -1;
+    }
+    sqlite3_stmt *s = NULL;
+    int value = -1;
+    if (sqlite3_prepare_v2(cbm_store_get_db(store), sql, -1, &s, NULL) == SQLITE_OK &&
+        sqlite3_step(s) == SQLITE_ROW) {
+        value = sqlite3_column_int(s, 0);
+    }
+    sqlite3_finalize(s);
+    cbm_store_close(store);
+    return value;
+}
+
+/* Turn a pair seeded by cross_repo_seed_http_pair into one of another kind:
+ * the call and handler edges get those types, the two Route nodes the label
+ * and name of that kind. */
+static bool cross_repo_retype_pair(const cross_repo_fixture_t *fixture, const char *source,
+                                   const char *target, const char *call_type,
+                                   const char *handler_type, const char *call_props,
+                                   const char *node_label, const char *node_name,
+                                   const char *node_qn) {
+    char nodes[512];
+    char call[512];
+    char handler[256];
+    snprintf(nodes, sizeof(nodes),
+             "UPDATE nodes SET label = '%s', name = '%s', qualified_name = '%s' "
+             "WHERE label = 'Route';",
+             node_label, node_name, node_qn);
+    snprintf(call, sizeof(call),
+             "UPDATE edges SET type = '%s', properties = '%s' WHERE type = 'HTTP_CALLS';",
+             call_type, call_props);
+    snprintf(handler, sizeof(handler), "UPDATE edges SET type = '%s' WHERE type = 'HANDLES';",
+             handler_type);
+    return cross_repo_exec(fixture, source, nodes) && cross_repo_exec(fixture, target, nodes) &&
+           cross_repo_exec(fixture, source, call) && cross_repo_exec(fixture, target, handler);
+}
+
+/* Every kind is matched whichever side the run starts from. The pass used to
+ * match only HTTP from the provider's side: a run from the listener deleted its
+ * own CROSS_CHANNEL edge and did not write it again. */
+TEST(cross_repo_every_kind_links_from_either_side) {
+    static const struct {
+        const char *source, *target, *call, *handler, *props, *label, *name, *qn, *cross;
+        int target_edges; /* an async call is recorded on the caller's side alone */
+    } kinds[] = {
+        {"chan-src", "chan-tgt", "EMITS", "LISTENS_ON", "{}", "Channel", "orders",
+         "__channel__ws__orders", "CROSS_CHANNEL", 1},
+        {"grpc-src", "grpc-tgt", "GRPC_CALLS", "HANDLES",
+         "{\"service\":\"Cart\",\"method\":\"Get\"}", "Route", "Cart/Get", "__any__Cart/Get",
+         "CROSS_GRPC_CALLS", 1},
+        {"gql-src", "gql-tgt", "GRAPHQL_CALLS", "HANDLES", "{\"operation\":\"cart\"}", "Route",
+         "cart", "__any__cart", "CROSS_GRAPHQL_CALLS", 1},
+        {"trpc-src", "trpc-tgt", "TRPC_CALLS", "HANDLES", "{\"procedure\":\"cart.get\"}", "Route",
+         "cart.get", "__any__cart.get", "CROSS_TRPC_CALLS", 1},
+        {"async-src", "async-tgt", "ASYNC_CALLS", "HANDLES",
+         "{\"url_path\":\"orders\",\"broker\":\"kafka\"}", "Route", "orders",
+         "__route__kafka__orders", "CROSS_ASYNC_CALLS", 0},
+    };
+    cross_repo_fixture_t fixture;
+    if (!cross_repo_fixture_begin(&fixture)) {
+        cross_repo_fixture_end(&fixture);
+        FAIL("failed to initialize cross-repo fixture");
+    }
+    int wrong = 0;
+    for (const auto &k : kinds) {
+        bool setup = cross_repo_seed_http_pair(&fixture, k.source, k.target, "/x", "k") &&
+                     cross_repo_retype_pair(&fixture, k.source, k.target, k.call, k.handler,
+                                            k.props, k.label, k.name, k.qn);
+        /* From the provider first, then the caller, then the provider again. */
+        const char *from[] = {k.target, k.source, k.target};
+        for (int run = 0; run < 3; run++) {
+            const char *other = from[run] == k.source ? k.target : k.source;
+            cbm_cross_repo_result_t r = cbm_cross_repo_match(from[run], &other, 1);
+            int total = r.http_edges + r.async_edges + r.channel_edges + r.grpc_edges +
+                        r.graphql_edges + r.trpc_edges;
+            int at_source = cross_repo_count_edges(&fixture, k.source, k.cross);
+            int at_target = cross_repo_count_edges(&fixture, k.target, k.cross);
+            if (!setup || r.failed || total != 1 || at_source != 1 ||
+                at_target != k.target_edges) {
+                printf("  %s run %d: %d links, %d at the source, %d at the target\n", k.cross, run,
+                       total, at_source, at_target);
+                wrong++;
+            }
+        }
+    }
+    cross_repo_fixture_end(&fixture);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* A handler has one edge to its Route, whoever calls it: a second consumer used
+ * to overwrite what the edge said about the first one. */
+TEST(cross_repo_second_consumer_keeps_the_first) {
+    cross_repo_fixture_t fixture;
+    bool setup = cross_repo_fixture_begin(&fixture) &&
+                 cross_repo_seed_http_pair(&fixture, "cons-a", "prov", "/shared", "s") &&
+                 cross_repo_seed_http_pair(&fixture, "cons-b", "prov", "/shared", "s");
+    if (!setup) {
+        cross_repo_fixture_end(&fixture);
+        FAIL("failed to seed two consumers");
+    }
+    static const char both_sql[] =
+        "SELECT COUNT(*) FROM edges WHERE type = 'CROSS_HTTP_CALLS' "
+        "AND json_array_length(properties, '$.targets') = 2 "
+        "AND json_extract(properties, '$.target_project') = 'cons-a' "
+        "AND json_extract(properties, '$.targets[0].target_project') = 'cons-a' "
+        "AND json_extract(properties, '$.targets[1].target_project') = 'cons-b'";
+    const char *prov = "prov";
+    const char *consumers[] = {"cons-a", "cons-b"};
+    (void)cbm_cross_repo_match("cons-b", &prov, 1);
+    (void)cbm_cross_repo_match("cons-a", &prov, 1);
+    int from_consumers = cross_repo_query_int(&fixture, "prov", both_sql);
+    (void)cbm_cross_repo_match("prov", consumers, 2);
+    (void)cbm_cross_repo_match("cons-b", &prov, 1);
+    int again = cross_repo_query_int(&fixture, "prov", both_sql);
+    int edges = cross_repo_count_edges(&fixture, "prov", "CROSS_HTTP_CALLS");
+    /* A run from the provider that targets one consumer drops the other. */
+    (void)cbm_cross_repo_match("prov", &consumers[1], 1);
+    int only_b = cross_repo_query_int(
+        &fixture, "prov",
+        "SELECT COUNT(*) FROM edges WHERE type = 'CROSS_HTTP_CALLS' "
+        "AND json_extract(properties, '$.target_project') = 'cons-b' "
+        "AND properties NOT LIKE '%cons-a%' AND properties NOT LIKE '%targets%'");
+    cross_repo_fixture_end(&fixture);
+
+    ASSERT_EQ(from_consumers, 1);
+    ASSERT_EQ(again, 1);
+    ASSERT_EQ(edges, 1);
+    ASSERT_EQ(only_b, 1);
+    PASS();
+}
+
+/* All callers of one route are on the handler's edge, not the last one alone. */
+TEST(cross_repo_handler_edge_names_every_caller) {
+    enum { CALLERS = 300 };
+    cross_repo_fixture_t fixture;
+    bool setup = cross_repo_fixture_begin(&fixture) &&
+                 cross_repo_seed_server_route(&fixture, "many-api", "GET", "/many", "handle_many");
+    for (int i = 0; setup && i < CALLERS; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "caller_%03d", i);
+        setup = cross_repo_seed_client_call(&fixture, "many-web", name, "http.get", "/many", "GET");
+    }
+    const char *target = "many-api";
+    cbm_cross_repo_result_t result = {};
+    if (setup) {
+        result = cbm_cross_repo_match("many-web", &target, 1);
+    }
+    int forward = cross_repo_count_edges(&fixture, "many-web", "CROSS_HTTP_CALLS");
+    int reverse = cross_repo_query_int(
+        &fixture, "many-api",
+        "SELECT COUNT(DISTINCT json_extract(t.value, '$.target_function')) FROM edges e, "
+        "json_each(e.properties, '$.targets') t WHERE e.type = 'CROSS_HTTP_CALLS'");
+    cross_repo_fixture_end(&fixture);
+
+    ASSERT_TRUE(setup);
+    ASSERT_FALSE(result.failed);
+    ASSERT_EQ(result.http_edges, CALLERS);
+    ASSERT_EQ(forward, CALLERS);
+    ASSERT_EQ(reverse, CALLERS);
+    PASS();
+}
+
+/* The two databases change together: when one refuses the links, neither the
+ * new ones nor the removal of the old ones stay in the other. */
+TEST(cross_repo_failed_write_leaves_both_databases) {
+    cross_repo_fixture_t fixture;
+    bool setup = cross_repo_fixture_begin(&fixture) &&
+                 cross_repo_seed_http_pair(&fixture, "atom-src", "atom-tgt", "/old", "old");
+    if (!setup) {
+        cross_repo_fixture_end(&fixture);
+        FAIL("failed to seed atomic-write fixture");
+    }
+    const char *target = "atom-tgt";
+    cbm_cross_repo_result_t first = cbm_cross_repo_match("atom-src", &target, 1);
+    setup = cross_repo_seed_http_pair(&fixture, "atom-src", "atom-tgt", "/new", "new") &&
+            cross_repo_exec(&fixture, "atom-tgt",
+                            "CREATE TRIGGER refuse BEFORE INSERT ON edges "
+                            "WHEN NEW.type LIKE 'CROSS%' BEGIN SELECT RAISE(ABORT, 'no'); END;");
+    cbm_cross_repo_result_t second = cbm_cross_repo_match("atom-src", &target, 1);
+    int at_source = cross_repo_count_edges(&fixture, "atom-src", "CROSS_HTTP_CALLS");
+    int at_target = cross_repo_count_edges(&fixture, "atom-tgt", "CROSS_HTTP_CALLS");
+    int old_links =
+        cross_repo_count_edges_like(&fixture, "atom-src", "CROSS_HTTP_CALLS", "%/old%");
+    cross_repo_fixture_end(&fixture);
+
+    ASSERT_TRUE(setup);
+    ASSERT_FALSE(first.failed);
+    ASSERT_EQ(first.http_edges, 1);
+    ASSERT_TRUE(second.failed);
+    ASSERT_EQ(second.http_edges, 0);
+    ASSERT_EQ(at_source, 1);
+    ASSERT_EQ(at_target, 1);
+    ASSERT_EQ(old_links, 1);
+    PASS();
+}
+
+/* A property is read whole. The reader stopped at an escaped quote and cut a
+ * long value short: a call lost its route, or got the one its cut path fits. */
+TEST(cross_repo_reads_escaped_and_long_property_values) {
+    std::string id(300, 'a');
+    std::string long_url = "/files/" + id + "/meta";
+    std::string props = "{\"url_path\":\"" + long_url + "\",\"method\":\"GET\"}";
+    std::string long_sql =
+        "UPDATE edges SET properties = '" + props + "' WHERE type = 'HTTP_CALLS';";
+    cross_repo_fixture_t fixture;
+    bool setup =
+        cross_repo_fixture_begin(&fixture) &&
+        cross_repo_seed_server_route(&fixture, "read-api", "GET", "/files/{}", "handle_file") &&
+        cross_repo_seed_server_route(&fixture, "read-api", "GET", "/files/{}/meta",
+                                     "handle_meta") &&
+        cross_repo_seed_server_route(&fixture, "read-api", "GET", "/say/\"hi\"/now",
+                                     "handle_say") &&
+        cross_repo_seed_client_call(&fixture, "long-web", "callLong", "http.get", "/x", "GET") &&
+        cross_repo_exec(&fixture, "long-web", long_sql.c_str()) &&
+        cross_repo_seed_client_call(&fixture, "say-web", "callSay", "http.get",
+                                    "/say/\\\"hi\\\"/now", "GET");
+    if (!setup) {
+        cross_repo_fixture_end(&fixture);
+        FAIL("failed to seed property fixture");
+    }
+    const char *target = "read-api";
+    (void)cbm_cross_repo_match("long-web", &target, 1);
+    (void)cbm_cross_repo_match("say-web", &target, 1);
+    std::string whole_sql = "SELECT COUNT(*) FROM edges WHERE type = 'CROSS_HTTP_CALLS' "
+                            "AND json_extract(properties, '$.target_function') = 'handle_meta' "
+                            "AND json_extract(properties, '$.url_path') = '" +
+                            long_url + "'";
+    int long_ok = cross_repo_query_int(&fixture, "long-web", whole_sql.c_str());
+    int say_ok = cross_repo_query_int(
+        &fixture, "say-web",
+        "SELECT COUNT(*) FROM edges WHERE type = 'CROSS_HTTP_CALLS' "
+        "AND json_extract(properties, '$.target_function') = 'handle_say' "
+        "AND json_extract(properties, '$.url_path') = '/say/\"hi\"/now'");
+    int long_edges = cross_repo_count_edges(&fixture, "long-web", "CROSS_HTTP_CALLS");
+    cross_repo_fixture_end(&fixture);
+
+    ASSERT_EQ(long_ok, 1);
+    ASSERT_EQ(long_edges, 1);
+    ASSERT_EQ(say_ok, 1);
+    PASS();
+}
+
 SUITE(cross_repo) {
     RUN_TEST(cross_repo_self_only_target_fails_and_keeps_edges_issue1133);
     RUN_TEST(cross_repo_busy_targets_keep_edges);
@@ -972,4 +1226,9 @@ SUITE(cross_repo) {
     RUN_TEST(cross_repo_caller_without_local_handler_keeps_cross_http_issue1459);
     RUN_TEST(cross_repo_angular_http_client_exact_verb_matching_issue2768);
     RUN_TEST(cross_repo_absolute_remote_url_skips_caller_local_floor);
+    RUN_TEST(cross_repo_every_kind_links_from_either_side);
+    RUN_TEST(cross_repo_second_consumer_keeps_the_first);
+    RUN_TEST(cross_repo_handler_edge_names_every_caller);
+    RUN_TEST(cross_repo_failed_write_leaves_both_databases);
+    RUN_TEST(cross_repo_reads_escaped_and_long_property_values);
 }
