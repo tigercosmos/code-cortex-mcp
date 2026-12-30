@@ -89,6 +89,15 @@ static const char* resolve_import(GoLSPContext* ctx, const char* local_name) {
     return i >= 0 ? ctx->import_package_qns[i] : NULL;
 }
 
+/* The package an operand names: no binding of the lexical scope chain has the
+ * name (a local shadows the file's import from its declaration on, upstream
+ * 010d7782). */
+static const char* resolve_unshadowed_import(GoLSPContext* ctx, const char* local_name) {
+    if (!local_name || cbm_scope_contains(ctx->current_scope, local_name))
+        return NULL;
+    return resolve_import(ctx, local_name);
+}
+
 // --- Helper: check if name is a Go builtin ---
 
 static bool is_go_builtin_func(const char* name) {
@@ -539,7 +548,7 @@ const CBMType* go_eval_expr_type(GoLSPContext* ctx, TSNode node) {
         if (strcmp(ts_node_type(operand), "identifier") == 0) {
             char* pkg_name = lsp_node_text(ctx, operand);
             if (pkg_name) {
-                const char* pkg_qn = resolve_import(ctx, pkg_name);
+                const char* pkg_qn = resolve_unshadowed_import(ctx, pkg_name);
                 if (pkg_qn) {
                     // Look up pkg.Symbol as a function, a value or a type
                     const CBMType *st = go_symbol_type(
@@ -616,11 +625,12 @@ const CBMType* go_eval_expr_type(GoLSPContext* ctx, TSNode node) {
                     if (!rfunc && strcmp(ts_node_type(func_node), "selector_expression") == 0) {
                         TSNode operand = ts_node_child_by_field_name(func_node, "operand", 7);
                         TSNode field = ts_node_child_by_field_name(func_node, "field", 5);
-                        if (!ts_node_is_null(operand) && !ts_node_is_null(field)) {
+                        if (!ts_node_is_null(operand) && !ts_node_is_null(field) &&
+                            strcmp(ts_node_type(operand), "identifier") == 0) {
                             char* pkg = lsp_node_text(ctx, operand);
                             char* fn = lsp_node_text(ctx, field);
                             if (pkg && fn) {
-                                const char* pkg_qn = resolve_import(ctx, pkg);
+                                const char* pkg_qn = resolve_unshadowed_import(ctx, pkg);
                                 if (pkg_qn) {
                                     rfunc = cbm_registry_lookup_symbol(ctx->registry, pkg_qn, fn);
                                 }
@@ -685,11 +695,12 @@ const CBMType* go_eval_expr_type(GoLSPContext* ctx, TSNode node) {
                     if (!rfunc && strcmp(ts_node_type(func_node), "selector_expression") == 0) {
                         TSNode operand = ts_node_child_by_field_name(func_node, "operand", 7);
                         TSNode field = ts_node_child_by_field_name(func_node, "field", 5);
-                        if (!ts_node_is_null(operand) && !ts_node_is_null(field)) {
+                        if (!ts_node_is_null(operand) && !ts_node_is_null(field) &&
+                            strcmp(ts_node_type(operand), "identifier") == 0) {
                             char* pkg = lsp_node_text(ctx, operand);
                             char* fn = lsp_node_text(ctx, field);
                             if (pkg && fn) {
-                                const char* pkg_qn = resolve_import(ctx, pkg);
+                                const char* pkg_qn = resolve_unshadowed_import(ctx, pkg);
                                 if (pkg_qn)
                                     rfunc = cbm_registry_lookup_symbol(ctx->registry, pkg_qn, fn);
                             }
@@ -1301,16 +1312,24 @@ void go_process_statement(GoLSPContext* ctx, TSNode node) {
             }
         }
 
-        // Bind all name identifiers (handles: var a, b, c int)
+        // Bind all name identifiers (handles: var a, b, c int and var a, b = f())
         uint32_t vnc = ts_node_child_count(node);
+        int var_idx = 0;
         for (uint32_t vi = 0; vi < vnc; vi++) {
             TSNode ch = ts_node_child(node, vi);
             if (ts_node_is_null(ch) || !ts_node_is_named(ch)) continue;
             if (strcmp(ts_node_type(ch), "identifier") == 0) {
                 char* var_name = lsp_node_text(ctx, ch);
                 if (var_name && strcmp(var_name, "_") != 0) {
-                    cbm_scope_bind(ctx->current_scope, var_name, var_type);
+                    const CBMType* elem_type = var_type;
+                    if (var_type && var_type->kind == CBM_TYPE_TUPLE) {
+                        elem_type = var_idx < var_type->data.tuple.count
+                                        ? var_type->data.tuple.elems[var_idx]
+                                        : cbm_type_unknown();
+                    }
+                    cbm_scope_bind(ctx->current_scope, var_name, elem_type);
                 }
+                var_idx++;
             }
         }
         return;
@@ -1434,6 +1453,11 @@ static bool go_same_qn_root(const char *a, const char *b) {
     return len == strcspn(b, ".") && strncmp(a, b, len) == 0;
 }
 
+static bool go_is_binding_statement(const char* kind) {
+    return strcmp(kind, "short_var_declaration") == 0 || strcmp(kind, "var_spec") == 0 ||
+           strcmp(kind, "const_spec") == 0 || strcmp(kind, "range_clause") == 0;
+}
+
 static void resolve_calls_in_node_inner(GoLSPContext* ctx, TSNode node) {
     if (ts_node_is_null(node)) return;
     const char* kind = ts_node_type(node);
@@ -1449,9 +1473,6 @@ static void resolve_calls_in_node_inner(GoLSPContext* ctx, TSNode node) {
     if (ctx->in_function && strcmp(kind, "type_declaration") == 0) {
         go_shadow_declared_types(ctx, node);
     }
-
-    // Process statements to build scope
-    go_process_statement(ctx, node);
 
     // Resolve call expressions
     if (strcmp(kind, "call_expression") == 0) {
@@ -1474,7 +1495,7 @@ static void resolve_calls_in_node_inner(GoLSPContext* ctx, TSNode node) {
                     if (strcmp(ts_node_type(operand), "identifier") == 0) {
                         char* pkg_name = lsp_node_text(ctx, operand);
                         if (pkg_name) {
-                            const char* pkg_qn = resolve_import(ctx, pkg_name);
+                            const char* pkg_qn = resolve_unshadowed_import(ctx, pkg_name);
                             if (pkg_qn && field_name) {
                                 const CBMRegisteredFunc *f =
                                     go_lookup_callable(ctx->registry, pkg_qn, field_name);
@@ -1632,44 +1653,27 @@ static void resolve_calls_in_node_inner(GoLSPContext* ctx, TSNode node) {
     }
 
 recurse:;
-    // Push scope for blocks and statements that introduce variables
+    // Push scope for blocks and statements that introduce variables. The walk
+    // below visits an initializer or range clause first, in source order: its
+    // calls resolve before it binds its names into the pushed scope.
     bool push_scope = (strcmp(kind, "block") == 0 ||
                        strcmp(kind, "if_statement") == 0 ||
                        strcmp(kind, "for_statement") == 0 ||
-                       strcmp(kind, "expression_switch_statement") == 0);
+                       strcmp(kind, "expression_switch_statement") == 0 ||
+                       strcmp(kind, "type_switch_statement") == 0);
     if (push_scope) {
         ctx->current_scope = cbm_scope_push(ctx->arena, ctx->current_scope);
     }
 
-    // Process initializer field for if/for/switch statements.
-    // Go patterns: if err := f(); ..., for i := 0; ..., switch v := x; v { ... }
-    if (strcmp(kind, "if_statement") == 0 ||
-        strcmp(kind, "for_statement") == 0 ||
-        strcmp(kind, "expression_switch_statement") == 0) {
-        TSNode init = ts_node_child_by_field_name(node, "initializer", 11);
-        if (!ts_node_is_null(init)) {
-            go_process_statement(ctx, init);
-        }
-    }
-
-    // Process for_statement range_clause before recursing into body
-    if (strcmp(kind, "for_statement") == 0) {
-        for (uint32_t i = 0; i < ts_node_child_count(node); i++) {
-            TSNode child = ts_node_child(node, i);
-            if (!ts_node_is_null(child) && ts_node_is_named(child) &&
-                strcmp(ts_node_type(child), "range_clause") == 0) {
-                go_process_statement(ctx, child);
-                break;
-            }
-        }
-    }
-
-    // Type switch: switch a := expr.(type) { case *T: a.Method() }
+    // Type switch: switch [init;] a := expr.(type) { case *T: a.Method() }
     // Go tree-sitter structure: type_switch_statement has flat children:
+    //   optional initializer statement
     //   expression_list (contains var name "a")
     //   identifier (operand "animal")
     //   type_case (case clause, may repeat)
     if (strcmp(kind, "type_switch_statement") == 0) {
+        resolve_calls_in_node(ctx, ts_node_child_by_field_name(node, "initializer", 11));
+        resolve_calls_in_node(ctx, ts_node_child_by_field_name(node, "value", 5));
         const char* switch_var = NULL;
         // Pass 1: find switch variable and operand type
         uint32_t nc2 = ts_node_child_count(node);
@@ -1770,6 +1774,8 @@ recurse:;
                         TSNode left = ts_node_child_by_field_name(cc_child, "left", 4);
                         TSNode right = ts_node_child_by_field_name(cc_child, "right", 5);
                         if (!ts_node_is_null(right)) {
+                            /* `case <-c.ready():` makes a call too */
+                            resolve_calls_in_node(ctx, right);
                             const CBMType* right_type = go_eval_expr_type(ctx, right);
                             // right_type might be a channel (if right is the channel)
                             // or already the elem type (if right is a <-ch unary expr)
@@ -1824,6 +1830,12 @@ recurse:;
             } while (ts_tree_cursor_goto_next_sibling(&cursor));
         }
         ts_tree_cursor_delete(&cursor);
+    }
+
+    // The names a statement declares are bound after its expressions are
+    // walked: in `meta, err := meta.Accessor(obj)` the call is the package's.
+    if (go_is_binding_statement(kind)) {
+        go_process_statement(ctx, node);
     }
 
     if (push_scope) {
@@ -3901,6 +3913,9 @@ int cbm_go_fast_resolve_qualified_calls(
         const CBMResolvedCall* uc = &result->resolved_calls.items[i];
         if (!uc->strategy || !uc->callee_qn || !uc->caller_qn) continue;
         if (strcmp(uc->strategy, "lsp_unresolved") != 0) continue;
+        /* An operand of unknown type is a local, also when it has the name of an
+         * import (upstream 010d7782): the AST walk types it or nothing does. */
+        if (uc->reason && strcmp(uc->reason, "unknown_receiver_type") == 0) continue;
 
         /* Case 1: callee_qn is already a fully-qualified type/pkg
          * symbol that per-file LSP couldn't find in its local registry

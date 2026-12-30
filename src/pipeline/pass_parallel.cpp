@@ -2826,8 +2826,10 @@ bool cbm_pipeline_go_name_guess_foreign(cbm_pipeline_go_sites_t *sites,
                                         const char **imp_keys, int imp_count,
                                         const cbm_registry_t *registry, const cbm_gbuf_t *gbuf,
                                         const char *project_name) {
+    bool by_import = strategy && cbm_str_starts_with(strategy, "import_map");
     if (!strategy ||
-        (strcmp(strategy, "unique_name") != 0 && strcmp(strategy, "same_module") != 0) ||
+        (!by_import && strcmp(strategy, "unique_name") != 0 &&
+         strcmp(strategy, "same_module") != 0) ||
         !call->is_method || !call->enclosing_func_qn || !call->source_byte) {
         return false;
     }
@@ -2847,8 +2849,18 @@ bool cbm_pipeline_go_name_guess_foreign(cbm_pipeline_go_sites_t *sites,
         char package[CBM_SZ_1K];
         const char *type = NULL;
         if (strcmp(row->caller_qn, call->enclosing_func_qn) != 0 ||
-            strcmp(cbm_lsp_bare_segment(row->callee_qn), leaf) != 0 ||
-            !go_row_package(row, package, sizeof(package), &type)) {
+            strcmp(cbm_lsp_bare_segment(row->callee_qn), leaf) != 0) {
+            continue;
+        }
+        if (by_import) {
+            /* The operand is a local, not the import whose name it has. */
+            if (!row->reason || strcmp(row->reason, "unknown_receiver_type") != 0) {
+                return false;
+            }
+            foreign = true;
+            continue;
+        }
+        if (!go_row_package(row, package, sizeof(package), &type)) {
             continue;
         }
         if (!go_row_foreign(row, package, type, imports, imp_keys, imp_count, registry, gbuf,

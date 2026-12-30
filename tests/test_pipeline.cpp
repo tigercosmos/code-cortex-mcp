@@ -21383,6 +21383,80 @@ TEST(pipeline_go_one_implementer_of_project_interfaces_only) {
     return go_twins("implementer", go_one_implementer_files, go_one_implementer_check);
 }
 
+/* A local variable shadows the imported package of its name from its
+ * declaration on, never on the right side of its own declaration, never after
+ * the if / for / switch that declares it (upstream 010d7782). A call in a
+ * select case is a call like any other. */
+static const GoTwinFile go_shadow_files[] = {
+    {"go.mod", go_twin_mod},
+    {"metav1/object.go",
+     "package metav1\n\ntype Object interface {\n\tSetNamespace(ns string)\n}\n"},
+    {"meta/meta.go", "package meta\n\nimport \"example.com/demo/metav1\"\n\n"
+                     "type MetadataAccessor interface {\n\tSetNamespace(obj any, ns string)\n}\n\n"
+                     "func Accessor(obj any) (metav1.Object, error) { return nil, nil }\n\n"
+                     "func Items() []metav1.Object { return nil }\n\n"
+                     "func Other() {}\n\nfunc Helper() {}\n"},
+    {"pkg/pkg.go", "package pkg\n\nfunc Do() {}\n"},
+    {"app/other.go", "package app\n\ntype Other struct{}\n\nfunc (o *Other) Do() {}\n\n"
+                     "func (o *Other) Ready() chan int { return nil }\n"},
+    {"app/app.go",
+     "package app\n\nimport (\n\t\"example.com/demo/meta\"\n\t\"example.com/demo/metav1\"\n\t\"example.com/demo/pkg\"\n)\n\n"
+     "var _ metav1.Object\n\nfunc Short(obj any) {\n\tmeta, err := meta.Accessor(obj)\n\t_ = err\n"
+     "\tmeta.SetNamespace(\"ns\")\n}\n\n"
+     "func VarSpec(obj any) {\n\tvar meta, err = meta.Accessor(obj)\n\t_ = err\n"
+     "\tmeta.SetNamespace(\"ns\")\n}\n\n"
+     "func IfInit(obj any) {\n\tif meta, err := meta.Accessor(obj); err == nil {\n"
+     "\t\tmeta.SetNamespace(\"ns\")\n\t}\n\tmeta.Other()\n}\n\n"
+     "func Range() {\n\tfor _, meta := range meta.Items() {\n\t\tmeta.SetNamespace(\"ns\")\n\t}\n"
+     "\tmeta.Other()\n}\n\n"
+     "func Switch(obj any) {\n\tswitch meta, err := meta.Accessor(obj); err == nil {\n"
+     "\tcase true:\n\t\tmeta.SetNamespace(\"ns\")\n\t}\n\tmeta.Other()\n}\n\n"
+     "func TypeSwitch(obj any) {\n\tswitch meta, _ := meta.Accessor(obj); meta.(type) {\n"
+     "\tcase nil:\n\t\tmeta.SetNamespace(\"ns\")\n\t}\n\tmeta.Other()\n}\n\n"
+     "func Struct() {\n\tpkg := &Other{}\n\tpkg.Do()\n}\n\n"
+     "func Select() {\n\to := &Other{}\n\tselect {\n\tcase <-o.Ready():\n\t}\n}\n\n"
+     "func Untyped() {\n\tmeta := vendored()\n\tmeta.Helper()\n}\n\n"
+     "func Package(obj any) {\n\t_, _ = meta.Accessor(obj)\n\tmeta.Helper()\n\tpkg.Do()\n}\n"},
+    {"decoy/ready.go",
+     "package decoy\n\ntype A struct{}\n\nfunc (a *A) Ready() chan int { return nil }\n"},
+    {nullptr, nullptr}};
+
+static int go_shadow_check(sqlite3 *db, const char *mode) {
+    static const GoTwinWant want[] = {{"Short", "meta.Accessor", 1},
+                                      {"Short", "metav1.Object.SetNamespace", 1},
+                                      {"VarSpec", "meta.Accessor", 1},
+                                      {"VarSpec", "metav1.Object.SetNamespace", 1},
+                                      {"IfInit", "meta.Accessor", 1},
+                                      {"IfInit", "metav1.Object.SetNamespace", 1},
+                                      {"IfInit", "meta.Other", 1},
+                                      {"Range", "meta.Items", 1},
+                                      {"Range", "metav1.Object.SetNamespace", 1},
+                                      {"Range", "meta.Other", 1},
+                                      {"Switch", "meta.Accessor", 1},
+                                      {"Switch", "metav1.Object.SetNamespace", 1},
+                                      {"Switch", "meta.Other", 1},
+                                      {"TypeSwitch", "meta.Accessor", 1},
+                                      {"TypeSwitch", "metav1.Object.SetNamespace", 1},
+                                      {"TypeSwitch", "meta.Other", 1},
+                                      {"Struct", "app.Other.Do", 1},
+                                      {"Struct", "pkg.Do", 0},
+                                      {"Select", "app.Other.Ready", 1},
+                                      {"Untyped", "meta.Helper", 0},
+                                      {"Package", "meta.Accessor", 1},
+                                      {"Package", "meta.Helper", 1},
+                                      {"Package", "pkg.Do", 1},
+                                      {nullptr, nullptr, 0}};
+    int wrong = go_twin_expect(db, mode, want);
+    int decoy = go_twin_count(db, "SELECT count(*) FROM edges e JOIN nodes t ON t.id=e.target_id "
+                                  "WHERE e.type='CALLS' AND "
+                                  "t.qualified_name LIKE '%MetadataAccessor.SetNamespace'");
+    printf("  go shadowed imports (%s): decoy=%d\n", mode, decoy);
+    return wrong + (decoy == 0 ? 0 : 1);
+}
+
+TEST(pipeline_go_local_shadows_import) {
+    return go_twins("shadow", go_shadow_files, go_shadow_check);
+}
 
 SUITE(pipeline) {
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound);
@@ -21938,6 +22012,7 @@ SUITE(go_pipeline) {
     RUN_TEST(pipeline_go_foreign_receiver_without_go_mod);
     RUN_TEST(pipeline_go_non_test_never_calls_test);
     RUN_TEST(pipeline_go_one_implementer_of_project_interfaces_only);
+    RUN_TEST(pipeline_go_local_shadows_import);
 }
 
 /* ══════════════════════════════════════════════════════════════════

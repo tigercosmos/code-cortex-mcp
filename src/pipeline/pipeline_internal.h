@@ -382,7 +382,9 @@ void cbm_pipeline_go_sites_free(cbm_pipeline_go_sites_t *sites);
 /* Go: a selector call bound by name alone (unique_name, same_module) whose
  * receiver type or package the LSP rows of this call place outside the project:
  * `ctx.Done()` on a context.Context is not this project's Done, and
- * `time.Now()` not a Now of the caller's own package (upstream 87826359). False
+ * `time.Now()` not a Now of the caller's own package (upstream 87826359). Also
+ * one bound through an import whose operand is a local of that name and of
+ * unknown type (`meta, err := meta.Accessor(o); meta.SetNamespace(ns)`). False
  * when the type is unknown or any row names a project package. Both resolvers
  * call it, joined to drop_plain_call. */
 bool cbm_pipeline_go_name_guess_foreign(cbm_pipeline_go_sites_t *sites,
