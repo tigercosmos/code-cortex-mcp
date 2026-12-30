@@ -195,10 +195,13 @@ typedef struct {
     bool negated;           /* NOT prefix */
     const char **in_values; /* IN [...] list */
     int in_value_count;
-    /* EXISTS { (var)-[:value]->() } predicate (op=="EXISTS"): `variable` is the
-     * anchor, `value` the edge type (NULL = any), `exists_dir` the direction
+    /* EXISTS { (var)-[:A|B]->() } predicate (op=="EXISTS"): `variable` is the
+     * anchor, `in_values` the edge types (none = any), `exists_dir` the direction
      * (0 = outbound, 1 = inbound, 2 = any). */
     int exists_dir;
+    /* One-argument scalar function around the left side, e.g. type(r) or
+     * toLower(n.name). NULL = plain variable/property. */
+    const char *func;
 } cbm_condition_t;
 
 /* Expression tree for WHERE clause */
@@ -277,6 +280,12 @@ typedef struct {
     int limit;                                   /* 0 = default */
 } cbm_return_clause_t;
 
+/* One WITH stage and the WHERE that follows it. */
+typedef struct {
+    cbm_return_clause_t *clause;
+    cbm_where_clause_t *where;
+} cbm_with_stage_t;
+
 /* Full query AST */
 typedef struct cbm_query cbm_query_t;
 struct cbm_query {
@@ -292,6 +301,10 @@ struct cbm_query {
     /* UNWIND expr AS var */
     const char *unwind_expr;  /* expression (literal list or var ref) */
     const char *unwind_alias; /* variable name */
+    /* A chain of WITH stages: all but the last, in query order. The last one is
+     * with_clause / post_with_where. */
+    cbm_with_stage_t *earlier_with;
+    int earlier_with_count;
 };
 
 /* Convenience: access first pattern (backwards compat) */

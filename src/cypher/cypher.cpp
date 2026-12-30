@@ -445,7 +445,10 @@ typedef struct {
     int count;
     int pos;
     char error[CBM_SZ_512];
+    const cbm_query_t *scope; /* the block being read: what a WHERE may name */
 } parser_t;
+
+enum { EXISTS_DIR_OUT = 0, EXISTS_DIR_IN = 1, EXISTS_DIR_ANY = 2 };
 
 static const cbm_token_t *peek(parser_t *p) {
     if (p->pos >= p->count) {
@@ -771,6 +774,7 @@ static void expr_free(cbm_expr_t *e) {
             safe_str_free(&cur->cond.property);
             safe_str_free(&cur->cond.op);
             safe_str_free(&cur->cond.value);
+            safe_str_free(&cur->cond.func);
             for (int i = 0; i < cur->cond.in_value_count; i++) {
                 safe_str_free(&cur->cond.in_values[i]);
             }
@@ -853,6 +857,12 @@ static const char *unsupported_clause_error(cbm_token_type_t type) {
 
 /* Forward declarations for recursive descent */
 static cbm_expr_t *parse_or_expr(parser_t *p);
+
+/* One-argument scalar functions, shared with the RETURN item parser. */
+static bool is_named_func_call(parser_t *p);
+static int parse_named_func_item(parser_t *p, cbm_return_item_t *item);
+static bool is_string_func_tok(cbm_token_type_t t);
+static int parse_string_func_item(parser_t *p, cbm_return_item_t *item);
 
 /* Parse IN [val, val, ...] list. Returns expr_leaf or NULL on error. */
 static cbm_expr_t *parse_in_list(parser_t *p, cbm_condition_t *c) {
@@ -985,42 +995,234 @@ static void free_one_rel_pattern(cbm_rel_pattern_t *r) {
     memset(r, 0, sizeof(*r));
 }
 
-/* Parse a bounded EXISTS predicate: EXISTS { (anchor)-[:TYPE]->() } — a
- * single-hop, edge-type-specific existence check anchored on a bound variable
- * (e.g. WHERE NOT EXISTS { (f)<-[:CALLS]-() } finds functions with no callers).
- * Multi-hop / nested-WHERE EXISTS is intentionally unsupported. */
-static cbm_expr_t *parse_exists_predicate(parser_t *p, bool negated) {
-    advance(p); /* EXISTS */
-    if (!match(p, TOK_LBRACE)) {
-        snprintf(p->error, sizeof(p->error), "expected '{' after EXISTS at pos %d", peek(p)->pos);
-        return NULL;
+/* True when the WITH leaves `name` behind: an alias, or a variable it carried
+ * through whole. node_only: only what still is a node, not a computed value. */
+static bool with_binds_name(const cbm_return_clause_t *wc, const char *name, bool node_only) {
+    for (int i = 0; i < wc->count; i++) {
+        const cbm_return_item_t *item = &wc->items[i];
+        bool carried = item->variable && !item->func && !item->property && !item->kase;
+        const char *named = item->alias ? item->alias : carried ? item->variable : NULL;
+        if ((carried || !node_only) && named && strcmp(named, name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* True when an ORDER BY key of this WITH reads something the WITH does not
+ * project, so the row must carry the key's value along until the sort. */
+static bool with_sorts_unprojected(const cbm_return_clause_t *wc, const char *key) {
+    char var[CBM_SZ_256];
+    snprintf(var, sizeof(var), "%.*s", (int)strcspn(key, "."), key);
+    return !strchr(key, '(') && !with_binds_name(wc, key, false) &&
+           !with_binds_name(wc, var, false);
+}
+
+/* Does `name` mean anything to a WHERE at this point of the parse? The latest
+ * WITH decides when there is one; before that the patterns and UNWIND do. While
+ * a chained WITH is being read, its input is the stage before it. */
+static bool query_binds_name(const cbm_query_t *q, const char *name, bool node_only) {
+    if (!q || !name) {
+        return true;
+    }
+    const cbm_return_clause_t *wc = q->with_clause;
+    if (!wc && q->earlier_with_count > 0) {
+        wc = q->earlier_with[q->earlier_with_count - SKIP_ONE].clause;
+    }
+    if (wc) {
+        return with_binds_name(wc, name, node_only);
+    }
+    for (int i = 0; i < q->pattern_count; i++) {
+        for (int j = 0; j < q->patterns[i].node_count; j++) {
+            const char *var = q->patterns[i].nodes[j].variable;
+            if (var && strcmp(var, name) == 0) {
+                return true;
+            }
+        }
+        for (int j = 0; !node_only && j < q->patterns[i].rel_count; j++) {
+            const char *var = q->patterns[i].rels[j].variable;
+            if (var && strcmp(var, name) == 0) {
+                return true;
+            }
+        }
+    }
+    return !node_only && q->unwind_alias && strcmp(q->unwind_alias, name) == 0;
+}
+
+/* Parse an existence test: `EXISTS { [MATCH] (anchor)-[:TYPE]->() }` when
+ * `braced`, else the bare pattern `(anchor)-[:TYPE]->()`. Only a single hop
+ * from a bound variable is supported, e.g. WHERE NOT EXISTS { (f)<-[:CALLS]-() }
+ * finds functions with no callers. Anything this cannot evaluate (a label or
+ * property on the far node, more hops, a far variable that is already bound) is
+ * an error: dropping it would answer a different question. */
+static cbm_expr_t *parse_exists_predicate(parser_t *p, bool negated, bool braced) {
+    if (braced) {
+        advance(p); /* EXISTS */
+        if (!match(p, TOK_LBRACE)) {
+            snprintf(p->error, sizeof(p->error), "expected '{' after EXISTS at pos %d",
+                     peek(p)->pos);
+            return NULL;
+        }
+        match(p, TOK_MATCH);
     }
     cbm_node_pattern_t anchor = {0};
     cbm_rel_pattern_t rel = {0};
-    cbm_node_pattern_t far = {0};
-    if (parse_node(p, &anchor) < 0 || parse_rel(p, &rel) < 0 || parse_node(p, &far) < 0) {
-        free_one_node_pattern(&anchor);
-        free_one_rel_pattern(&rel);
-        free_one_node_pattern(&far);
-        snprintf(p->error, sizeof(p->error),
-                 "unsupported EXISTS pattern — only the single-hop form "
-                 "'(var)-[:TYPE]->()' is supported");
-        return NULL;
+    cbm_node_pattern_t target = {0};
+    bool single_hop = parse_node(p, &anchor) >= 0 && parse_rel(p, &rel) >= 0 &&
+                      parse_node(p, &target) >= 0 && !check(p, TOK_DASH) && !check(p, TOK_LT) &&
+                      anchor.variable && anchor.prop_count == 0 && rel.min_hops == SKIP_ONE &&
+                      rel.max_hops == SKIP_ONE && !target.label && target.prop_count == 0;
+    if (braced) {
+        /* New names are local to the braces and test nothing; a bound one, or
+         * one name for both, would be a join. */
+        single_hop =
+            single_hop && (!rel.variable || !query_binds_name(p->scope, rel.variable, false)) &&
+            (!target.variable || !query_binds_name(p->scope, target.variable, false)) &&
+            (!rel.variable || !target.variable || strcmp(rel.variable, target.variable) != 0);
+    } else {
+        single_hop = single_hop && !anchor.label && !rel.variable && !target.variable;
     }
-    expect(p, TOK_RBRACE);
-
-    cbm_condition_t c = {0};
-    c.negated = negated;
-    c.op = heap_strdup("EXISTS");
-    c.variable = heap_strdup(anchor.variable ? anchor.variable : "");
-    c.value = (rel.type_count > 0 && rel.types[0]) ? heap_strdup(rel.types[0]) : NULL;
-    c.exists_dir = (rel.direction && strcmp(rel.direction, "inbound") == 0) ? 1
-                   : (rel.direction && strcmp(rel.direction, "any") == 0)   ? 2
-                                                                            : 0;
+    cbm_expr_t *exists = NULL;
+    if (!single_hop) {
+        snprintf(p->error, sizeof(p->error),
+                 "unsupported EXISTS pattern — only the single-hop form '(var)-[:TYPE]->()' is "
+                 "supported");
+    } else if (!query_binds_name(p->scope, anchor.variable, true)) {
+        snprintf(p->error, sizeof(p->error),
+                 "variable '%s' in this pattern is not bound by an earlier MATCH or WITH",
+                 anchor.variable);
+    } else if (!braced || expect(p, TOK_RBRACE)) {
+        cbm_condition_t c = {0};
+        c.negated = negated && !anchor.label;
+        c.op = heap_strdup("EXISTS");
+        c.variable = heap_strdup(anchor.variable);
+        c.in_values = rel.types; /* the list moves to the condition */
+        c.in_value_count = rel.type_count;
+        rel.types = NULL;
+        rel.type_count = 0;
+        if (rel.direction && strcmp(rel.direction, "inbound") == 0) {
+            c.exists_dir = EXISTS_DIR_IN;
+        } else if (rel.direction && strcmp(rel.direction, "any") == 0) {
+            c.exists_dir = EXISTS_DIR_ANY;
+        }
+        exists = expr_leaf(c);
+        if (anchor.label) {
+            cbm_condition_t label = {0};
+            label.op = heap_strdup("HAS_LABEL");
+            label.variable = heap_strdup(anchor.variable);
+            label.value = heap_strdup(anchor.label);
+            exists = expr_binary(EXPR_AND, expr_leaf(label), exists);
+            exists = negated ? expr_not(exists) : exists;
+        }
+    }
     free_one_node_pattern(&anchor);
     free_one_rel_pattern(&rel);
-    free_one_node_pattern(&far);
-    return expr_leaf(c);
+    free_one_node_pattern(&target);
+    return exists;
+}
+
+/* Release what a condition owns when its parse gives up midway. */
+static void cond_fields_free(cbm_condition_t *c) {
+    safe_str_free(&c->variable);
+    safe_str_free(&c->property);
+    safe_str_free(&c->op);
+    safe_str_free(&c->value);
+    safe_str_free(&c->func);
+}
+
+/* The left side of a condition: var[.prop], a label test, or a one-argument
+ * function call. Returns 1 for a complete label test, 0 when an operator must
+ * follow, CBM_NOT_FOUND on error. */
+static int parse_condition_lhs(parser_t *p, cbm_condition_t *c) {
+    if (is_named_func_call(p) || is_string_func_tok(peek(p)->type)) {
+        cbm_return_item_t item = {0};
+        int rc = is_named_func_call(p) ? parse_named_func_item(p, &item)
+                                       : parse_string_func_item(p, &item);
+        c->variable = item.variable;
+        c->property = item.property;
+        c->func = item.func;
+        return rc < 0 ? CBM_NOT_FOUND : 0;
+    }
+    if (check(p, TOK_IDENT) && p->pos + SKIP_ONE < p->count &&
+        p->tokens[p->pos + SKIP_ONE].type == TOK_LPAREN) {
+        snprintf(p->error, sizeof(p->error),
+                 "unsupported function '%s' in WHERE (supported: type, labels, id, keys, "
+                 "properties, toLower, toUpper, toString, toInteger, toFloat, toBoolean, size, "
+                 "length, trim, ltrim, rtrim, reverse)",
+                 peek(p)->text);
+        return CBM_NOT_FOUND;
+    }
+
+    const cbm_token_t *var = expect(p, TOK_IDENT);
+    if (!var) {
+        return CBM_NOT_FOUND;
+    }
+    c->variable = heap_strdup(var->text);
+
+    /* Label test: WHERE n:Label (openCypher, #241). Modelled as a leaf with
+     * op="HAS_LABEL" and value=Label, evaluated against the bound node's label. */
+    if (match(p, TOK_COLON)) {
+        const cbm_token_t *lbl = expect(p, TOK_IDENT);
+        if (!lbl) {
+            return CBM_NOT_FOUND;
+        }
+        c->op = heap_strdup("HAS_LABEL");
+        c->value = heap_strdup(lbl->text);
+        return 1;
+    }
+
+    /* No dot: bare alias (e.g. post-WITH variable like "cnt") */
+    if (match(p, TOK_DOT)) {
+        const cbm_token_t *prop = expect(p, TOK_IDENT);
+        if (!prop) {
+            return CBM_NOT_FOUND;
+        }
+        c->property = heap_strdup(prop->text);
+    }
+    return 0;
+}
+
+/* The operator and right side of a condition. On error the fields of `c` are
+ * released and NULL is returned. */
+static cbm_expr_t *parse_condition_op(parser_t *p, cbm_condition_t *c) {
+    /* IS NULL / IS NOT NULL */
+    if (match(p, TOK_IS)) {
+        c->op = heap_strdup(match(p, TOK_NOT) ? "IS NOT NULL" : "IS NULL");
+        expect(p, TOK_NULL_KW);
+        return expr_leaf(*c);
+    }
+
+    /* IN [...] */
+    if (check(p, TOK_IN)) {
+        cbm_expr_t *leaf = parse_in_list(p, c);
+        if (!leaf) {
+            cond_fields_free(c);
+        }
+        return leaf;
+    }
+
+    /* Standard operators */
+    c->op = parse_comparison_op(p);
+    if (!c->op) {
+        snprintf(p->error, sizeof(p->error), "unexpected operator at pos %d", peek(p)->pos);
+        cond_fields_free(c);
+        return NULL;
+    }
+
+    /* Value */
+    if (check(p, TOK_STRING) || check(p, TOK_NUMBER)) {
+        c->value = heap_strdup(advance(p)->text);
+    } else if (match(p, TOK_TRUE)) {
+        c->value = heap_strdup("true");
+    } else if (match(p, TOK_FALSE)) {
+        c->value = heap_strdup("false");
+    } else {
+        snprintf(p->error, sizeof(p->error),
+                 "expected a string, number or boolean literal at pos %d", peek(p)->pos);
+        cond_fields_free(c);
+        return NULL;
+    }
+    return expr_leaf(*c);
 }
 
 static cbm_expr_t *parse_condition_expr(parser_t *p) {
@@ -1029,93 +1231,45 @@ static cbm_expr_t *parse_condition_expr(parser_t *p) {
 
     /* EXISTS { pattern } predicate (anchored single-hop existence). */
     if (check(p, TOK_EXISTS)) {
-        return parse_exists_predicate(p, negated);
-    }
-
-    const cbm_token_t *var = expect(p, TOK_IDENT);
-    if (!var) {
-        return NULL;
+        return parse_exists_predicate(p, negated, true);
     }
 
     cbm_condition_t c = {0};
     c.negated = negated;
-
-    /* Label test: WHERE n:Label (openCypher, #241). Modelled as a leaf with
-     * op="HAS_LABEL" and value=Label, evaluated against the bound node's label. */
-    if (check(p, TOK_COLON)) {
-        advance(p);
-        const cbm_token_t *lbl = expect(p, TOK_IDENT);
-        if (!lbl) {
-            return NULL;
-        }
-        c.variable = heap_strdup(var->text);
-        c.op = heap_strdup("HAS_LABEL");
-        c.value = heap_strdup(lbl->text);
-        return expr_leaf(c);
-    }
-
-    if (match(p, TOK_DOT)) {
-        const cbm_token_t *prop = expect(p, TOK_IDENT);
-        if (!prop) {
-            return NULL;
-        }
-        c.variable = heap_strdup(var->text);
-        c.property = heap_strdup(prop->text);
-    } else {
-        /* No dot: bare alias (e.g. post-WITH variable like "cnt") */
-        c.variable = heap_strdup(var->text);
-        c.property = NULL;
-    }
-
-    /* IS NULL / IS NOT NULL */
-    if (check(p, TOK_IS)) {
-        advance(p);
-        if (match(p, TOK_NOT)) {
-            c.op = heap_strdup("IS NOT NULL");
-            expect(p, TOK_NULL_KW);
-        } else {
-            expect(p, TOK_NULL_KW);
-            c.op = heap_strdup("IS NULL");
-        }
-        return expr_leaf(c);
-    }
-
-    /* IN [...] */
-    if (check(p, TOK_IN)) {
-        return parse_in_list(p, &c);
-    }
-
-    /* Standard operators */
-    c.op = parse_comparison_op(p);
-    if (!c.op) {
-        snprintf(p->error, sizeof(p->error), "unexpected operator at pos %d", peek(p)->pos);
-        safe_str_free(&c.variable);
-        safe_str_free(&c.property);
+    int lhs_rc = parse_condition_lhs(p, &c);
+    if (lhs_rc < 0) {
+        cond_fields_free(&c);
         return NULL;
     }
-
-    /* Value */
-    if (check(p, TOK_STRING) || check(p, TOK_NUMBER)) {
-        c.value = heap_strdup(advance(p)->text);
-    } else if (check(p, TOK_TRUE)) {
-        advance(p);
-        c.value = heap_strdup("true");
-    } else if (check(p, TOK_FALSE)) {
-        advance(p);
-        c.value = heap_strdup("false");
-    } else {
-        snprintf(p->error, sizeof(p->error), "expected value at pos %d", peek(p)->pos);
-        safe_str_free(&c.variable);
-        safe_str_free(&c.property);
-        safe_str_free(&c.op);
+    cbm_expr_t *leaf = lhs_rc > 0 ? expr_leaf(c) : parse_condition_op(p, &c);
+    /* A comparison on an unbound variable passes, which is right for an
+     * OPTIONAL MATCH that found nothing and wrong for a name the query never
+     * bound: that filter would pass every row. */
+    if (leaf && !query_binds_name(p->scope, leaf->cond.variable, false)) {
+        snprintf(p->error, sizeof(p->error),
+                 "variable '%s' is not in scope for WHERE — no earlier MATCH or WITH binds it",
+                 leaf->cond.variable);
+        expr_free(leaf);
         return NULL;
     }
-
-    return expr_leaf(c);
+    return leaf;
 }
 
 /* Atom: ( expr ) | condition */
 static cbm_expr_t *parse_atom_expr(parser_t *p) { // NOLINT(misc-no-recursion)
+    /* `(var)-` or `(var)<-` starts a bare pattern, the same test as EXISTS. */
+    int close = p->pos + SKIP_ONE;
+    while (close < p->count &&
+           (p->tokens[close].type == TOK_IDENT || p->tokens[close].type == TOK_COLON)) {
+        close++;
+    }
+    if (check(p, TOK_LPAREN) && close + SKIP_ONE < p->count &&
+        p->tokens[close].type == TOK_RPAREN &&
+        (p->tokens[close + SKIP_ONE].type == TOK_DASH ||
+         (p->tokens[close + SKIP_ONE].type == TOK_LT && close + PAIR_LEN < p->count &&
+          p->tokens[close + PAIR_LEN].type == TOK_DASH))) {
+        return parse_exists_predicate(p, false, false);
+    }
     if (match(p, TOK_LPAREN)) {
         cbm_expr_t *e = parse_or_expr(p);
         expect(p, TOK_RPAREN);
@@ -1902,8 +2056,21 @@ static int parse_post_where(parser_t *p, cbm_query_t *q, int *pat_cap) {
         return CBM_NOT_FOUND;
     }
     /* Optional WITH clause (standalone, not STARTS WITH) */
-    if (check(p, TOK_WITH) &&
-        (p->pos < PAIR_LEN || p->tokens[p->pos - SKIP_ONE].type != TOK_STARTS)) {
+    while (check(p, TOK_WITH) &&
+           (p->pos < PAIR_LEN || p->tokens[p->pos - SKIP_ONE].type != TOK_STARTS)) {
+        if (q->with_clause) {
+            cbm_with_stage_t *grown = (cbm_with_stage_t *)realloc(
+                q->earlier_with, ((size_t)q->earlier_with_count + SKIP_ONE) * sizeof(*grown));
+            if (!grown) {
+                return CBM_NOT_FOUND;
+            }
+            q->earlier_with = grown;
+            q->earlier_with[q->earlier_with_count].clause = q->with_clause;
+            q->earlier_with[q->earlier_with_count].where = q->post_with_where;
+            q->earlier_with_count++;
+            q->with_clause = NULL;
+            q->post_with_where = NULL;
+        }
         if (parse_return_or_with(p, &q->with_clause, true) < 0) {
             return CBM_NOT_FOUND;
         }
@@ -1941,6 +2108,7 @@ static int parse_query_block(parser_t *p, cbm_query_t **out) {
     }
 
     cbm_query_t *q = (cbm_query_t *)calloc(CBM_ALLOC_ONE, sizeof(cbm_query_t));
+    p->scope = q;
 
     if (check(p, TOK_UNWIND)) {
         parse_unwind_clause(p, q);
@@ -2021,23 +2189,15 @@ int cbm_parse(const cbm_token_t *tokens, int token_count, cbm_parse_result_t *ou
         tail->union_all = match(&p, TOK_ALL);
     }
 
-    /* Every token must be consumed. The grammar accepts at most one WITH and
-     * treats RETURN as optional, so a query with a second WITH stage, or any
-     * typo after RETURN, used to stop parsing there and succeed anyway. The
-     * dropped tail took the filter and the RETURN with it, and the engine
+    /* Every token must be consumed. The grammar treats RETURN as optional, so
+     * a query with any typo after RETURN used to stop parsing there and
+     * succeed anyway. The dropped tail took the filter and the RETURN with it, and the engine
      * answered from the fragment it had parsed with its default projection:
      * success with wrong rows, which is worse than a refusal. */
     if (peek(&p)->type != TOK_EOF) {
-        /* Mention the one-WITH limit only when a standalone WITH really sits in
-         * the unread tail; a WITH straight after STARTS is the STARTS WITH
-         * operator, the same guard parse_post_where uses. */
         const char *hint = "";
-        for (int i = p.pos; i < p.count; i++) {
-            if (p.tokens[i].type == TOK_WITH &&
-                (i == 0 || p.tokens[i - SKIP_ONE].type != TOK_STARTS)) {
-                hint = " Note that only one WITH clause is supported.";
-                break;
-            }
+        if (tail->with_clause && (check(&p, TOK_MATCH) || check(&p, TOK_OPTIONAL))) {
+            hint = " Note that a MATCH after WITH is not supported.";
         }
         snprintf(p.error, sizeof(p.error),
                  "unexpected input at pos %d ('%s') — the query was not fully parsed.%s",
@@ -2096,6 +2256,7 @@ static void free_where(cbm_where_clause_t *w) {
         safe_str_free(&w->conditions[i].property);
         safe_str_free(&w->conditions[i].op);
         safe_str_free(&w->conditions[i].value);
+        safe_str_free(&w->conditions[i].func);
         for (int j = 0; j < w->conditions[i].in_value_count; j++) {
             safe_str_free(&w->conditions[i].in_values[j]);
         }
@@ -2154,6 +2315,11 @@ void cbm_query_free(cbm_query_t *q) {
         free_where(q->where);
         free_where(q->post_with_where);
         free_return_clause(q->with_clause);
+        for (int i = 0; i < q->earlier_with_count; i++) {
+            free_where(q->earlier_with[i].where);
+            free_return_clause(q->earlier_with[i].clause);
+        }
+        free(q->earlier_with);
         free_return_clause(q->ret);
         safe_str_free(&q->unwind_expr);
         safe_str_free(&q->unwind_alias);
@@ -2475,8 +2641,25 @@ static void binding_take_node(binding_t *b, const char *var, cbm_node_t *node) {
     b->var_count++;
 }
 
-/* Resolve the actual property value for a condition from a binding */
-static const char *resolve_condition_value(const cbm_condition_t *c, binding_t *b) {
+static const char *project_item(binding_t *b, cbm_return_item_t *item, char *func_buf,
+                                size_t buf_sz);
+static bool binding_var_is_bound(binding_t *b, const char *var, const char *prop);
+
+/* Resolve the actual property value for a condition from a binding; NULL when
+ * the variable is unbound (an OPTIONAL MATCH that found no row). func_buf holds
+ * a function's result. */
+static const char *resolve_condition_value(const cbm_condition_t *c, binding_t *b, char *func_buf,
+                                           size_t buf_sz) {
+    if (c->func) {
+        if (!binding_var_is_bound(b, c->variable, c->property)) {
+            return NULL;
+        }
+        cbm_return_item_t item = {0};
+        item.variable = c->variable;
+        item.property = c->property;
+        item.func = c->func;
+        return project_item(b, &item, func_buf, buf_sz);
+    }
     cbm_edge_t *e = binding_get_edge(b, c->variable);
     if (e) {
         return edge_prop(e, c->property);
@@ -2578,6 +2761,40 @@ static bool eval_comparison_op(const char *op, const char *actual, const char *e
     return false;
 }
 
+/* EXISTS { (var)-[:TYPE]->() }: does the bound node have an edge of one of the
+ * given types (any type when none is given) in the requested direction? */
+static bool eval_exists(const cbm_condition_t *c, binding_t *b) {
+    cbm_node_t *n = binding_get(b, c->variable);
+    if (!n || !b->store) {
+        return false;
+    }
+    int i = 0;
+    do {
+        const char *type = i < c->in_value_count ? c->in_values[i] : NULL;
+        for (int inbound = 0; inbound <= 1; inbound++) {
+            if (c->exists_dir == (inbound ? EXISTS_DIR_OUT : EXISTS_DIR_IN)) {
+                continue;
+            }
+            cbm_edge_t *edges = NULL;
+            int cnt = 0;
+            if (type && inbound) {
+                cbm_store_find_edges_by_target_type(b->store, n->id, type, &edges, &cnt);
+            } else if (type) {
+                cbm_store_find_edges_by_source_type(b->store, n->id, type, &edges, &cnt);
+            } else if (inbound) {
+                cbm_store_find_edges_by_target(b->store, n->id, &edges, &cnt);
+            } else {
+                cbm_store_find_edges_by_source(b->store, n->id, &edges, &cnt);
+            }
+            cbm_store_free_edges(edges, cnt);
+            if (cnt > 0) {
+                return true;
+            }
+        }
+    } while (++i < c->in_value_count);
+    return false;
+}
+
 /* Evaluate a WHERE condition against a binding */
 static bool eval_condition(const cbm_condition_t *c, binding_t *b) {
     /* Label test: WHERE n:Label (#241) — compare the bound node's label
@@ -2588,39 +2805,13 @@ static bool eval_condition(const cbm_condition_t *c, binding_t *b) {
         return c->negated ? !result : result;
     }
 
-    /* EXISTS { (var)-[:TYPE]->() }: does the bound node have any edge of the
-     * given type in the requested direction? (dir 0=out, 1=in, 2=any) */
     if (strcmp(c->op, "EXISTS") == 0) {
-        cbm_node_t *n = binding_get(b, c->variable);
-        bool result = false;
-        if (n && b->store) {
-            cbm_edge_t *edges = NULL;
-            int cnt = 0;
-            if (c->exists_dir != 1) { /* outbound or any */
-                if (c->value) {
-                    cbm_store_find_edges_by_source_type(b->store, n->id, c->value, &edges, &cnt);
-                } else {
-                    cbm_store_find_edges_by_source(b->store, n->id, &edges, &cnt);
-                }
-                result = cnt > 0;
-                cbm_store_free_edges(edges, cnt);
-            }
-            if (!result && c->exists_dir != 0) { /* inbound or any */
-                edges = NULL;
-                cnt = 0;
-                if (c->value) {
-                    cbm_store_find_edges_by_target_type(b->store, n->id, c->value, &edges, &cnt);
-                } else {
-                    cbm_store_find_edges_by_target(b->store, n->id, &edges, &cnt);
-                }
-                result = cnt > 0;
-                cbm_store_free_edges(edges, cnt);
-            }
-        }
+        bool result = eval_exists(c, b);
         return c->negated ? !result : result;
     }
 
-    const char *actual = resolve_condition_value(c, b);
+    char func_buf[CBM_SZ_512];
+    const char *actual = resolve_condition_value(c, b, func_buf, sizeof(func_buf));
     if (!actual) {
         return true;
     }
@@ -3584,8 +3775,27 @@ static void key_index_free(cypher_key_index_t *ix) {
 
 /* ── Result postprocessing helpers ─────────────────────────────── */
 
-/* Find the column index for ORDER BY, checking both column names and aliases.
- * Returns -1 if not found. */
+/* True when the ORDER BY key spells the expression this item projects, so the
+ * item's column is the key even under an alias: `RETURN count(g) AS n ORDER BY
+ * count(g)`. */
+static bool item_is_order_key(const cbm_return_item_t *item, const char *key) {
+    if (item->kase || item->args || item->distinct || !item->variable ||
+        (item->func && item->property)) {
+        return false;
+    }
+    char expr[CBM_SZ_256];
+    if (item->func) {
+        snprintf(expr, sizeof(expr), "%s(%s)", item->func, item->variable);
+    } else if (item->property) {
+        snprintf(expr, sizeof(expr), "%s.%s", item->variable, item->property);
+    } else {
+        snprintf(expr, sizeof(expr), "%s", item->variable);
+    }
+    return strcmp(expr, key) == 0;
+}
+
+/* Find the column index for ORDER BY, checking column names, aliases and the
+ * projected expressions. Returns -1 if not found. */
 static int rb_find_order_column(const result_builder_t *rb, const cbm_return_clause_t *ret,
                                 const char *key) {
     for (int ci = 0; ci < rb->col_count; ci++) {
@@ -3595,6 +3805,11 @@ static int rb_find_order_column(const result_builder_t *rb, const cbm_return_cla
     }
     for (int ci = 0; ci < ret->count; ci++) {
         if (ret->items[ci].alias && strcmp(ret->items[ci].alias, key) == 0) {
+            return ci;
+        }
+    }
+    for (int ci = 0; ci < ret->count; ci++) {
+        if (item_is_order_key(&ret->items[ci], key)) {
             return ci;
         }
     }
@@ -3662,9 +3877,9 @@ static void rb_apply_order_by(result_builder_t *rb, const cbm_return_clause_t *r
     if (ret->order_key_count == 0) {
         return;
     }
-    /* Resolve every key up front; an unresolvable key is skipped, matching the
-     * single-key forgiveness (sorting on what can be resolved beats dropping
-     * the whole ORDER BY). */
+    /* Resolve every key up front. A key the RETURN does not project has a hidden
+     * column (ret_sink_init) and check_projection_scope refuses what cannot get
+     * one, so the skip below never fires. */
     int cols[CBM_CYPHER_ORDER_KEYS_MAX];
     bool numeric[CBM_CYPHER_ORDER_KEYS_MAX];
     bool descs[CBM_CYPHER_ORDER_KEYS_MAX];
@@ -4526,6 +4741,26 @@ static void with_sink_init(with_sink_t *s, cbm_return_clause_t *wc) {
     }
 }
 
+/* True when every item is an aggregate, so the whole input is one group. */
+static bool aggregates_only(const cbm_return_clause_t *clause) {
+    for (int ci = 0; ci < clause->count; ci++) {
+        if (!is_aggregate_func(clause->items[ci].func)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* What an ungrouped aggregate answers when no binding reached it (#2742): count
+ * and sum are 0, collect is an empty list, and avg/min/max have no value,
+ * rendered as "" like any other null. */
+static const char *empty_aggregate(const char *func) {
+    if (strcmp(func, "COUNT") == 0 || strcmp(func, "SUM") == 0) {
+        return "0";
+    }
+    return strcmp(func, "COLLECT") == 0 ? "[]" : "";
+}
+
 /* One projected row per aggregation group, in first-seen group order. */
 static binding_t *with_agg_rows(with_sink_t *s, int *vcount) {
     cbm_return_clause_t *wc = s->wc;
@@ -4561,6 +4796,17 @@ static binding_t *with_agg_rows(with_sink_t *s, int *vcount) {
         }
         vbindings[(*vcount)++] = vb;
     }
+    /* No grouping key: the input is one group even when it is empty. */
+    if (agg_cnt == 0 && aggregates_only(wc)) {
+        binding_t vb = {0};
+        vb.store = s->store;
+        for (int ci = 0; ci < wc->count; ci++) {
+            char name_buf[CBM_SZ_256];
+            const char *alias = resolve_item_alias(&wc->items[ci], name_buf, sizeof(name_buf));
+            with_add_vbinding_var(&vb, alias, empty_aggregate(wc->items[ci].func));
+        }
+        vbindings[(*vcount)++] = vb;
+    }
     return vbindings;
 }
 
@@ -4593,6 +4839,14 @@ static void execute_with_simple(cbm_return_clause_t *wc, binding_t *bindings, in
             const char *val =
                 project_item(&bindings[bi], &wc->items[ci], func_buf, sizeof(func_buf));
             with_add_vbinding_var(&vb, alias, val);
+        }
+        /* The sort runs on the projected rows, after the pattern variables are
+         * gone: carry the value of a key the WITH does not project. */
+        for (int k = 0; k < wc->order_key_count; k++) {
+            if (with_sorts_unprojected(wc, wc->order_keys[k])) {
+                with_add_vbinding_var(&vb, wc->order_keys[k],
+                                      order_key_value(&bindings[bi], wc->order_keys[k]));
+            }
         }
         vbindings[(*vcount)++] = vb;
     }
@@ -4715,7 +4969,8 @@ static void with_apply_distinct(cbm_return_clause_t *wc, binding_t *vbindings, i
 /* The WITH output once every binding has been fed: projected rows (one per
  * group or per binding), de-duplicated, sorted, skipped/limited and filtered
  * by the post-WITH WHERE. The caller owns the returned rows. */
-static binding_t *with_sink_finish(with_sink_t *s, cbm_query_t *q, int *out_count) {
+static binding_t *with_sink_finish(with_sink_t *s, const cbm_where_clause_t *where,
+                                   int *out_count) {
     cbm_return_clause_t *wc = s->wc;
     binding_t *vbindings = s->vbindings;
     int vcount = s->vcount;
@@ -4739,8 +4994,8 @@ static binding_t *with_sink_finish(with_sink_t *s, cbm_query_t *q, int *out_coun
 
     with_sort_skip_limit(wc, vbindings, &vcount);
 
-    if (q->post_with_where) {
-        filter_bindings_where(q->post_with_where, vbindings, &vcount);
+    if (where) {
+        filter_bindings_where(where, vbindings, &vcount);
     }
 
     *out_count = vcount;
@@ -4881,6 +5136,10 @@ static void project_star_row(binding_t *b, const char **vars, int vc, const char
  * aggregation groups, bindings seen), so a chunked run yields exactly the
  * rows, row order and first-seen group order of a single pass over all
  * bindings. A query with a WITH feeds the WITH rows once. */
+/* Set when a RETURN with ORDER BY met more rows than the ceiling in this
+ * execution: the sort did not see them all, so cbm_cypher_execute warns. */
+static thread_local bool g_cypher_sort_capped = false;
+
 typedef enum {
     RET_SINK_DEFAULT, /* no RETURN: name, qualified_name, label per pattern-0 var */
     RET_SINK_SIMPLE,
@@ -4908,6 +5167,11 @@ typedef struct {
     int agg_count;
     int agg_cap;
     cypher_key_index_t groups;
+    /* ORDER BY keys the RETURN does not project: extra columns after the
+     * `visible` ones, dropped once the rows are sorted. */
+    int visible;
+    const char *hidden_keys[CBM_CYPHER_ORDER_KEYS_MAX];
+    int hidden_count;
 } ret_sink_t;
 
 /* RETURN * after a WITH.
@@ -4927,7 +5191,6 @@ static void ret_sink_init_star_after_with(ret_sink_t *s, const cbm_query_t *q) {
         s->vars[i] = resolve_item_alias(&wc->items[i], s->names[i], sizeof(s->names[i]));
     }
     rb_set_columns(s->rb, s->vars, s->vc);
-    s->cap = s->max_rows;
     rb_distinct_init(&s->seen, s->ret && s->ret->distinct);
 }
 
@@ -4937,13 +5200,7 @@ static void ret_sink_init_star(ret_sink_t *s, const cbm_query_t *q) {
     collect_pattern_vars(q, false, &pv);
     s->vc = pattern_vars_distinct_names(&pv, s->vars);
     build_star_columns(s->rb, s->vars, s->vc);
-    const cbm_return_clause_t *ret = s->ret;
-    s->cap = s->max_rows;
-    if (ret && ret->limit > 0 && ret->limit <= s->max_rows && ret->order_key_count == 0 &&
-        ret->skip <= 0) {
-        s->cap = ret->limit; /* DISTINCT: the cap counts distinct rows (#1364) */
-    }
-    rb_distinct_init(&s->seen, ret && ret->distinct);
+    rb_distinct_init(&s->seen, s->ret && s->ret->distinct);
 }
 
 /* Format an aggregate value into buf based on function name */
@@ -5145,30 +5402,11 @@ static void ret_agg_emit_row(cbm_return_clause_t *ret, ret_agg_entry_t *agg, res
     rb_add_row(rb, row);
 }
 
-/* True when every RETURN item is an aggregate, so the whole input is one group. */
-static bool ret_agg_is_ungrouped(const cbm_return_clause_t *ret) {
-    for (int ci = 0; ci < ret->count; ci++) {
-        if (!is_aggregate_func(ret->items[ci].func)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-/* The one row an ungrouped aggregation answers when no binding reached it
- * (#2742): count and sum are 0, collect is an empty list, and avg/min/max have
- * no value, rendered as "" like any other null. */
+/* The one row an ungrouped aggregation answers over no rows. */
 static void ret_agg_emit_empty_row(cbm_return_clause_t *ret, result_builder_t *rb) {
     const char *row[CBM_SZ_32];
     for (int ci = 0; ci < ret->count && ci < CBM_SZ_32; ci++) {
-        const char *func = ret->items[ci].func;
-        if (strcmp(func, "COUNT") == 0 || strcmp(func, "SUM") == 0) {
-            row[ci] = "0";
-        } else if (strcmp(func, "COLLECT") == 0) {
-            row[ci] = "[]";
-        } else {
-            row[ci] = "";
-        }
+        row[ci] = empty_aggregate(ret->items[ci].func);
     }
     rb_add_row(rb, row);
 }
@@ -5261,7 +5499,14 @@ static void ret_sink_feed_rows(ret_sink_t *s, binding_t *bindings, int bind_coun
                 vals[i] = vn && vn->name ? vn->name : "";
             }
         }
+        char hidden_bufs[CBM_CYPHER_ORDER_KEYS_MAX][CBM_SZ_512];
+        for (int h = 0; h < s->hidden_count; h++) {
+            snprintf(hidden_bufs[h], sizeof(hidden_bufs[h]), "%s",
+                     order_key_value(&bindings[bi], s->hidden_keys[h]));
+            vals[s->visible + h] = hidden_bufs[h];
+        }
         if (!rb_add_row_capped(s->rb, &s->seen, vals, s->cap)) {
+            g_cypher_sort_capped = g_cypher_sort_capped || s->ret->order_key_count > 0;
             s->done = true;
         }
     }
@@ -5329,30 +5574,42 @@ static void ret_sink_init(ret_sink_t *s, cbm_query_t *q, int max_rows, result_bu
             break;
         }
     }
-    if (ret->star) {
-        if (q->with_clause) {
-            ret_sink_init_star_after_with(s, q);
-        } else {
-            ret_sink_init_star(s, q);
+    if (ret->star && q->with_clause) {
+        ret_sink_init_star_after_with(s, q);
+    } else if (ret->star) {
+        ret_sink_init_star(s, q);
+    } else {
+        build_return_columns(rb, ret);
+        if (s->has_agg) {
+            s->kind = RET_SINK_AGG;
+            s->agg_cap = CBM_SZ_256;
+            s->aggs = (ret_agg_entry_t *)calloc(s->agg_cap, sizeof(ret_agg_entry_t));
+            if (!s->aggs) {
+                s->done = true;
+            }
+            return;
         }
-        return;
+        s->kind = RET_SINK_SIMPLE;
+        rb_distinct_init(&s->seen, ret->distinct);
     }
-    build_return_columns(rb, ret);
-    if (s->has_agg) {
-        s->kind = RET_SINK_AGG;
-        s->agg_cap = CBM_SZ_256;
-        s->aggs = (ret_agg_entry_t *)calloc(s->agg_cap, sizeof(ret_agg_entry_t));
-        if (!s->aggs) {
-            s->done = true;
+    if (ret->order_key_count > 0 || ret->skip > 0) {
+        /* The sort and the skip need every row first; max_rows cuts after. */
+        s->cap = CYPHER_RESULT_CEILING;
+    } else {
+        /* An explicit LIMIT wins over max_rows. DISTINCT: the cap counts
+         * distinct rows (#1364). */
+        s->cap = ret->limit > 0 ? ret->limit : max_rows;
+    }
+    s->visible = rb->col_count;
+    for (int k = 0; k < ret->order_key_count; k++) {
+        const char *key = ret->order_keys[k];
+        if (rb_find_order_column(rb, ret, key) < 0) {
+            s->hidden_keys[s->hidden_count++] = key;
+            rb->columns = (const char **)safe_realloc(
+                rb->columns, ((size_t)rb->col_count + SKIP_ONE) * sizeof(char *));
+            rb->columns[rb->col_count++] = heap_strdup(key);
         }
-        return;
     }
-    s->kind = RET_SINK_SIMPLE;
-    s->cap = max_rows;
-    if (ret->limit > 0 && ret->order_key_count == 0 && ret->skip <= 0) {
-        s->cap = ret->limit; /* DISTINCT: the cap counts distinct rows (#1364) */
-    }
-    rb_distinct_init(&s->seen, ret->distinct);
 }
 
 static void ret_sink_feed(ret_sink_t *s, binding_t *bindings, int bind_count) {
@@ -5394,7 +5651,7 @@ static void ret_sink_finish(ret_sink_t *s) {
          * empty; a grouped aggregation over no rows has no group to report.
          * Fork: not when the sink stopped early (deadline / OOM), where "0"
          * would be a made-up answer. */
-        if (s->agg_count == 0 && !s->done && ret_agg_is_ungrouped(ret)) {
+        if (s->agg_count == 0 && !s->done && aggregates_only(ret)) {
             ret_agg_emit_empty_row(ret, rb);
         }
     }
@@ -5407,6 +5664,15 @@ static void ret_sink_finish(ret_sink_t *s) {
     }
     rb_apply_order_by(rb, ret);
     rb_apply_skip_limit(rb, ret->skip, ret->limit >= 0 ? ret->limit : s->max_rows);
+    if (s->hidden_count > 0) {
+        for (int c = s->visible; c < rb->col_count; c++) {
+            for (int r = 0; r < rb->row_count; r++) {
+                safe_str_free(&rb->rows[r][c]);
+            }
+            safe_str_free(&rb->columns[c]);
+        }
+        rb->col_count = s->visible;
+    }
 }
 
 /* Cross-join node-only pattern into existing bindings. When `nvar` is
@@ -5781,10 +6047,36 @@ static void sink_feed(cypher_sink_t *s, binding_t *bindings, int bind_count) {
     }
 }
 
-static void sink_finish(cypher_sink_t *s, cbm_query_t *q) {
+static void sink_free(cypher_sink_t *s) {
+    if (s->with.wc) {
+        with_sink_free(&s->with);
+    }
+    ret_sink_free(&s->ret);
+}
+
+/* CBM_NOT_FOUND when a later WITH stage ran out of memory; the sink is freed. */
+static int sink_finish(cypher_sink_t *s, cbm_query_t *q) {
     if (s->with.wc) {
         int vcount = 0;
-        binding_t *vbindings = with_sink_finish(&s->with, q, &vcount);
+        binding_t *vbindings = NULL;
+        /* Each WITH stage consumes the finished rows of the one before it. */
+        for (int i = 0; i <= q->earlier_with_count; i++) {
+            bool last = i == q->earlier_with_count;
+            if (i > 0) {
+                with_sink_init(&s->with, last ? q->with_clause : q->earlier_with[i].clause);
+                with_sink_feed(&s->with, vbindings, vcount);
+                for (int bi = 0; bi < vcount; bi++) {
+                    binding_free(&vbindings[bi]);
+                }
+                free(vbindings);
+                if (s->with.oom) {
+                    sink_free(s);
+                    return CBM_NOT_FOUND;
+                }
+            }
+            vbindings = with_sink_finish(
+                &s->with, last ? q->post_with_where : q->earlier_with[i].where, &vcount);
+        }
         ret_sink_feed(&s->ret, vbindings, vcount);
         for (int bi = 0; bi < vcount; bi++) {
             binding_free(&vbindings[bi]);
@@ -5792,13 +6084,7 @@ static void sink_finish(cypher_sink_t *s, cbm_query_t *q) {
         free(vbindings);
     }
     ret_sink_finish(&s->ret);
-}
-
-static void sink_free(cypher_sink_t *s) {
-    if (s->with.wc) {
-        with_sink_free(&s->with);
-    }
-    ret_sink_free(&s->ret);
+    return 0;
 }
 
 /* Pattern 0's start nodes in scan_pattern_nodes' order, pulled a chunk at a
@@ -6020,7 +6306,8 @@ static int execute_single(cbm_store_t *store, cbm_query_t *q, const char *projec
     start_source_open(&src, store, project, &pat0->nodes[0]);
 
     cypher_sink_t sink;
-    with_sink_init(&sink.with, q->with_clause);
+    with_sink_init(&sink.with,
+                   q->earlier_with_count > 0 ? q->earlier_with[0].clause : q->with_clause);
     ret_sink_init(&sink.ret, q, max_rows, rb);
 
     /* Steps 2-4 per chunk: expand, late WHERE, WITH / RETURN. The pipeline
@@ -6035,7 +6322,7 @@ static int execute_single(cbm_store_t *store, cbm_query_t *q, const char *projec
     start_source_close(&src);
 
     if (rc == 0) {
-        sink_finish(&sink, q);
+        rc = sink_finish(&sink, q);
     } else {
         sink_free(&sink);
     }
@@ -6153,6 +6440,95 @@ static char *check_pattern_var_capacity(const cbm_query_t *q) {
     return var_capacity_error(pv.overflow_kind, edge ? CYP_MAX_EDGE_VARS : CYP_MAX_VARS);
 }
 
+static char *check_items_scope(const cbm_return_clause_t *clause, const char *name,
+                               const char *const *scope, int scope_n, const char *why) {
+    for (int i = 0; !clause->star && i < clause->count; i++) {
+        const char *var = scope_checkable_var(&clause->items[i]);
+        if (var && !scope_holds(scope, scope_n, var)) {
+            return scope_error(var, name, why);
+        }
+    }
+    return NULL;
+}
+
+/* True when one output row stands for several input rows, so a value the clause
+ * does not project has no single answer in it. */
+static bool clause_folds_rows(const cbm_return_clause_t *clause) {
+    for (int i = 0; i < clause->count; i++) {
+        if (is_aggregate_func(clause->items[i].func)) {
+            return true;
+        }
+    }
+    return clause->distinct;
+}
+
+/* An ORDER BY key that names no output of its clause: NULL when its value can
+ * be read from the clause's input rows, else why the sort cannot be done. */
+static char *check_unprojected_key(const cbm_return_clause_t *clause, const char *name,
+                                   const char *key, const char *const *scope, int scope_n,
+                                   const char *why) {
+    char buf[CBM_SZ_512];
+    if (strchr(key, '(') || clause_folds_rows(clause)) {
+        snprintf(buf, sizeof(buf), "ORDER BY %s: %s %s can only sort by the %s", key,
+                 strchr(key, '(') ? "a" : "an aggregating or DISTINCT", name,
+                 name[0] == 'W' ? "names it projects" : "columns it returns");
+        return heap_strdup(buf);
+    }
+    char var[CBM_SZ_256];
+    snprintf(var, sizeof(var), "%.*s", (int)strcspn(key, "."), key);
+    return scope_holds(scope, scope_n, var) ? NULL : scope_error(var, "ORDER BY", why);
+}
+
+static char *check_with_order(const cbm_return_clause_t *wc, const char *const *scope, int scope_n,
+                              const char *why) {
+    int carried = 0;
+    for (int k = 0; k < wc->order_key_count; k++) {
+        const char *key = wc->order_keys[k];
+        if (!strchr(key, '(') && !with_sorts_unprojected(wc, key)) {
+            continue;
+        }
+        char *err = check_unprojected_key(wc, "WITH", key, scope, scope_n, why);
+        if (err) {
+            return err;
+        }
+        carried++;
+    }
+    if (wc->count + carried > CYP_MAX_VARS) {
+        char buf[CBM_SZ_256];
+        snprintf(buf, sizeof(buf),
+                 "WITH projects %d names and sorts by %d more; at most %d fit in one row",
+                 wc->count, carried, CYP_MAX_VARS);
+        return heap_strdup(buf);
+    }
+    return NULL;
+}
+
+static char *check_return_order(const cbm_query_t *q, const char *const *scope, int scope_n,
+                                const char *why) {
+    if (q->ret->order_key_count == 0) {
+        return NULL;
+    }
+    result_builder_t columns;
+    rb_init(&columns);
+    if (!q->ret->star) {
+        build_return_columns(&columns, q->ret);
+    } else if (!q->with_clause) {
+        pattern_vars_t pv;
+        collect_pattern_vars(q, false, &pv);
+        const char *vars[CYP_MAX_VARS + CYP_MAX_EDGE_VARS];
+        build_star_columns(&columns, vars, pattern_vars_distinct_names(&pv, vars));
+    } /* RETURN * after a WITH: its names are the scope */
+    char *err = NULL;
+    for (int k = 0; !err && k < q->ret->order_key_count; k++) {
+        const char *key = q->ret->order_keys[k];
+        if (rb_find_order_column(&columns, q->ret, key) < 0) {
+            err = check_unprojected_key(q->ret, "RETURN", key, scope, scope_n, why);
+        }
+    }
+    rb_free(&columns);
+    return err;
+}
+
 /* Answers NULL when the query is fine, or a heap message naming the first
  * problem. Checks one query; the caller walks a UNION. */
 static char *check_projection_scope(const cbm_query_t *q) {
@@ -6161,43 +6537,45 @@ static char *check_projection_scope(const cbm_query_t *q) {
         return capacity_err;
     }
 
+    /* Parsed, but nothing runs them: an answer would be blank values. */
+    if (q->unwind_expr || q->unwind_alias) {
+        return heap_strdup("unsupported Cypher feature: UNWIND clause (filter with WHERE x.prop "
+                           "IN [...] instead)");
+    }
+    if (q->with_clause && !q->ret) {
+        return heap_strdup("a query cannot end with WITH: add a RETURN clause");
+    }
+
     pattern_vars_t pv;
     collect_pattern_vars(q, false, &pv);
     const char *declared[CYP_SCOPE_MAX_NAMES];
     int declared_n = collect_declared_names(q, &pv, declared);
 
-    /* A WITH still reads the pattern variables. */
-    if (q->with_clause && !q->with_clause->star) {
-        for (int i = 0; i < q->with_clause->count; i++) {
-            const char *var = scope_checkable_var(&q->with_clause->items[i]);
-            if (var && !scope_holds(declared, declared_n, var)) {
-                return scope_error(var, "WITH", "no pattern in this query names it");
-            }
-        }
-    }
-
-    if (!q->ret || q->ret->star) {
-        return NULL;
-    }
-
-    /* A RETURN after a WITH reads only what the WITH left behind. */
+    /* The first WITH reads the pattern variables, each later one and the RETURN
+     * only what the WITH before it left behind. */
     const char *after_with[CYP_SCOPE_MAX_NAMES];
     const char *const *scope = declared;
     int scope_n = declared_n;
-    if (q->with_clause) {
-        scope_n = collect_with_names(q->with_clause, after_with, CYP_SCOPE_MAX_NAMES);
-        scope = after_with;
-    }
-
-    for (int i = 0; i < q->ret->count; i++) {
-        const char *var = scope_checkable_var(&q->ret->items[i]);
-        if (var && !scope_holds(scope, scope_n, var)) {
-            return scope_error(var, "RETURN",
-                               q->with_clause ? "the WITH clause did not carry it through"
-                                              : "no pattern in this query names it");
+    const char *why = "no pattern in this query names it";
+    for (int stage = 0; q->with_clause && stage <= q->earlier_with_count; stage++) {
+        const cbm_return_clause_t *wc =
+            stage < q->earlier_with_count ? q->earlier_with[stage].clause : q->with_clause;
+        char *err = check_items_scope(wc, "WITH", scope, scope_n, why);
+        if (!err) {
+            err = check_with_order(wc, scope, scope_n, why);
         }
+        if (err) {
+            return err;
+        }
+        scope_n = collect_with_names(wc, after_with, CYP_SCOPE_MAX_NAMES);
+        scope = after_with;
+        why = "the WITH clause did not carry it through";
     }
-    return NULL;
+    if (!q->ret) {
+        return NULL;
+    }
+    char *err = check_items_scope(q->ret, "RETURN", scope, scope_n, why);
+    return err ? err : check_return_order(q, scope, scope_n, why);
 }
 
 int cbm_cypher_execute(cbm_store_t *store, const char *query, const char *project, int max_rows,
@@ -6209,6 +6587,7 @@ int cbm_cypher_execute(cbm_store_t *store, const char *query, const char *projec
     g_cypher_regex_invalid = false;
     g_cypher_regex_invalid_pattern[0] = '\0';
     g_cypher_scan_error[0] = '\0';
+    g_cypher_sort_capped = false;
     cypher_deadline_arm(); /* #601: start the wall-clock budget for this query */
     /* Non-positive means the ceiling, and nothing above the ceiling is ever
      * materialized anyway. */
@@ -6324,6 +6703,13 @@ int cbm_cypher_execute(cbm_store_t *store, const char *query, const char *projec
                  "%s=~ pattern '%s' is not a valid POSIX extended regular expression — the "
                  "comparison evaluated to false on every row",
                  used ? "; " : "", g_cypher_regex_invalid_pattern);
+    }
+    if (g_cypher_sort_capped) {
+        size_t used = strlen(wbuf);
+        snprintf(wbuf + used, sizeof(wbuf) - used,
+                 "%sORDER BY sorted only the first %d matching rows — narrow the query for an "
+                 "exact order",
+                 used ? "; " : "", CYPHER_RESULT_CEILING);
     }
     if (wbuf[0]) {
         out->warning = heap_strdup(wbuf);
