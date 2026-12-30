@@ -19527,6 +19527,70 @@ TEST(pipeline_cpp_namespace_callers_join_the_engine) {
     PASS();
 }
 
+/* Expected CALLS edges of a C++ fixture. */
+typedef struct {
+    const char *caller;
+    const char *callee;
+    const char *props; /* substring the edge properties must hold, or NULL */
+    int want;
+} CppCallRow;
+
+static int check_cpp_call_rows(cbm_store_t *s, const char *project, bool parallel,
+                               const CppCallRow *rows, size_t count) {
+    int bad = 0;
+    for (size_t i = 0; i < count; i++) {
+        int got =
+            gt_edges_between(s, project, "CALLS", rows[i].caller, rows[i].callee, rows[i].props);
+        if (got != rows[i].want) {
+            printf("  [%s] %s -> %s%s: %d, want %d\n", parallel ? "parallel" : "sequential",
+                   rows[i].caller, rows[i].callee, rows[i].props ? rows[i].props : "", got,
+                   rows[i].want);
+            bad++;
+        }
+    }
+    return bad;
+}
+
+/* `Widget w(size);` reads as a prototype, but `size` is a parameter: w is a
+ * Widget, and w.draw() is Widget's, not the namesake a name guess finds. A row
+ * for the constructor (`Widget w(3);`) is no call site, so the parallel route
+ * still runs the cross-file step (upstream d76ca1ee6; the fork's site-coverage
+ * gate has the same effect). Sequential and parallel resolver. */
+static void write_cpp_constructed_variable_fixture(const char *tmp) {
+    write_temp_file(tmp, "lib/widget.h",
+                    "#pragma once\n"
+                    "struct Widget { Widget(int n) {} void draw() {} };\n");
+    write_temp_file(tmp, "app/decoy.h", "struct Decoy { void draw() {} };\n");
+    write_temp_file(tmp, "app/use.cpp",
+                    "#include \"../lib/widget.h\"\n"
+                    "#include \"decoy.h\"\n"
+                    "void from_param(int size) { Widget w(size); w.draw(); }\n");
+    write_temp_file(tmp, "app/literal.cpp",
+                    "#include \"../lib/widget.h\"\n"
+                    "#include \"decoy.h\"\n"
+                    "void from_literal() { Widget w(3); w.draw(); }\n");
+}
+
+static int check_cpp_constructed_variable(cbm_store_t *s, const char *project, bool parallel) {
+    static const CppCallRow rows[] = {
+        {".app.use.from_param", ".lib.widget.Widget.draw", "\"strategy\":\"lsp_", 1},
+        {".app.use.from_param", ".app.decoy.Decoy.draw", NULL, 0},
+        {".app.literal.from_literal", ".lib.widget.Widget.draw", "\"strategy\":\"lsp_", 1},
+        {".app.literal.from_literal", ".app.decoy.Decoy.draw", NULL, 0},
+    };
+    return check_cpp_call_rows(s, project, parallel, rows, sizeof(rows) / sizeof(rows[0]));
+}
+
+TEST(pipeline_cpp_variable_constructed_from_variables_is_typed) {
+    ASSERT_EQ(gt_run_fixture("/tmp/cbm_cpp_ctorvar_XXXXXX", write_cpp_constructed_variable_fixture,
+                             false, check_cpp_constructed_variable),
+              0);
+    ASSERT_EQ(gt_run_fixture("/tmp/cbm_cpp_ctorvarp_XXXXXX", write_cpp_constructed_variable_fixture,
+                             true, check_cpp_constructed_variable),
+              0);
+    PASS();
+}
+
 /* The preprocessed view of a C file reads a function whose name a macro
  * rewrites (`#define luaI_openlib luaL_openlib`, redis's lauxlib.c; xxhash's
  * XXH_NAME2 renames) under the expanded name, which no node carries: every
@@ -22353,6 +22417,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_cpp_gtest_view_guard_helper_on_test_line);
     RUN_TEST(pipeline_cpp_gtest_view_guard_shared_line_macro_head);
     RUN_TEST(pipeline_cpp_namespace_callers_join_the_engine);
+    RUN_TEST(pipeline_cpp_variable_constructed_from_variables_is_typed);
     RUN_TEST(pipeline_c_macro_renamed_function_has_one_caller);
     RUN_TEST(pipeline_cpp_crlf_string_splice_both_drivers_issue1546);
     RUN_TEST(pipeline_c_include_lookup_uses_repo_root);
