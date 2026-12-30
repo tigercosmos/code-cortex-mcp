@@ -550,6 +550,15 @@ bool cbm_suppress_weak_member_match(bool enabled, bool is_method, const char *st
 bool cbm_go_suppress_weak_method_match(bool is_go, bool is_method, const char *strategy,
                                        double confidence);
 
+/* go/build compiles *_test.go files only into the package's test binary, so a
+ * file that is not one can never call a definition declared in one (upstream
+ * 059d64a0, #2037). True for such a Go target unless an lsp_* strategy found it:
+ * the sequential resolver emits those before its registry guards run. Pure;
+ * unit-tested in test_registry.cpp; wired in pass_calls.cpp and
+ * pass_parallel.cpp. */
+bool cbm_go_suppress_non_test_to_test(CBMLanguage lang, const char *caller_file,
+                                      const char *target_file, const char *strategy);
+
 /* Go: the import path of `package` (a path, or the name the file imports it by)
  * when no manifest of the project declares it and the import map binds no
  * package of the project to it. NULL otherwise, and in a tree without

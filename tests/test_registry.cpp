@@ -1747,6 +1747,26 @@ TEST(weak_call_guards_share_one_drop_list) {
     PASS();
 }
 
+TEST(go_non_test_file_never_calls_test_file) {
+    /* Go compiles *_test.go files into the test binary only (upstream 059d64a0). */
+    auto refused = [](CBMLanguage lang, const char *caller, const char *target,
+                      const char *strategy) {
+        return cbm_go_suppress_non_test_to_test(lang, caller, target, strategy);
+    };
+    ASSERT_TRUE(refused(CBM_LANG_GO, "pkg/a.go", "pkg/a_test.go", "same_module"));
+    ASSERT_TRUE(refused(CBM_LANG_GO, "pkg/a.go", "other/b_test.go", "unique_name"));
+    ASSERT_TRUE(refused(CBM_LANG_GO, "pkg/a.go", "pkg/a_test.go", NULL));
+    ASSERT_FALSE(refused(CBM_LANG_GO, "pkg/b_test.go", "pkg/a_test.go", "same_module"));
+    ASSERT_FALSE(refused(CBM_LANG_GO, "pkg/a.go", "pkg/b.go", "same_module"));
+    ASSERT_FALSE(refused(CBM_LANG_GO, "pkg/a.go", "pkg/latest.go", "same_module"));
+    /* The sequential resolver emits lsp_* answers before its registry guards. */
+    ASSERT_FALSE(refused(CBM_LANG_GO, "pkg/a.go", "pkg/a_test.go", "lsp_direct"));
+    ASSERT_FALSE(refused(CBM_LANG_PYTHON, "pkg/a.go", "pkg/a_test.go", "same_module"));
+    ASSERT_FALSE(refused(CBM_LANG_GO, NULL, "pkg/a_test.go", "same_module"));
+    ASSERT_FALSE(refused(CBM_LANG_GO, "pkg/a.go", NULL, "same_module"));
+    PASS();
+}
+
 TEST(go_bare_init_never_binds_init_namesake) {
     /* Go cannot refer to a package init function, and a method or field
      * named init needs a selector, so a bare `init` (a closure, a parameter,
@@ -2920,6 +2940,7 @@ SUITE(registry) {
     RUN_TEST(python_import_binding_contradicts_only_foreign_chains);
     RUN_TEST(python_external_base_contradicts_django_shapes);
     RUN_TEST(weak_call_guards_share_one_drop_list);
+    RUN_TEST(go_non_test_file_never_calls_test_file);
     RUN_TEST(go_bare_init_never_binds_init_namesake);
     RUN_TEST(go_suppress_drops_weak_selector_matches);
     RUN_TEST(go_suppress_keeps_typed_and_import_aware_matches);

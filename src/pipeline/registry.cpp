@@ -833,6 +833,23 @@ bool cbm_go_suppress_bare_init_bind(bool is_go, bool is_member, const char *name
     return false;
 }
 
+static bool go_is_test_file_path(const char *path) {
+    const size_t suffix_len = strlen("_test.go");
+    size_t len = path ? strlen(path) : 0;
+    return len >= suffix_len && strcmp(path + len - suffix_len, "_test.go") == 0;
+}
+
+bool cbm_go_suppress_non_test_to_test(CBMLanguage lang, const char *caller_file,
+                                      const char *target_file, const char *strategy) {
+    if (lang != CBM_LANG_GO || !caller_file || !caller_file[0]) {
+        return false;
+    }
+    if (strategy && strncmp(strategy, "lsp_", strlen("lsp_")) == 0) {
+        return false;
+    }
+    return go_is_test_file_path(target_file) && !go_is_test_file_path(caller_file);
+}
+
 /* Bare-call counterpart of the member guard above. A Python call `foo()` whose
  * callee identifier is bound as a parameter of an enclosing scope cannot be the
  * module-level `foo`: the parameter shadows it for the whole body. Binding such

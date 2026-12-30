@@ -3197,6 +3197,14 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
              * never a package init or a method found by name alone. */
             continue;
         }
+        if (target_node && source_node->id != target_node->id &&
+            cbm_go_suppress_non_test_to_test(lang, rel, target_node->file_path, res.strategy)) {
+            /* Same guard as pass_calls.cpp: no Go file outside the tests calls a
+             * definition of a _test.go file. */
+            emit_xlang_refused_route(ws->local_edge_buf, source_node, call, module_qn, rc->registry,
+                                     rc->main_gbuf, imp_keys, imp_vals, imp_count, lang);
+            continue;
+        }
         /* A textual resolution that landed on a struct Field: refused across
          * languages and for a bare C call; a C/C++ member call takes the Field
          * its object's type names, and with an untyped object only a member

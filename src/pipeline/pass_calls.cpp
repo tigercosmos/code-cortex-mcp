@@ -984,6 +984,17 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
                                        res.strategy, target_node->label)) {
         return 0;
     }
+    /* No Go file outside the tests calls a definition of a _test.go file
+     * (upstream 059d64a0). A route registration whose verb is also the name of a
+     * test helper still gets its Route. MUST match pass_parallel.cpp exactly. */
+    if (cbm_go_suppress_non_test_to_test(lang, rel, target_node->file_path, res.strategy)) {
+        if (unresolved_route_registration(call, lang)) {
+            handle_route_registration(ctx, call, source_node, module_qn, imp_keys, imp_vals,
+                                      imp_count, lang);
+            return SKIP_ONE;
+        }
+        return 0;
+    }
     /* A Java call never targets data — see cbm_java_suppress_call_to_data_member
      * (upstream f4c89711). The language gate lives here, as with the guards
      * above, and MUST match pass_parallel.cpp exactly or the two resolvers

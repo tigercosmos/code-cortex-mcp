@@ -21242,6 +21242,17 @@ static int go_twin_expect(sqlite3 *db, const char *mode, const GoTwinWant *want)
     return wrong;
 }
 
+/* The one number a query answers with; -1 when it fails. */
+static int go_twin_count(sqlite3 *db, const char *sql) {
+    sqlite3_stmt *stmt = nullptr;
+    int n = -1;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) == SQLITE_OK &&
+        sqlite3_step(stmt) == SQLITE_ROW)
+        n = sqlite3_column_int(stmt, 0);
+    sqlite3_finalize(stmt);
+    return n;
+}
+
 /* A selector call on a type or package of another module is not a call of the
  * one project definition with that name (upstream 87826359). The guess stays
  * where the LSP does not know the type or cannot rule the project out. */
@@ -21295,6 +21306,50 @@ TEST(pipeline_go_foreign_receiver_without_go_mod) {
     /* Only a package.json says which packages are the project's. */
     go_foreign_files[0] = {"web/package.json", "{\"name\":\"web\",\"version\":\"1.0.0\"}\n"};
     return go_twins("foreign_nomod", go_foreign_files, go_foreign_check);
+}
+
+/* A file that is not a test never calls a definition of a _test.go file
+ * (upstream 059d64a0); a route registration whose verb is also the name of a
+ * test helper keeps its Route. */
+static const GoTwinFile go_non_test_files[] = {
+    {"go.mod", go_twin_mod},
+    {"pkg/prod.go", "package pkg\n\nfunc Prod(x ExtClient) {\n\tx.TestHelper()\n\tx.MockOnly()\n"
+                    "\tRealFn()\n}\n"},
+    {"pkg/real.go", "package pkg\n\nfunc RealFn() {}\n"},
+    {"decoy/real.go", "package decoy\n\nfunc RealFn() {}\n\nfunc OtherProd() {}\n"},
+    {"pkg/prod_test.go", "package pkg\n\nfunc TestHelper() {}\n\ntype fake struct{}\n\n"
+                         "func (*fake) MockOnly() {}\n\nfunc (*fake) Post(p string, h any) {}\n"},
+    {"pkg/other_test.go", "package pkg\n\nfunc TestConsumer() {\n\tTestHelper()\n"
+                          "\t(&fake{}).MockOnly()\n}\n"},
+    {"pkg/routes.go", "package pkg\n\nfunc onOrder() {}\n\n"
+                      "func Routes(r ExtRouter) { r.Post(\"/api/orders\", onOrder) }\n"},
+    {"other/other.go", "package other\n\nfunc OtherProd() {}\n"},
+    {"other/other_test.go", "package other\n\nfunc OtherTestOnly() {}\n"},
+    {"pkg/cross.go",
+     "package pkg\n\nimport \"example.com/demo/other\"\n\n"
+     "func CrossProd(x ExtClient) {\n\tx.OtherTestOnly()\n\tother.OtherProd()\n}\n"},
+    {nullptr, nullptr}};
+
+static int go_non_test_check(sqlite3 *db, const char *mode) {
+    static const GoTwinWant want[] = {{"Prod", "pkg.TestHelper", 0},
+                                      {"Prod", "fake.MockOnly", 0},
+                                      {"CrossProd", "other.OtherTestOnly", 0},
+                                      {"Routes", "fake.Post", 0},
+                                      {"TestConsumer", "pkg.TestHelper", 1},
+                                      {"TestConsumer", "fake.MockOnly", 1},
+                                      {"Prod", "pkg.RealFn", 1},
+                                      {"Prod", "decoy.RealFn", 0},
+                                      {"CrossProd", "other.OtherProd", 1},
+                                      {"CrossProd", "decoy.OtherProd", 0},
+                                      {nullptr, nullptr, 0}};
+    int routes = go_twin_count(db, "SELECT count(*) FROM edges e JOIN nodes t ON t.id=e.target_id "
+                                   "WHERE e.type='HANDLES' AND t.name='/api/orders'");
+    printf("  go non-test (%s): routes=%d\n", mode, routes);
+    return go_twin_expect(db, mode, want) + (routes == 1 ? 0 : 1);
+}
+
+TEST(pipeline_go_non_test_never_calls_test) {
+    return go_twins("nontest", go_non_test_files, go_non_test_check);
 }
 
 
@@ -21850,6 +21905,7 @@ SUITE(go_pipeline) {
     RUN_TEST(pipeline_go_same_named_calls_keep_their_call_sites);
     RUN_TEST(pipeline_go_foreign_receiver_not_bound_by_name);
     RUN_TEST(pipeline_go_foreign_receiver_without_go_mod);
+    RUN_TEST(pipeline_go_non_test_never_calls_test);
 }
 
 /* ══════════════════════════════════════════════════════════════════
