@@ -22296,6 +22296,12 @@ TEST(pipeline_python_call_through_a_package_is_no_method) {
         "    return router.allow()\n",
         "class App:\n    def start(self):\n        return 1\n\n\napp = App()\n",
         "from app import app\n\n\ndef boot():\n    return app.start()\n"};
+    static const char *const bare_files[] = {"checks/__init__.py", "checks/registry.py", "bare.py"};
+    static const char *const bare_contents[] = {
+        obj_contents[1], obj_contents[2],
+        "from checks import register\n\n\ndef go():\n    register(go)\n"};
+    ASSERT_TRUE(py_fixture_expect(bare_files, bare_contents, 3, "bare.go", "CALLS", "register",
+                                  "checks.registry.Registry.register"));
     ASSERT_TRUE(py_fixture_expect(obj_files, obj_contents, 4, "app.go", "CALLS", "allow",
                                   "db.Router.allow"));
     ASSERT_TRUE(py_fixture_expect(obj_files, obj_contents, 4, "app.go", "CALLS", "register",

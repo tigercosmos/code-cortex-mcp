@@ -1779,6 +1779,43 @@ static bool py_module_attribute(const cbm_registry_t *r, const char *name, const
            !variable_below(r, resolved, name) && !variable_below(r, resolved, attr);
 }
 
+/* A Python call that found the Variable `variable` ("<module>.register") means
+ * what is assigned to it: `register = registry.register` in django.core.checks.
+ * The function or method of that name inside the variable's own module, the nearest
+ * one; the variable itself when there is none or two are equally near. */
+static const char *callable_behind_variable(const cbm_registry_t *r, const char *variable) {
+    const char *label = cbm_registry_label_of(r, variable);
+    const char *dot = strrchr(variable, '.');
+    const qn_array_t *named = dot ? (const qn_array_t *)cbm_ht_get(r->by_name, dot + 1) : NULL;
+    if (!label || strcmp(label, "Variable") != 0 || !named) {
+        return variable;
+    }
+    size_t scope = (size_t)(dot - variable) + SKIP_ONE; /* with the dot */
+    const char *best = NULL;
+    int best_depth = 0;
+    bool tied = false;
+    for (int i = 0; i < named->count; i++) {
+        const char *qn = named->items[i];
+        const char *l = cbm_registry_label_of(r, qn);
+        if (!l || strncmp(qn, variable, scope) != 0 ||
+            (strcmp(l, "Method") != 0 && strcmp(l, "Function") != 0)) {
+            continue;
+        }
+        int depth = 0;
+        for (const char *c = qn + scope; *c; c++) {
+            depth += *c == '.';
+        }
+        if (!best || depth < best_depth) {
+            best = qn;
+            best_depth = depth;
+            tied = false;
+        } else if (depth == best_depth) {
+            tied = true;
+        }
+    }
+    return best && !tied ? best : variable;
+}
+
 /* Strategy 1: Import map lookup (exact → suffix fallback) */
 static cbm_resolution_t resolve_import_map(const cbm_registry_t *r, const char *prefix,
                                            const char *suffix, const char *resolved,
@@ -3147,6 +3184,9 @@ static cbm_resolution_t registry_resolve_chain(const cbm_registry_t *r, const ch
     bool on_module =
         (rule & NAME_RULE_PY_DOTTED) && py_module_attribute(r, prefix, suffix, imported);
     cbm_resolution_t res = resolve_import_map(r, prefix, suffix, imported, on_module);
+    if (lang == CBM_LANG_PYTHON && res.qualified_name && res.qualified_name[0]) {
+        res.qualified_name = callable_behind_variable(r, res.qualified_name);
+    }
     if (!(res.qualified_name && res.qualified_name[0])) {
         /* Strategy 2: same module */
         res = resolve_same_module(r, callee_name, suffix, module_qn, scope_len);

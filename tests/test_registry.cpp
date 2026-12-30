@@ -1008,6 +1008,44 @@ TEST(resolve_import_map_suffix) {
     PASS();
 }
 
+/* A call through an import that lands on a variable means the callable in that
+ * variable's module (`register = registry.register`), never one of another
+ * module, and not one of two equally near. A reference keeps the variable. */
+TEST(resolve_import_map_call_goes_behind_a_variable) {
+    static const char *const rows[][3] = {
+        {"register", "p.checks.registry.register", "Variable"},
+        {"register", "p.checks.registry.Registry.register", "Method"},
+        {"register", "p.checks.other.deep.Reg.register", "Method"},
+        {"hook", "p.checks.hooks.hook", "Variable"},
+        {"hook", "p.checks.far.away.Thing.hook", "Method"},
+        {"pick", "p.checks.two.pick", "Variable"},
+        {"pick", "p.checks.two.A.pick", "Method"},
+        {"pick", "p.checks.two.B.pick", "Method"}};
+    static const char *const want[][2] = {
+        {"checks.register", "p.checks.registry.Registry.register"},
+        {"checks.hook", "p.checks.hooks.hook"},
+        {"checks.pick", "p.checks.two.pick"},
+        /* `from checks import register`, also `as reg`: bound to the variable. */
+        {"register", "p.checks.registry.Registry.register"},
+        {"reg", "p.checks.registry.Registry.register"}};
+    const char *keys[] = {"checks", "register", "reg"};
+    const char *vals[] = {"p.checks", "p.checks.registry.register", "p.checks.registry.register"};
+    cbm_registry_t *r = cbm_registry_new();
+    for (const auto &row : rows) {
+        cbm_registry_add(r, row[0], row[1], row[2]);
+    }
+    for (const auto &w : want) {
+        cbm_resolution_t call =
+            cbm_registry_resolve_call_lang(r, w[0], "p.app", keys, vals, 3, CBM_LANG_PYTHON);
+        ASSERT_STR_EQ(call.qualified_name, w[1]);
+    }
+    cbm_resolution_t ref =
+        cbm_registry_resolve_lang(r, "checks.register", "p.app", keys, vals, 3, CBM_LANG_PYTHON);
+    ASSERT_STR_EQ(ref.qualified_name, "p.checks.registry.register");
+    cbm_registry_free(r);
+    PASS();
+}
+
 /* `from django.db import transaction` binds `transaction` to the package, so
  * several definitions below it can end in the called name. The module of that
  * name wins, else the definition nearest the package, whichever file was read
@@ -2972,6 +3010,7 @@ SUITE(registry) {
     RUN_TEST(resolve_import_map_aliased_from_import);
     RUN_TEST(resolve_import_map_suffix);
     RUN_TEST(resolve_import_map_suffix_prefers_the_named_module);
+    RUN_TEST(resolve_import_map_call_goes_behind_a_variable);
     /* Import reachability */
     RUN_TEST(resolve_is_import_reachable);
     RUN_TEST(resolve_import_reachable_prefix);
