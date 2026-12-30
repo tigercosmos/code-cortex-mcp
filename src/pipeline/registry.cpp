@@ -3389,6 +3389,26 @@ bool cbm_suppress_ref_edge(CBMLanguage lang, bool is_member_access, const cbm_gb
            cbm_suppress_bare_field_ref(lang, is_member_access, target->label);
 }
 
+bool cbm_go_suppress_unexported_ref(CBMLanguage lang, const char *caller_file,
+                                    const cbm_gbuf_node_t *target) {
+    if (lang != CBM_LANG_GO || !caller_file || !target->name || !target->file_path) {
+        return false;
+    }
+    char first = target->name[0];
+    if (first != '_' && (first < 'a' || first > 'z')) {
+        return false;
+    }
+    size_t len = strlen(target->file_path);
+    if (len < strlen(".go") || strcmp(target->file_path + len - strlen(".go"), ".go") != 0) {
+        return false;
+    }
+    const char *here = strrchr(caller_file, '/');
+    const char *there = strrchr(target->file_path, '/');
+    size_t here_len = here ? (size_t)(here - caller_file) : 0;
+    size_t there_len = there ? (size_t)(there - target->file_path) : 0;
+    return here_len != there_len || strncmp(caller_file, target->file_path, here_len) != 0;
+}
+
 cbm_field_call_policy_t cbm_call_onto_field_policy(CBMLanguage caller_lang, const char *callee_text,
                                                    const char *target_label,
                                                    const char *target_file_path) {

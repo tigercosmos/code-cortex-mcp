@@ -21535,6 +21535,36 @@ TEST(pipeline_go_nethttp_client_calls) {
     return go_twins("nethttp", go_nethttp_files, go_nethttp_check);
 }
 
+/* A grouped var is a Variable of its package: the files of the package use and
+ * write it, and an unexported one is no target for the locals of its name in
+ * other packages. */
+static const GoTwinFile go_unexported_files[] = {
+    {"go.mod", go_twin_mod},
+    {"stock/stock.go", "package stock\n\nvar (\n\tcases = 1\n\tLimit = 2\n)\n"},
+    {"stock/use.go", "package stock\n\nfunc Use() int {\n\tcases = 3\n\treturn cases\n}\n"},
+    {"web/web.go", "package web\n\nimport \"example.com/demo/stock\"\n\n"
+                   "func Local() int {\n\tcases := 4\n\tcases = 5\n\treturn cases\n}\n\n"
+                   "func Exported() int { return stock.Limit }\n"},
+    {nullptr, nullptr}};
+
+static int go_unexported_check(sqlite3 *db, const char *mode) {
+#define GO_REF_COUNT(from, to)                                                                     \
+    "SELECT count(DISTINCT e.type) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON " \
+    "t.id=e.target_id WHERE e.type IN ('USAGE','WRITES') AND s.name='" from                        \
+    "' AND t.label='Variable' AND t.qualified_name LIKE '%." to "'"
+    int own = go_twin_count(db, GO_REF_COUNT("Use", "stock.cases"));
+    int foreign = go_twin_count(db, GO_REF_COUNT("Local", "stock.cases"));
+    int exported = go_twin_count(db, GO_REF_COUNT("Exported", "stock.Limit"));
+#undef GO_REF_COUNT
+    printf("  go unexported names (%s): own=%d foreign=%d exported=%d\n", mode, own, foreign,
+           exported);
+    return !(own == 2 && foreign == 0 && exported == 1);
+}
+
+TEST(pipeline_go_unexported_variable_stays_in_its_package) {
+    return go_twins("unexported", go_unexported_files, go_unexported_check);
+}
+
 SUITE(pipeline) {
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound);
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound_parallel);
@@ -22091,6 +22121,7 @@ SUITE(go_pipeline) {
     RUN_TEST(pipeline_go_one_implementer_of_project_interfaces_only);
     RUN_TEST(pipeline_go_local_shadows_import);
     RUN_TEST(pipeline_go_nethttp_client_calls);
+    RUN_TEST(pipeline_go_unexported_variable_stays_in_its_package);
 }
 
 /* ══════════════════════════════════════════════════════════════════

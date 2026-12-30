@@ -376,6 +376,13 @@ typedef struct {
 bool cbm_suppress_ref_edge(CBMLanguage lang, bool is_member_access, const cbm_gbuf_node_t *target,
                            cbm_lang_memo_t *memo);
 
+/* Go: a reference to an unexported name of another package, which no Go file can
+ * make: the name guess found a namesake of a local, a field or a package name.
+ * A package is a directory. Shared by the USAGE/READS/WRITES resolvers of
+ * pass_usages.cpp and pass_parallel.cpp. */
+bool cbm_go_suppress_unexported_ref(CBMLanguage lang, const char *caller_file,
+                                    const cbm_gbuf_node_t *target);
+
 /* What to do with a call whose registry resolution landed on a Field node.
  * Pure; unit-tested in test_registry.cpp. */
 typedef enum {

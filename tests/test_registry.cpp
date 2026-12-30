@@ -1767,6 +1767,25 @@ TEST(go_non_test_file_never_calls_test_file) {
     PASS();
 }
 
+TEST(go_unexported_name_stays_in_its_package) {
+    auto refused = [](CBMLanguage lang, const char *caller, const char *name, const char *file) {
+        cbm_gbuf_node_t node = {};
+        node.name = (char *)name;
+        node.file_path = (char *)file;
+        return cbm_go_suppress_unexported_ref(lang, caller, &node);
+    };
+    ASSERT_TRUE(refused(CBM_LANG_GO, "a/x.go", "cases", "b/y.go"));
+    ASSERT_TRUE(refused(CBM_LANG_GO, "a/x.go", "cases", "a/sub/y.go"));
+    ASSERT_TRUE(refused(CBM_LANG_GO, "x.go", "cases", "a/y.go"));
+    ASSERT_TRUE(refused(CBM_LANG_GO, "ab/x.go", "_cases", "ac/y.go"));
+    ASSERT_FALSE(refused(CBM_LANG_GO, "a/x.go", "cases", "a/y.go"));
+    ASSERT_FALSE(refused(CBM_LANG_GO, "x.go", "cases", "y.go"));
+    ASSERT_FALSE(refused(CBM_LANG_GO, "a/x.go", "Cases", "b/y.go"));
+    ASSERT_FALSE(refused(CBM_LANG_GO, "a/x.go", "cases", "b/y.c"));
+    ASSERT_FALSE(refused(CBM_LANG_PYTHON, "a/x.py", "cases", "b/y.go"));
+    PASS();
+}
+
 TEST(go_bare_init_never_binds_init_namesake) {
     /* Go cannot refer to a package init function, and a method or field
      * named init needs a selector, so a bare `init` (a closure, a parameter,
@@ -2941,6 +2960,7 @@ SUITE(registry) {
     RUN_TEST(python_external_base_contradicts_django_shapes);
     RUN_TEST(weak_call_guards_share_one_drop_list);
     RUN_TEST(go_non_test_file_never_calls_test_file);
+    RUN_TEST(go_unexported_name_stays_in_its_package);
     RUN_TEST(go_bare_init_never_binds_init_namesake);
     RUN_TEST(go_suppress_drops_weak_selector_matches);
     RUN_TEST(go_suppress_keeps_typed_and_import_aware_matches);
