@@ -4034,6 +4034,8 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
             free(file_qn);
         }
 
+        cbm_registry_index_file_begin(rc->main_gbuf, rel);
+
         char *module_qn =
             cbm_pipeline_fqn_module_dir(rc->project_name, rel, pp_module_is_dir(lang));
 
@@ -4175,6 +4177,7 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
         cbm_registry_import_map_cache_end();
         cbm_registry_resolve_cache_end();
         cbm_registry_include_scope_end();
+        cbm_registry_index_file_end();
 
         free(module_qn);
         free_import_map(imp_keys, imp_vals, imp_count);

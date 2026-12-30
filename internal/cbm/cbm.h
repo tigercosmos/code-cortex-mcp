@@ -610,6 +610,14 @@ const char *cbm_lsp_skip_reason_name(uint8_t reason);
  * Module/file identity is unchanged. NULL returns zero. */
 size_t cbm_fqn_symbol_scope_len(const char *module_qn);
 
+/* Whether the QNs of the definitions of the file at `rel_path` leave out its
+ * stem while its Module QN keeps it: `index` (index.ts, index.py, index.svelte;
+ * app/index.py defines proj.app.Child). The QN builders do so for a stem that
+ * is exactly `index`; the Module QN alone cannot tell app/x.index.py from
+ * app/x/index.py, so the path decides. On true `*scope_len` is the length of
+ * the prefix of `module_qn` those definitions carry. */
+bool cbm_fqn_index_scope(const char *rel_path, const char *module_qn, size_t *scope_len);
+
 typedef struct {
     CBMFieldType *items;
     int count;

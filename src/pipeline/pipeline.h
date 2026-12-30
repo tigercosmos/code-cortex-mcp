@@ -523,6 +523,15 @@ void cbm_registry_reach_cache_begin(int estimated_capacity);
  * scope (no include evidence). */
 void cbm_registry_include_scope_begin(const cbm_gbuf_t *gb, const cbm_gbuf_node_t *file_node);
 void cbm_registry_include_scope_end(void);
+
+/* The file whose names this thread resolves, when it is an index file
+ * (index.ts, index.py; no-op for any other). Its definitions are named under
+ * its directory, not under its Module QN, so the same-module step looks a name
+ * without a receiver up there too. Sibling files share that scope: the answer
+ * stands only when its node in `gb` lies in this very file (upstream
+ * 97dc6e8b). Thread-local, borrowed until _end. */
+void cbm_registry_index_file_begin(const cbm_gbuf_t *gb, const char *rel_path);
+void cbm_registry_index_file_end(void);
 void cbm_registry_reach_cache_end(void);
 
 /* Per-file import-map prefix → module-QN hash. Turns the linear

@@ -22386,6 +22386,39 @@ TEST(pipeline_python_http_client_object_sends_requests) {
     PASS();
 }
 
+/* The definitions of an index file are named under its directory (app/index.py
+ * defines app.Child), its Module QN is app.index. Its own names bind there and
+ * not in a sibling (upstream 97dc6e8b), and the Python LSP types its classes
+ * and names its callers there (upstream fedbd0b6). app/x.index.py keeps its
+ * stem, though its Module QN ends in `.index` too. */
+TEST(pipeline_index_file_owns_its_names) {
+    static const char *const files[] = {"app/base.py", "app/index.py", "app/x.index.py",
+                                        "app/zed.py", "web/a.ts", "web/index.ts"};
+    static const char *const contents[] = {
+        "class Base:\n    def ping(self):\n        return 1\n",
+        "from app.base import Base\n\n\nclass Child(Base):\n    def own(self):\n"
+        "        return self.ping()\n\n    def step():\n        return 1\n\n    first = step()\n\n\n"
+        "def use_new():\n    return Child().ping()\n\n\ndef use_ann(c: Child):\n    return c.ping()\n",
+        "from app.base import Base\n\n\nclass Kid(Base):\n    pass\n\n\n"
+        "def use_kid():\n    return Kid().ping()\n",
+        "class Zed:\n    def ping(self):\n        return 3\n\n    def step(self):\n        return 4\n",
+        "export function build() { return 2; }\n",
+        "export function build() { return 1; }\n"
+        "export function run() { return build(); }\n"};
+    static const char *const want[][3] = {
+        {"app.Child.own", "ping", "app.base.Base.ping"},
+        {"app.use_new", "ping", "app.base.Base.ping"},
+        {"app.use_ann", "ping", "app.base.Base.ping"},
+        {"app.index", "step", "app.Child.step"},
+        {"app.x.index.use_kid", "ping", "app.base.Base.ping"},
+        {"web.run", "build", "web.build"}};
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        ASSERT_TRUE(py_fixture_expect(files, contents, 6, want[i][0], "CALLS", want[i][1],
+                                      want[i][2]));
+    }
+    PASS();
+}
+
 SUITE(pipeline) {
     RUN_TEST(pipeline_python_bare_call_skips_method_guess);
     RUN_TEST(pipeline_python_class_body_call_keeps_sibling_method);
@@ -22394,6 +22427,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_python_call_through_a_package_is_no_method);
     RUN_TEST(pipeline_python_function_local_import_binds_in_its_def);
     RUN_TEST(pipeline_python_http_client_object_sends_requests);
+    RUN_TEST(pipeline_index_file_owns_its_names);
     /* end of the Python resolution block */
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound);
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound_parallel);

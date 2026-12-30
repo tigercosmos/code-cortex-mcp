@@ -179,10 +179,13 @@ static void py_scope_restore(PyLSPContext* ctx, CBMScope* saved) {
 /* Package symbols live under their package (`pkg.X` for pkg/__init__.py),
  * while the file keeps its raw Module identity (`pkg.__init__`). Only a
  * changed scope needs storage; failure is explicit, never a silent fallback
- * to the raw file scope (upstream 132ded8c). */
-static bool py_symbol_scope(CBMArena* arena, const char* module_qn, const char** out) {
+ * to the raw file scope (upstream 132ded8c). An index.py is scoped by its
+ * directory in the same way; only its path tells (upstream fedbd0b6). */
+static bool py_symbol_scope(CBMArena* arena, const char* module_qn, const char* rel_path,
+    const char** out) {
     *out = module_qn;
     size_t len = cbm_fqn_symbol_scope_len(module_qn);
+    (void)cbm_fqn_index_scope(rel_path, module_qn, &len);
     if (!module_qn || module_qn[len] == '\0') return true;
     char* scope = cbm_arena_strndup(arena, module_qn, len);
     if (!scope) return false;
@@ -190,8 +193,9 @@ static bool py_symbol_scope(CBMArena* arena, const char* module_qn, const char**
     return true;
 }
 
-void py_lsp_init(PyLSPContext* ctx, CBMArena* arena, const char* source, int source_len,
-    const CBMTypeRegistry* registry, const char* module_qn, CBMResolvedCallArray* out) {
+static void py_lsp_init_for_file(PyLSPContext* ctx, CBMArena* arena, const char* source,
+    int source_len, const CBMTypeRegistry* registry, const char* module_qn, const char* rel_path,
+    CBMResolvedCallArray* out) {
     if (!ctx) return;
     memset(ctx, 0, sizeof(PyLSPContext));
 #ifdef CBM_ENABLE_TEST_SEAMS
@@ -204,13 +208,18 @@ void py_lsp_init(PyLSPContext* ctx, CBMArena* arena, const char* source, int sou
     ctx->registry = registry;
     ctx->file_module_qn = module_qn;
     ctx->resolved_calls = out;
-    if (!py_symbol_scope(arena, module_qn, &ctx->module_qn)) {
+    if (!py_symbol_scope(arena, module_qn, rel_path, &ctx->module_qn)) {
         ctx->module_qn = module_qn;
         ctx->eval_failure = CBM_LSP_SCOPE_FAILED;
     }
     ctx->current_scope = cbm_scope_push(arena, NULL);
     const char* dbg = getenv("CBM_LSP_DEBUG");
     ctx->debug = dbg && dbg[0] && dbg[0] != '0';
+}
+
+void py_lsp_init(PyLSPContext* ctx, CBMArena* arena, const char* source, int source_len,
+    const CBMTypeRegistry* registry, const char* module_qn, CBMResolvedCallArray* out) {
+    py_lsp_init_for_file(ctx, arena, source, source_len, registry, module_qn, NULL, out);
 }
 
 enum { PY_IMPORT_FIRST_CAPACITY = 16 };
@@ -4440,7 +4449,7 @@ static bool py_register_def(CBMArena* arena, CBMTypeRegistry* reg, CBMDefinition
 /* ── cbm_run_py_lsp: single-file entry point ──────────────────── */
 
 void cbm_run_py_lsp(CBMArena* arena, CBMFileResult* result,
-    const char* source, int source_len, TSNode root) {
+    const char* source, int source_len, TSNode root, const char* rel_path) {
     if (!arena || !result || result->lsp_skipped) return;
 
     /* Inject minimal builtin definitions as real graph nodes (builtins.len,
@@ -4458,7 +4467,7 @@ void cbm_run_py_lsp(CBMArena* arena, CBMFileResult* result,
     cbm_python_stdlib_register(&reg, arena);
 
     const char* module_qn = result->module_qn;
-    if (!py_symbol_scope(arena, result->module_qn, &module_qn)) {
+    if (!py_symbol_scope(arena, result->module_qn, rel_path, &module_qn)) {
         cbm_py_lsp_record_failure(result, CBM_LSP_SCOPE_FAILED);
         return;
     }
@@ -4484,7 +4493,8 @@ void cbm_run_py_lsp(CBMArena* arena, CBMFileResult* result,
     cbm_registry_finalize_into(&reg, &idx_arena);
 
     PyLSPContext ctx;
-    py_lsp_init(&ctx, arena, source, source_len, &reg, result->module_qn, &result->resolved_calls);
+    py_lsp_init_for_file(&ctx, arena, source, source_len, &reg, result->module_qn, rel_path,
+                         &result->resolved_calls);
     /* Let the resolver inject synthetic syntactic calls for operator/subscript
      * dunder desugaring so those recovered calls reach the CALLS-edge pipeline. */
     ctx.syn_calls = &result->calls;
@@ -4668,7 +4678,8 @@ CBMLSPStatus cbm_run_py_lsp_cross_status(
     const char** import_names, const char** import_qns, int import_count,
     TSTree* cached_tree,
     CBMResolvedCallArray* out,
-    const CBMImportArray* file_imports) {
+    const CBMImportArray* file_imports,
+    const char* rel_path) {
     if (!arena || !source || source_len <= 0 || !out) return CBM_LSP_COMPLETE;
 
     TSParser* parser = NULL;
@@ -4697,7 +4708,7 @@ CBMLSPStatus cbm_run_py_lsp_cross_status(
     cbm_registry_finalize(&reg);
 
     PyLSPContext ctx;
-    py_lsp_init(&ctx, arena, source, source_len, &reg, module_qn, out);
+    py_lsp_init_for_file(&ctx, arena, source, source_len, &reg, module_qn, rel_path, out);
     ctx.file_imports = file_imports;
     for (int i = 0; i < import_count; i++) {
         if (import_names && import_qns && import_names[i] && import_qns[i]) {
@@ -4777,7 +4788,8 @@ CBMLSPStatus cbm_run_py_lsp_cross_with_registry_status(
     const char** import_names, const char** import_qns, int import_count,
     TSTree* cached_tree,
     CBMResolvedCallArray* out,
-    const CBMImportArray* file_imports) {
+    const CBMImportArray* file_imports,
+    const char* rel_path) {
     if (!arena || !source || source_len <= 0 || !out || !reg) return CBM_LSP_COMPLETE;
 
     TSParser* parser = NULL;
@@ -4794,7 +4806,7 @@ CBMLSPStatus cbm_run_py_lsp_cross_with_registry_status(
     TSNode root = ts_tree_root_node(tree);
 
     PyLSPContext ctx;
-    py_lsp_init(&ctx, arena, source, source_len, reg, module_qn, out);
+    py_lsp_init_for_file(&ctx, arena, source, source_len, reg, module_qn, rel_path, out);
     ctx.file_imports = file_imports;
     for (int i = 0; i < import_count; i++) {
         if (import_names && import_qns && import_names[i] && import_qns[i]) {

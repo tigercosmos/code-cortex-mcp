@@ -4712,7 +4712,7 @@ static CBMFileResult *extract_file_impl_body(const char *source, int source_len,
             cbm_run_php_lsp(la, result, source, source_len, root);
         }
         if (language == CBM_LANG_PYTHON) {
-            cbm_run_py_lsp(la, result, source, source_len, root);
+            cbm_run_py_lsp(la, result, source, source_len, root, rel_path);
         }
         if (language == CBM_LANG_JAVASCRIPT || language == CBM_LANG_TYPESCRIPT ||
             language == CBM_LANG_TSX) {

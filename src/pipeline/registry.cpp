@@ -1922,6 +1922,41 @@ static cbm_resolution_t resolve_same_module(const cbm_registry_t *r, const char 
     return empty_result();
 }
 
+static CBM_TLS const cbm_gbuf_t *_index_gbuf = NULL;
+static CBM_TLS const char *_index_rel = NULL;
+
+void cbm_registry_index_file_begin(const cbm_gbuf_t *gb, const char *rel_path) {
+    _index_gbuf = gb;
+    _index_rel = gb ? rel_path : NULL;
+}
+
+void cbm_registry_index_file_end(void) {
+    _index_gbuf = NULL;
+    _index_rel = NULL;
+}
+
+/* `qn` is a definition the calling index file made under its directory scope. */
+static bool index_file_defines(const char *qn) {
+    const cbm_gbuf_node_t *node = qn ? cbm_gbuf_find_by_qn(_index_gbuf, qn) : NULL;
+    return node && node->file_path && strcmp(node->file_path, _index_rel) == 0;
+}
+
+/* Strategy 2 for an index file, whose definitions are named under its directory
+ * (cbm_registry_index_file_begin). */
+static cbm_resolution_t resolve_index_file_name(const cbm_registry_t *r, const char *name,
+                                                const char *module_qn) {
+    size_t scope_len = 0;
+    if (!_index_rel || !name || strpbrk(name, ".:") ||
+        !cbm_fqn_index_scope(_index_rel, module_qn, &scope_len)) {
+        return empty_result();
+    }
+    const char *qn = same_module_candidate(r, module_qn, scope_len, name);
+    if (!index_file_defines(qn)) {
+        return empty_result();
+    }
+    return (cbm_resolution_t){qn, "same_module", CONF_SAME_MODULE, REG_RESOLVED};
+}
+
 /* Strategy 4: multiple candidates with import filtering. */
 static cbm_resolution_t resolve_multi_with_imports(const cbm_registry_t *r, const qn_array_t *arr,
                                                    const char *module_qn, const char **import_vals,
@@ -2862,6 +2897,11 @@ static void candidates_without_members(const cbm_registry_t *r, const qn_array_t
  * class. */
 static bool py_own_class_member(const cbm_registry_t *r, const char *qn, const char *module_qn,
                                 size_t scope_len) {
+    size_t index_len = 0;
+    if (_index_rel && cbm_fqn_index_scope(_index_rel, module_qn, &index_len) &&
+        index_file_defines(qn)) {
+        scope_len = index_len;
+    }
     if (!module_qn || strncmp(qn, module_qn, scope_len) != 0 || qn[scope_len] != '.') {
         return false;
     }
@@ -3110,6 +3150,9 @@ static cbm_resolution_t registry_resolve_chain(const cbm_registry_t *r, const ch
     if (!(res.qualified_name && res.qualified_name[0])) {
         /* Strategy 2: same module */
         res = resolve_same_module(r, callee_name, suffix, module_qn, scope_len);
+    }
+    if (!(res.qualified_name && res.qualified_name[0])) {
+        res = resolve_index_file_name(r, callee_name, module_qn);
     }
     if (!(res.qualified_name && res.qualified_name[0])) {
         /* Strategy 3+4: name lookup */

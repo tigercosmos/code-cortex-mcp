@@ -1908,6 +1908,26 @@ size_t cbm_fqn_symbol_scope_len(const char *module_qn) {
     return len;
 }
 
+bool cbm_fqn_index_scope(const char *rel_path, const char *module_qn, size_t *scope_len) {
+    static const char stem[] = "index";
+    static const char suffix[] = ".index";
+    const size_t suffix_len = sizeof(suffix) - SKIP_ONE;
+    if (!rel_path || !module_qn) {
+        return false;
+    }
+    const char *slash = strrchr(rel_path, '/');
+    const char *base = slash ? slash + SKIP_ONE : rel_path;
+    const char *ext = strrchr(base, '.');
+    size_t base_len = ext ? (size_t)(ext - base) : strlen(base);
+    size_t len = strlen(module_qn);
+    if (base_len != sizeof(stem) - SKIP_ONE || memcmp(base, stem, base_len) != 0 ||
+        len <= suffix_len || memcmp(module_qn + len - suffix_len, suffix, suffix_len) != 0) {
+        return false;
+    }
+    *scope_len = len - suffix_len;
+    return true;
+}
+
 char *cbm_fqn_module(CBMArena *a, const char *project, const char *rel_path) {
     return cbm_fqn_compute(a, project, rel_path, NULL);
 }

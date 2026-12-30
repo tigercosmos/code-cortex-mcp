@@ -1572,6 +1572,8 @@ CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMFileResult
             def_modules[fi] = cbm_pipeline_fqn_module_dir(project_name, files[fi].rel_path,
                                                           pxc_module_is_dir(files[fi].language));
         }
+        /* Base classes below resolve names of this file. */
+        cbm_registry_index_file_begin(ctx ? ctx->gbuf : NULL, files[fi].rel_path);
         const char *namespace_name = cache[fi]->namespace_name;
         if ((!namespace_name || !namespace_name[0]) && files[fi].rel_path) {
             namespace_name =
@@ -1629,6 +1631,7 @@ CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMFileResult
             pxc_fold_py_field_types(&cache[fi]->arena, cache[fi], defs, first_def, idx, &bs,
                                     def_modules[fi]);
         }
+        cbm_registry_index_file_end();
         pxc_free_import_map(bs.imp_keys, bs.imp_vals, bs.imp_count); /* NULL-safe */
         /* Go too: struct fields are extracted as flat "Field" defs that
          * pxc_map_label drops, so without this fold every Go struct registers
@@ -1948,9 +1951,9 @@ void cbm_pxc_run_one(CBMLanguage lang, CBMFileResult *r, const char *source, int
         break;
     }
     case CBM_LANG_PYTHON: {
-        CBMLSPStatus status =
-            cbm_run_py_lsp_cross_status(&scratch, source, source_len, module_qn, defs, def_count,
-                                        imp_names, imp_qns, imp_count, tree, &out, &r->imports);
+        CBMLSPStatus status = cbm_run_py_lsp_cross_status(
+            &scratch, source, source_len, module_qn, defs, def_count, imp_names, imp_qns, imp_count,
+            tree, &out, &r->imports, rel_path);
         if (status != CBM_LSP_COMPLETE)
             cbm_py_lsp_record_failure(r, status);
         break;
@@ -2164,7 +2167,7 @@ void cbm_pxc_dispatch_file(CBMLanguage lang, CBMFileResult *result, const char *
         case CBM_LANG_PYTHON: {
             CBMLSPStatus status = cbm_run_py_lsp_cross_with_registry_status(
                 &result->arena, source, source_len, def_module, prebuilt, imp_keys, imp_vals,
-                imp_count, result->cached_tree, &result->resolved_calls, &result->imports);
+                imp_count, result->cached_tree, &result->resolved_calls, &result->imports, rel);
             if (status != CBM_LSP_COMPLETE)
                 cbm_py_lsp_record_failure(result, status);
             used_prebuilt = true;

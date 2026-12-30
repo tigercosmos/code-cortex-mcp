@@ -1088,6 +1088,8 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
             free(file_qn);
         }
 
+        cbm_registry_index_file_begin(ctx->gbuf, rel);
+
         /* Resolve each call */
         cbm_gbuf_set_edge_writer(ctx->gbuf, NULL, rel);
         CBMHashTable *lsp_idx = seq_lsp_idx_build(result);
@@ -1110,6 +1112,7 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
         cbm_gbuf_set_edge_writer(ctx->gbuf, NULL, NULL);
         cbm_pipeline_go_sites_free(&go_sites);
         cbm_registry_include_scope_end();
+        cbm_registry_index_file_end();
 
         free(module_qn);
         free_import_map(imp_keys, imp_vals, imp_count);
