@@ -2350,18 +2350,70 @@ static void cs_fields_add_debug(CBMArena *arena, cs_fields_t *f, const char *nam
     f->field_types[f->count] = NULL;
 }
 
+enum { CS_WALK_STACK_INLINE = 512 };
+
+/* Pending nodes of a declaration walk. The stack grows on demand, so a wide
+ * type is never cut short (#2388). */
+typedef struct {
+    TSNode inline_nodes[CS_WALK_STACK_INLINE];
+    TSNode *nodes;
+    int cap;
+    int top;
+    TSTreeCursor cursor;
+} cs_decl_walk_t;
+
+static void cs_decl_walk_begin(cs_decl_walk_t *w, TSNode root) {
+    w->nodes = w->inline_nodes;
+    w->cap = CS_WALK_STACK_INLINE;
+    w->top = 0;
+    w->nodes[w->top++] = root;
+    w->cursor = ts_tree_cursor_new(root);
+}
+
+/* Push the children of `n` in source order, without those `skip` names. False
+ * when the stack could not grow: the walk ends there. */
+static bool cs_decl_walk_children(cs_decl_walk_t *w, TSNode n,
+                                  std::initializer_list<const char *> skip) {
+    ts_tree_cursor_reset(&w->cursor, n);
+    if (!ts_tree_cursor_goto_first_child(&w->cursor)) return true;
+    do {
+        TSNode c = ts_tree_cursor_current_node(&w->cursor);
+        const char *ck = ts_node_type(c);
+        bool skipped = false;
+        for (const char *s : skip) {
+            if (strcmp(ck, s) == 0) {
+                skipped = true;
+                break;
+            }
+        }
+        if (skipped) continue;
+        if (w->top >= w->cap &&
+            !cbm_walk_stack_reserve((void **)&w->nodes, &w->cap, w->top + 1, sizeof(TSNode),
+                                    w->inline_nodes, "cs_declarations")) {
+            return false;
+        }
+        w->nodes[w->top++] = c;
+    } while (ts_tree_cursor_goto_next_sibling(&w->cursor));
+    return true;
+}
+
+static void cs_decl_walk_end(cs_decl_walk_t *w) {
+    ts_tree_cursor_delete(&w->cursor);
+    cbm_walk_stack_release(w->nodes, w->inline_nodes);
+}
+
 static void cs_collect_class_fields(CSLSPContext *ctx, CBMTypeRegistry *reg, TSNode root,
                                      cs_fields_table_t *tab) {
+    if (ts_node_is_null(root)) return;
     /* Walk the AST and collect field/property/event declarations into tab.
      * We need the namespace + using context to resolve types, so this runs
      * after cs_collect_imports. */
-    TSNode stack[512];
-    int top = 0;
-    stack[top++] = root;
+    cs_decl_walk_t walk;
+    cs_decl_walk_begin(&walk, root);
     /* Maintain enclosing class for each decl we visit. We simply re-derive it
      * via parent_chain inspection (limited to direct class parent). */
-    while (top > 0) {
-        TSNode n = stack[--top];
+    while (walk.top > 0) {
+        TSNode n = walk.nodes[--walk.top];
         if (ts_node_is_null(n)) continue;
         const char *k = ts_node_type(n);
 
@@ -2456,23 +2508,15 @@ static void cs_collect_class_fields(CSLSPContext *ctx, CBMTypeRegistry *reg, TSN
             }
         }
 
-        uint32_t cnc = ts_node_child_count(n);
-        for (uint32_t i = 0; i < cnc && top + 1 < 512; i++) {
-            TSNode c = ts_node_child(n, i);
-            if (ts_node_is_null(c)) continue;
-            const char *ck = ts_node_type(c);
-            /* Skip method/ctor bodies — fields can't be there. */
-            if (strcmp(ck, "method_declaration") == 0 ||
-                strcmp(ck, "constructor_declaration") == 0 ||
-                strcmp(ck, "destructor_declaration") == 0 ||
-                strcmp(ck, "operator_declaration") == 0 ||
-                strcmp(ck, "indexer_declaration") == 0 ||
-                strcmp(ck, "block") == 0) {
-                continue;
-            }
-            stack[top++] = c;
+        /* Skip method/ctor bodies: fields can't be there. */
+        if (!cs_decl_walk_children(&walk, n,
+                                   {"method_declaration", "constructor_declaration",
+                                    "destructor_declaration", "operator_declaration",
+                                    "indexer_declaration", "block"})) {
+            break;
         }
     }
+    cs_decl_walk_end(&walk);
     (void)reg;
 }
 
@@ -2589,11 +2633,11 @@ static int cs_first_type_row(const CBMTypeRegistry *reg, cs_qn_rows_t *rows, CBM
  * and recording (parent_class_qn + "." + method_name → return type). */
 static void cs_collect_method_return_types(CSLSPContext *ctx, TSNode root,
                                             cs_method_rt_table_t *tab) {
-    TSNode stack[512];
-    int top = 0;
-    stack[top++] = root;
-    while (top > 0) {
-        TSNode n = stack[--top];
+    if (ts_node_is_null(root)) return;
+    cs_decl_walk_t walk;
+    cs_decl_walk_begin(&walk, root);
+    while (walk.top > 0) {
+        TSNode n = walk.nodes[--walk.top];
         if (ts_node_is_null(n)) continue;
         const char *k = ts_node_type(n);
 
@@ -2618,11 +2662,7 @@ static void cs_collect_method_return_types(CSLSPContext *ctx, TSNode root,
                 p = ts_node_parent(p);
             }
             if (!cls_short) {
-                uint32_t cnc = ts_node_child_count(n);
-                for (uint32_t i = 0; i < cnc && top + 1 < 512; i++) {
-                    TSNode c = ts_node_child(n, i);
-                    if (!ts_node_is_null(c)) stack[top++] = c;
-                }
+                if (!cs_decl_walk_children(&walk, n, {})) break;
                 continue;
             }
             const char *cls_qn =
@@ -2677,17 +2717,9 @@ static void cs_collect_method_return_types(CSLSPContext *ctx, TSNode root,
         }
 
         /* Push children unless we're inside a method body. */
-        uint32_t cnc = ts_node_child_count(n);
-        for (uint32_t i = 0; i < cnc && top + 1 < 512; i++) {
-            TSNode c = ts_node_child(n, i);
-            if (ts_node_is_null(c)) continue;
-            const char *ck = ts_node_type(c);
-            if (strcmp(ck, "block") == 0 || strcmp(ck, "arrow_expression_clause") == 0) {
-                continue;
-            }
-            stack[top++] = c;
-        }
+        if (!cs_decl_walk_children(&walk, n, {"block", "arrow_expression_clause"})) break;
     }
+    cs_decl_walk_end(&walk);
 }
 
 /* ── parse return type from CBMDefinition.return_type ──────────── */
