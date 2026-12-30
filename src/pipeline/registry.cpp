@@ -2839,9 +2839,6 @@ static bool type_receiver_blind(const qn_array_t *arr, const char *callee_name, 
     return true;
 }
 
-/* The same-name candidates without the members -- Field and Method nodes --
- * in `view`, backed by the caller's buffer of at most REG_MAX_CANDIDATES
- * entries. */
 /* `qn` has a dot-separated segment equal to `seg[0, len)`. */
 static bool qn_has_segment(const char *qn, const char *seg, size_t len) {
     for (const char *p = qn; *p;) {
@@ -2913,12 +2910,35 @@ static bool candidates_in_cpp_namespace(const qn_array_t *arr, const char *calle
     return true;
 }
 
-static void candidates_without_members(const cbm_registry_t *r, const qn_array_t *arr,
-                                       qn_array_t *view, char **items) {
+/* A Field, a Method, or the anchor of a class's overload family. */
+static bool registry_is_member(const cbm_registry_t *r, const char *qn, const char *label) {
+    if (!label) {
+        return false;
+    }
+    if (strcmp(label, "OverloadSet") != 0) {
+        return strcmp(label, "Field") == 0 || strcmp(label, "Method") == 0;
+    }
+    const char *leaf = strrchr(qn, '.');
+    char owner[CBM_SZ_1K];
+    if (!leaf || (size_t)(leaf - qn) >= sizeof(owner)) {
+        return false;
+    }
+    memcpy(owner, qn, (size_t)(leaf - qn));
+    owner[leaf - qn] = '\0';
+    return cbm_label_is_type_like(cbm_registry_label_of(r, owner));
+}
+
+/* The same-name candidates without the members (registry_is_member)
+ * or, when `members` is false, without the free Function nodes, in `view`
+ * (backed by `items`, at most REG_MAX_CANDIDATES). */
+static void candidates_without(const cbm_registry_t *r, const qn_array_t *arr, bool members,
+                               qn_array_t *view, char **items) {
     int n = 0;
     for (int i = 0; i < arr->count; i++) {
         const char *label = cbm_registry_label_of(r, arr->items[i]);
-        if (label && (strcmp(label, "Field") == 0 || strcmp(label, "Method") == 0)) {
+        bool member = registry_is_member(r, arr->items[i], label);
+        bool free_function = label && strcmp(label, "Function") == 0;
+        if (members ? member : free_function) {
             continue;
         }
         items[n++] = arr->items[i];
@@ -2927,6 +2947,13 @@ static void candidates_without_members(const cbm_registry_t *r, const qn_array_t
     view->items = items;
     view->count = n;
     view->cap = n;
+}
+
+/* C++ and CUDA: `obj.f` and `obj->f` name a member of obj, never a free
+ * function f (upstream 3444fca2). */
+static bool cpp_member_callee(const char *callee_name, CBMLanguage lang) {
+    return (lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA) &&
+           (strchr(callee_name, '.') || strstr(callee_name, "->"));
 }
 
 /* `qn` is a member of a class of the calling file: every segment between the
@@ -3121,8 +3148,9 @@ static cbm_resolution_t resolve_name_lookup(const cbm_registry_t *r, const char 
         return resolve_python_bare(r, arr, callee_name, module_qn, import_vals, import_count,
                                    scope_len, rule, lang, caller_test);
     }
-    if (rule == NAME_RULE_C_CALL) {
-        candidates_without_members(r, arr, &view, view_items);
+    bool c_call = rule == NAME_RULE_C_CALL;
+    if (c_call || cpp_member_callee(callee_name, lang)) {
+        candidates_without(r, arr, c_call, &view, view_items);
         if (view.count == 0) {
             return empty_result();
         }
@@ -3190,6 +3218,14 @@ static cbm_resolution_t registry_resolve_chain(const cbm_registry_t *r, const ch
     if (!(res.qualified_name && res.qualified_name[0])) {
         /* Strategy 2: same module */
         res = resolve_same_module(r, callee_name, suffix, module_qn, scope_len);
+    }
+    if (res.qualified_name && res.qualified_name[0] && cpp_member_callee(callee_name, lang)) {
+        /* The two strategies above look the bare suffix up: a free function
+         * they found is not the member, which strategy 3 may still find. */
+        const char *label = cbm_registry_label_of(r, res.qualified_name);
+        if (label && strcmp(label, "Function") == 0) {
+            res = empty_result();
+        }
     }
     if (!(res.qualified_name && res.qualified_name[0])) {
         res = resolve_index_file_name(r, callee_name, module_qn);

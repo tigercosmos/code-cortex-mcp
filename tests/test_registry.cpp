@@ -391,6 +391,38 @@ TEST(registry_cpp_namespace_qualifier_restricts_candidates) {
     PASS();
 }
 
+/* C++: a member call names a member of its object, never a free function of the
+ * same name, whichever strategy finds it (upstream 3444fca2). */
+TEST(registry_cpp_member_call_never_binds_a_free_function) {
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add(r, "size", "proj.fmt.core.size", "Function", false);
+    cbm_registry_add(r, "commit", "proj.app.commit", "Function", false);
+    cbm_registry_add(r, "commit", "proj.txn.Txn.commit", "Method", false);
+    const CBMLanguage langs[] = {CBM_LANG_CPP, CBM_LANG_CUDA};
+    for (CBMLanguage lang : langs) {
+        cbm_resolution_t res =
+            cbm_registry_resolve_call_lang(r, "v.size", "proj.fmt.core", NULL, NULL, 0, lang);
+        ASSERT_NULL(res.qualified_name);
+        res = cbm_registry_resolve_call_lang(r, "p->size", "proj.app", NULL, NULL, 0, lang);
+        ASSERT_NULL(res.qualified_name);
+        /* The method is still reachable past the caller's own free function. */
+        res = cbm_registry_resolve_call_lang(r, "txn.commit", "proj.app", NULL, NULL, 0, lang);
+        if (res.qualified_name) {
+            ASSERT_STR_EQ(res.qualified_name, "proj.txn.Txn.commit");
+        }
+        res = cbm_registry_resolve_call_lang(r, "size", "proj.app", NULL, NULL, 0, lang);
+        ASSERT_STR_EQ(res.qualified_name, "proj.fmt.core.size");
+        res = cbm_registry_resolve_call_lang(r, "commit", "proj.app", NULL, NULL, 0, lang);
+        ASSERT_STR_EQ(res.qualified_name, "proj.app.commit");
+    }
+    /* Another language keeps its module members. */
+    cbm_resolution_t res =
+        cbm_registry_resolve_call_lang(r, "app.commit", "proj.app", NULL, NULL, 0, CBM_LANG_PYTHON);
+    ASSERT_STR_EQ(res.qualified_name, "proj.app.commit");
+    cbm_registry_free(r);
+    PASS();
+}
+
 TEST(registry_label_of) {
     cbm_registry_t *r = cbm_registry_new();
     cbm_registry_add(r, "Foo", "proj.pkg.Foo", "Class");
@@ -2953,6 +2985,7 @@ SUITE(registry) {
     RUN_TEST(registry_test_caller_ranks_test_candidates_like_real_code);
     RUN_TEST(registry_test_caller_keeps_penalty_outside_its_scope);
     RUN_TEST(registry_cpp_namespace_qualifier_restricts_candidates);
+    RUN_TEST(registry_cpp_member_call_never_binds_a_free_function);
     RUN_TEST(registry_test_caller_ranks_its_own_language);
     RUN_TEST(registry_label_of);
     RUN_TEST(registry_find_by_name);

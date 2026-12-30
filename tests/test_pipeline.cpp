@@ -22644,6 +22644,26 @@ TEST(pipeline_cpp_out_of_line_definitions_belong_to_their_class) {
     return go_twins("cppool", cpp_out_of_line_files, cpp_out_of_line_check);
 }
 
+/* `v.size()` and `p->size()` on an object of unknown type bind no free `size`. */
+static const GoTwinFile cpp_member_call_files[] = {
+    {"use.cpp", "int size(int x) { return x; }\nstruct Opaque;\n"
+                "int use_value(Opaque &v) { return v.size(); }\n"
+                "int use_pointer(Opaque *p) { return p->size(); }\n"
+                "int use_free() { return size(1); }\n"},
+    {nullptr, nullptr}};
+
+static int cpp_member_call_check(sqlite3 *db, const char *mode) {
+    int free_call = go_twin_calls(db, "use_free", "use.size", false);
+    int member = go_twin_calls(db, "use_value", "use.size", false) +
+                 go_twin_calls(db, "use_pointer", "use.size", false);
+    printf("  cpp member call (%s): free=%d member=%d\n", mode, free_call, member);
+    return !(free_call == 1 && member == 0);
+}
+
+TEST(pipeline_cpp_member_call_never_binds_a_free_function) {
+    return go_twins("cppmember", cpp_member_call_files, cpp_member_call_check);
+}
+
 SUITE(pipeline) {
     RUN_TEST(pipeline_python_bare_call_skips_method_guess);
     RUN_TEST(pipeline_python_class_body_call_keeps_sibling_method);
@@ -22659,6 +22679,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_python_reexports_survive_incremental_edits);
     /* end of the Python resolution block */
     RUN_TEST(pipeline_cpp_conditional_members);
+    RUN_TEST(pipeline_cpp_member_call_never_binds_a_free_function);
     RUN_TEST(pipeline_cpp_out_of_line_definitions_belong_to_their_class);
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound);
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound_parallel);
