@@ -52,8 +52,14 @@ typedef struct cbm_store cbm_store_t;
  *     gate reads their closure), C++ callers in namespaces joined to the
  *     engine, macro-renamed bodies, C# operator Methods and local-function
  *     scopes, Go call sites, embedded and package-level Go typing
- *     (2026-11-30 upstream sync). */
-#define CBM_INDEX_FORMAT_VERSION 7
+ *     (2026-11-30 upstream sync).
+ * 8 = C++ members inside `#if`, in-class member templates and out-of-line
+ *     definitions under their class, C++ classes closed where their text ends;
+ *     Python writes and references kept in their own scope, package re-exports
+ *     followed; Go calls on foreign receivers and declared gRPC services;
+ *     `written_by` on edges their source's file did not write, Folder chains
+ *     without gaps (2026-12-30 upstream sync). */
+#define CBM_INDEX_FORMAT_VERSION 8
 
 /* ── Data structures ────────────────────────────────────────────── */
 
