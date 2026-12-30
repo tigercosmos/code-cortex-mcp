@@ -1102,7 +1102,68 @@ static bool store_file_id(const char *path, uint64_t *dev, uint64_t *ino) {
     return true;
 }
 
+enum {
+    /* SQLite WAL header size; any -wal larger than this carries frames. */
+    ST_WAL_HEADER_BYTES = 32,
+    /* How long the first read of a query open waits for a writer's lock.
+     * configure_pragmas sets the full per-query timeout right after it. */
+    ST_QUERY_PROBE_BUSY_MS = 2000,
+    ST_PRIMARY_RC_MASK = 0xFF,
+};
+
+static bool store_rc_is_lock(int rc) {
+    switch (rc & ST_PRIMARY_RC_MASK) {
+    case SQLITE_BUSY:
+    case SQLITE_LOCKED:
+    case SQLITE_PROTOCOL: /* the WAL lock race that did not settle */
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* Whether a failed first read may be retried with immutable=1, which reads the
+ * main file with no locks and without the -wal. Never when another connection
+ * holds the file: that read could mix pages from before and after its commit.
+ * Any other error may: a read-only place needs it, and a damaged file (or a
+ * mount without POSIX locks) then still opens, so the integrity check says
+ * what is wrong with it instead of "not indexed". */
+static bool store_probe_allows_immutable(int rc) {
+    return !store_rc_is_lock(rc);
+}
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+bool cbm_store_probe_allows_immutable_for_testing(int rc) {
+    return store_probe_allows_immutable(rc);
+}
+#endif
+
+/* The immutable retry ignores the -wal: say so when one with frames is there,
+ * as commits that are only in it are missing from the answers. */
+static void query_warn_if_immutable_skips_wal(const char *db_path) {
+    char wal_path[CBM_SZ_4K];
+    int n = snprintf(wal_path, sizeof(wal_path), "%s-wal", db_path);
+    if (n <= 0 || (size_t)n >= sizeof(wal_path)) {
+        return;
+    }
+    cbm_stat_t st;
+    if (cbm_stat(wal_path, &st) != 0 || (long long)st.st_size <= ST_WAL_HEADER_BYTES) {
+        return;
+    }
+    char wal_bytes[ST_BUF_64];
+    (void)snprintf(wal_bytes, sizeof(wal_bytes), "%lld", (long long)st.st_size);
+    cbm_log_warn("store.query.immutable_wal_skipped", "db", db_path, "wal_bytes", wal_bytes,
+                 "detail", "uncheckpointed commits may be missing");
+}
+
 cbm_store_t *cbm_store_open_path_query(const char *db_path) {
+    return cbm_store_open_path_query_wait(db_path, ST_QUERY_PROBE_BUSY_MS, NULL);
+}
+
+cbm_store_t *cbm_store_open_path_query_wait(const char *db_path, int busy_ms, bool *busy) {
+    if (busy) {
+        *busy = false;
+    }
     if (!db_path) {
         return NULL;
     }
@@ -1125,23 +1186,29 @@ cbm_store_t *cbm_store_open_path_query(const char *db_path) {
      * so a read-only-filesystem failure (cannot create -shm for a WAL-mode
      * DB) surfaces on first access, not at open time; we probe with a trivial
      * read to force it. If the probe fails, retry once with an immutable URI
-     * that bypasses WAL and reads the main DB file directly.
+     * that bypasses WAL and reads the main DB file directly -- but not when a
+     * writer holds the file (store_probe_allows_immutable).
      *
      * No SQLITE_OPEN_CREATE on either path — a missing DB must return NULL
      * (no ghost .db for unknown/unindexed projects). */
     int rc = cbm_store_sqlite_open(db_path, &s->db, SQLITE_OPEN_READONLY);
     if (rc == SQLITE_OK) {
+        /* Before the first read, so that a writer's short lock is waited for. */
+        (void)sqlite3_busy_timeout(s->db, busy_ms);
         /* Force first DB access so a read-only-FS WAL failure surfaces now. */
-        if (sqlite3_exec(s->db, "SELECT 1 FROM sqlite_master LIMIT 1;", NULL, NULL, NULL) !=
-            SQLITE_OK) {
-            sqlite3_close(s->db);
-            s->db = NULL;
-            rc = SQLITE_CANTOPEN; /* trigger immutable fallback */
-        }
+        rc = sqlite3_exec(s->db, "SELECT 1 FROM sqlite_master LIMIT 1;", NULL, NULL, NULL);
     }
     if (rc != SQLITE_OK) {
         sqlite3_close(s->db); /* no-op if already NULL */
         s->db = NULL;
+        if (!store_probe_allows_immutable(rc)) {
+            cbm_log_warn("store.query.busy", "db", db_path);
+            if (busy) {
+                *busy = true;
+            }
+            free(s);
+            return NULL;
+        }
         /* A genuinely missing DB must return NULL without creating anything —
          * only retry with the immutable URI when the file exists but could not
          * be opened (the read-only-filesystem case). This also keeps the
@@ -1162,6 +1229,7 @@ cbm_store_t *cbm_store_open_path_query(const char *db_path) {
             free(s);
             return NULL;
         }
+        query_warn_if_immutable_skips_wal(db_path);
     }
 
     s->db_path = heap_strdup(db_path);
@@ -1205,7 +1273,7 @@ cbm_store_t *cbm_store_open_path_query(const char *db_path) {
     return s;
 }
 
-cbm_store_t *cbm_store_open_path_reader(const char *db_path) {
+cbm_store_t *cbm_store_open_path_reader(const char *db_path, bool *busy) {
     /* Gate first: an open that waited on a move finds the file gone. A gate
      * held exclusive past the wait is a move or delete still in progress:
      * no connection, as an ungated one could be left reading the moved file.
@@ -1213,10 +1281,13 @@ cbm_store_t *cbm_store_open_path_reader(const char *db_path) {
      * leaves the connection ungated, as before the gate existed: the sweep
      * cannot take that gate either, so it moves nothing. */
     cbm_db_lease_t *gate = NULL;
+    if (busy) {
+        *busy = false;
+    }
     if (cbm_db_read_gate_acquire(db_path, false, &gate) == CBM_INDEX_BUSY) {
         return NULL;
     }
-    cbm_store_t *s = cbm_store_open_path_query(db_path);
+    cbm_store_t *s = cbm_store_open_path_query_wait(db_path, ST_QUERY_PROBE_BUSY_MS, busy);
     if (!s) {
         cbm_db_lease_release(gate);
         return NULL;

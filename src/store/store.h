@@ -279,16 +279,25 @@ cbm_store_t *cbm_store_open_path_existing(const char *db_path);
 /* Open an existing file-backed database for querying only. Opened READ-ONLY
  * (no SQLITE_OPEN_CREATE, no write pragmas) so queries never mutate the DB and
  * work on a read-only file / filesystem. Returns NULL if the file does not
- * exist — never creates a new .db file. */
+ * exist — never creates a new .db file — and when another connection holds the
+ * file locked past a bounded wait. A file that cannot be read for any other
+ * reason (a read-only place, damage) is opened with immutable=1. */
 cbm_store_t *cbm_store_open_path_query(const char *db_path);
+
+/* cbm_store_open_path_query with the wait for a writer's lock in busy_ms.
+ * *busy (may be NULL) tells a locked database from an absent one. */
+cbm_store_t *cbm_store_open_path_query_wait(const char *db_path, int busy_ms, bool *busy);
+#ifdef CBM_ENABLE_TEST_SEAMS
+bool cbm_store_probe_allows_immutable_for_testing(int rc);
+#endif
 
 /* cbm_store_open_path_query on a project's live cache database, holding the
  * file's reader gate (cbm_db_read_gate_acquire, shared) until close: the
  * cache expiry sweep does not move a database a connection reads. The gate
  * is taken before the open, so a database moved meanwhile is not found.
  * NULL, too, when the gate stays held exclusive past its wait (a move in
- * progress). */
-cbm_store_t *cbm_store_open_path_reader(const char *db_path);
+ * progress). *busy as in cbm_store_open_path_query_wait. */
+cbm_store_t *cbm_store_open_path_reader(const char *db_path, bool *busy);
 
 /* The reader gate for a store opened without one (the fallback scan learns
  * which file it keeps only after reading it). False when the file left its

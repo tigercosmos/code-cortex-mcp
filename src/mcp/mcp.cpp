@@ -1931,7 +1931,13 @@ static cbm_store_t *resolve_store_by_name(cbm_mcp_server_t *srv, const char *pro
     project_db_path(project, path, sizeof(path));
     /* A reader open: it holds the database's reader gate while cached, so the
      * cache expiry sweep does not move the file under this connection. */
-    srv->store = path[0] ? cbm_store_open_path_reader(path) : NULL;
+    bool db_locked = false;
+    srv->store = path[0] ? cbm_store_open_path_reader(path, &db_locked) : NULL;
+    if (db_locked) {
+        /* A writer holds it: an incomplete lookup, not "not indexed". */
+        srv->store_resolution_state = CBM_INTEGRITY_TRANSIENT;
+        return NULL;
+    }
     if (srv->store) {
         STORE_OPEN_TEST_HOOK(path);
         /* Check DB integrity — back up (never silently delete) a corrupt DB.
@@ -2605,9 +2611,11 @@ static db_project_result_t db_internal_project_name(const char *full_path, char 
     if (deadline_ms > 0 && cbm_now_ms() >= deadline_ms) {
         return DB_PROJECT_DEADLINE;
     }
-    cbm_store_t *st = cbm_store_open_path_query(full_path);
+    bool db_locked = false;
+    cbm_store_t *st =
+        cbm_store_open_path_query_wait(full_path, MCP_FALLBACK_DB_BUSY_MS, &db_locked);
     if (!st) {
-        return DB_PROJECT_INVALID; /* nonexistent / unreadable */
+        return db_locked ? DB_PROJECT_BUSY : DB_PROJECT_INVALID; /* nonexistent / unreadable */
     }
     sqlite3 *db = cbm_store_get_db(st);
     if (deadline_ms > 0 && db) {

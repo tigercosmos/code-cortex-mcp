@@ -7414,6 +7414,43 @@ TEST(mcp_delete_busy_preserves_explicit_target) {
     PASS();
 }
 
+static std::string mcp_tool_text(cbm_mcp_server_t *srv, const char *tool, const std::string &args) {
+    char *raw = cbm_mcp_handle_tool(srv, tool, args.c_str());
+    std::string text = raw ? raw : "";
+    free(raw);
+    return text;
+}
+
+/* A database another process holds locked is reported as busy, not as "not
+ * indexed", and is never read around the lock. */
+TEST(mcp_locked_database_is_an_incomplete_lookup) {
+    char *made = th_mktempdir("cbm_locked_db");
+    ASSERT_NOT_NULL(made);
+    std::string base = made;
+    std::string cache = base + "/cache";
+    ASSERT_EQ(th_mkdir_p(cache.c_str()), 0);
+    deletion_cache_env env(cache.c_str());
+    std::string db = cache + "/locked.db";
+    cbm_store_t *s = cbm_store_open_path(db.c_str());
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(cbm_store_upsert_project(s, "locked", base.c_str()), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_exec(s, "PRAGMA journal_mode=DELETE;"), CBM_STORE_OK);
+    cbm_store_close(s);
+    sqlite3 *writer = NULL;
+    ASSERT_EQ(sqlite3_open(db.c_str(), &writer), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(writer, "BEGIN EXCLUSIVE;", NULL, NULL, NULL), SQLITE_OK);
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    std::string during = mcp_tool_text(srv, "index_status", "{\"project\":\"locked\"}");
+    ASSERT_EQ(sqlite3_exec(writer, "ROLLBACK;", NULL, NULL, NULL), SQLITE_OK);
+    sqlite3_close(writer);
+    std::string after = mcp_tool_text(srv, "index_status", "{\"project\":\"locked\"}");
+    cbm_mcp_server_free(srv);
+    th_rmtree(base.c_str());
+    ASSERT(during.find("lookup incomplete") != std::string::npos);
+    ASSERT(after.find("lookup incomplete") == std::string::npos);
+    PASS();
+}
+
 TEST(mcp_corrupt_quarantine_busy_preserves_generation) {
     char root[256] = "/tmp/cbm_repair_lease_XXXXXX";
     ASSERT(cbm_mkdtemp(root));
@@ -9430,6 +9467,7 @@ SUITE(mcp) {
 #endif
     RUN_TEST(mcp_delete_busy_preserves_explicit_target);
     RUN_TEST(mcp_corrupt_quarantine_busy_preserves_generation);
+    RUN_TEST(mcp_locked_database_is_an_incomplete_lookup);
 
     /* JSON-RPC parsing */
     RUN_TEST(jsonrpc_parse_request);

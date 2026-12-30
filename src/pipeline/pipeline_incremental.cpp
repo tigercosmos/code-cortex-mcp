@@ -857,9 +857,11 @@ static void dump_and_persist(cbm_pipeline_t *p, cbm_gbuf_t *gbuf, const char *db
 
     /* The re-dump below starts project_summaries empty: carry the ADR over,
      * as the full rebuild does (#516). No ADR needs nothing; one that cannot
-     * be read is lost with the old file, so say so. */
+     * be read is lost with the old file, so say so -- and wait for a writer as
+     * long as the writes of this run do. */
+    enum { ADR_BUSY_MS = 10000 };
     char *saved_adr = NULL;
-    cbm_store_t *adr_store = cbm_store_open_path_query(db_path);
+    cbm_store_t *adr_store = cbm_store_open_path_query_wait(db_path, ADR_BUSY_MS, NULL);
     cbm_adr_t adr = {0};
     int adr_rc = adr_store ? cbm_store_adr_get(adr_store, project, &adr) : CBM_STORE_ERR;
     if (adr_rc == CBM_STORE_OK) {

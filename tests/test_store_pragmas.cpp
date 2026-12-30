@@ -8,6 +8,8 @@
  * mapping return SQLITE_IOERR instead of crashing the process with SIGBUS.
  */
 #include "../src/foundation/compat.h"
+#include "../src/foundation/compat_fs.h"
+#include "../src/foundation/log.h"
 #include "test_framework.h"
 #include "test_helpers.h"
 #include <store/store.h>
@@ -16,6 +18,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static void clear_mmap_env(void) {
@@ -471,6 +475,148 @@ TEST(store_role_pragmas_issue1419) {
     PASS();
 }
 
+/* Upstream #3464: a query open that finds the file locked waits, then returns
+ * nothing: immutable=1 would read around the lock, in the middle of a commit.
+ * A damaged file still opens, so the integrity check can name the damage. */
+TEST(query_open_busy_does_not_fall_back_to_immutable_issue3464) {
+    ASSERT_FALSE(cbm_store_probe_allows_immutable_for_testing(SQLITE_BUSY));
+    ASSERT_FALSE(cbm_store_probe_allows_immutable_for_testing(SQLITE_BUSY_SNAPSHOT));
+    ASSERT_FALSE(cbm_store_probe_allows_immutable_for_testing(SQLITE_LOCKED));
+    ASSERT_FALSE(cbm_store_probe_allows_immutable_for_testing(SQLITE_PROTOCOL));
+    ASSERT_TRUE(cbm_store_probe_allows_immutable_for_testing(SQLITE_CANTOPEN));
+    ASSERT_TRUE(cbm_store_probe_allows_immutable_for_testing(SQLITE_READONLY));
+    ASSERT_TRUE(cbm_store_probe_allows_immutable_for_testing(SQLITE_PERM));
+    ASSERT_TRUE(cbm_store_probe_allows_immutable_for_testing(SQLITE_CORRUPT));
+    ASSERT_TRUE(cbm_store_probe_allows_immutable_for_testing(SQLITE_NOTADB));
+    ASSERT_TRUE(cbm_store_probe_allows_immutable_for_testing(SQLITE_IOERR_LOCK));
+
+    char *made = th_mktempdir("cbm_query_busy_3464");
+    ASSERT_NOT_NULL(made);
+    std::string dir = made;
+    std::string db_path = dir + "/busy.db";
+    cbm_store_t *s = cbm_store_open_path(db_path.c_str());
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(cbm_store_upsert_project(s, "p", dir.c_str()), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_exec(s, "PRAGMA journal_mode=DELETE;"), CBM_STORE_OK);
+    cbm_store_close(s);
+
+    sqlite3 *writer = NULL;
+    ASSERT_EQ(sqlite3_open(db_path.c_str(), &writer), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(writer,
+                           "BEGIN EXCLUSIVE; INSERT INTO projects(name, root_path, indexed_at) "
+                           "VALUES('p2', '/tmp/p2', '2026-12-23T00:00:00Z');",
+                           NULL, NULL, NULL),
+              SQLITE_OK);
+    bool busy = false;
+    cbm_store_t *blocked = cbm_store_open_path_query_wait(db_path.c_str(), 100, &busy);
+    bool blocked_null = blocked == NULL;
+    cbm_store_close(blocked);
+    ASSERT_EQ(sqlite3_exec(writer, "COMMIT;", NULL, NULL, NULL), SQLITE_OK);
+    sqlite3_close(writer);
+    ASSERT_TRUE(blocked_null);
+    ASSERT_TRUE(busy);
+
+    cbm_store_t *q = cbm_store_open_path_query_wait(db_path.c_str(), 100, &busy);
+    ASSERT_NOT_NULL(q);
+    ASSERT_FALSE(busy);
+    cbm_project_t p2 = {};
+    ASSERT_EQ(cbm_store_get_project(q, "p2", &p2), CBM_STORE_OK);
+    cbm_project_free_fields(&p2);
+    cbm_store_close(q);
+
+    /* Absent is not busy. */
+    ASSERT_NULL(cbm_store_open_path_query_wait((dir + "/none.db").c_str(), 100, &busy));
+    ASSERT_FALSE(busy);
+
+    std::string bad = dir + "/garbage.db";
+    ASSERT_EQ(th_write_file(bad.c_str(), "not a sqlite database file at all"), 0);
+    cbm_store_t *damaged = cbm_store_open_path_query(bad.c_str());
+    ASSERT_NOT_NULL(damaged);
+    ASSERT_EQ(cbm_store_check_integrity_verdict(damaged), CBM_INTEGRITY_CORRUPT);
+    cbm_store_close(damaged);
+    th_rmtree(dir.c_str());
+    PASS();
+}
+
+static bool g_wal_skip_warned;
+static void capture_wal_skip_warning(const char *line) {
+    if (line && strstr(line, "store.query.immutable_wal_skipped")) {
+        g_wal_skip_warned = true;
+    }
+}
+
+/* The read-only-place fallback ignores the -wal; one with frames in it is
+ * reported. */
+TEST(query_open_immutable_warns_about_a_skipped_wal_issue3464) {
+#ifdef _WIN32
+    SKIP_PLATFORM("needs POSIX directory permissions");
+#else
+    if (geteuid() == 0) {
+        SKIP_PLATFORM("root ignores directory permissions");
+    }
+    char *made = th_mktempdir("cbm_query_wal_3464");
+    ASSERT_NOT_NULL(made);
+    std::string dir = made;
+    std::string live = dir + "/live.db";
+    std::string clean = dir + "/ro/clean.db";
+    std::string stale = dir + "/ro/stale.db";
+    /* Copies of a WAL-mode database taken while it is open: the main file
+     * alone, and with a -wal that holds frames. No -shm in a directory that
+     * cannot be written, so the plain read-only open fails. */
+    cbm_store_t *s = cbm_store_open_path(live.c_str());
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(cbm_store_exec(s, "PRAGMA wal_checkpoint(TRUNCATE);"), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_upsert_project(s, "p", dir.c_str()), CBM_STORE_OK);
+    auto copy = [](const std::string &from, const std::string &to) {
+        std::string data;
+        FILE *in = fopen(from.c_str(), "rb");
+        char buf[4096];
+        size_t n;
+        while (in && (n = fread(buf, 1, sizeof(buf), in)) > 0) {
+            data.append(buf, n);
+        }
+        if (in) {
+            fclose(in);
+        }
+        FILE *out = fopen(to.c_str(), "wb");
+        bool ok = out && fwrite(data.data(), 1, data.size(), out) == data.size();
+        if (out) {
+            fclose(out);
+        }
+        return ok ? data.size() : 0;
+    };
+    ASSERT_EQ(th_mkdir_p((dir + "/ro").c_str()), 0);
+    ASSERT_GT(copy(live, clean), (size_t)0);
+    ASSERT_GT(copy(live, stale), (size_t)0);
+    ASSERT_GT(copy(live + "-wal", stale + "-wal"), (size_t)32);
+    cbm_store_close(s);
+    ASSERT_EQ(chmod((dir + "/ro").c_str(), 0555), 0);
+
+    CBMLogLevel level = cbm_log_get_level();
+    cbm_log_set_level(CBM_LOG_WARN);
+    cbm_log_set_sink(capture_wal_skip_warning);
+    g_wal_skip_warned = false;
+    cbm_store_t *q = cbm_store_open_path_query(clean.c_str());
+    bool clean_opened = q != NULL;
+    bool clean_warned = g_wal_skip_warned;
+    cbm_store_close(q);
+    g_wal_skip_warned = false;
+    q = cbm_store_open_path_query(stale.c_str());
+    bool stale_opened = q != NULL;
+    bool stale_warned = g_wal_skip_warned;
+    cbm_store_close(q);
+    cbm_log_set_sink(NULL);
+    cbm_log_set_level(level);
+    (void)chmod((dir + "/ro").c_str(), 0755);
+    th_rmtree(dir.c_str());
+    ASSERT_TRUE(clean_opened);
+    ASSERT_FALSE(clean_warned);
+    ASSERT_TRUE(stale_opened);
+    ASSERT_TRUE(stale_warned);
+    PASS();
+#endif
+}
+
 SUITE(store_pragmas) {
     RUN_TEST(corrupt_page_scan_returns_error_not_truncation);
     RUN_TEST(mmap_size_default_when_unset);
@@ -485,4 +631,6 @@ SUITE(store_pragmas) {
     RUN_TEST(store_inspect_open_reads_wal_frames);
     RUN_TEST(journal_size_limit_default_and_env);
     RUN_TEST(journal_size_limit_trims_wal_after_checkpoint);
+    RUN_TEST(query_open_busy_does_not_fall_back_to_immutable_issue3464);
+    RUN_TEST(query_open_immutable_warns_about_a_skipped_wal_issue3464);
 }

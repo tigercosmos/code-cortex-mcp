@@ -2646,7 +2646,7 @@ TEST(cache_busy_reader_gate_refuses_open) {
 
     cbm_db_lease_t *gate = NULL;
     ASSERT_EQ(cbm_db_read_gate_acquire(db, true, &gate), 0);
-    cbm_store_t *s = cbm_store_open_path_reader(db);
+    cbm_store_t *s = cbm_store_open_path_reader(db, NULL);
     bool opened = s != NULL;
     cbm_store_close(s);
     s = cbm_store_open_path_query(db);
