@@ -22248,10 +22248,30 @@ TEST(pipeline_python_bare_reference_never_binds_a_method) {
     PASS();
 }
 
+/* #3549 (upstream 8a4016e8): under a src/ layout `from pkg import add_resource`
+ * misses the module resolver, and the symbol-name fallback picked the smallest
+ * same-named QN, a method of a class in pkg/_component.py. No import names a
+ * member of a class body. */
+TEST(pipeline_python_import_never_binds_a_method) {
+    static const char *const files[] = {"src/pkg/__init__.py", "src/pkg/_context.py",
+                                        "src/pkg/_component.py", "app.py"};
+    static const char *const contents[] = {
+        "from ._context import add_resource\n", "def add_resource(value):\n    return value\n",
+        "class ComponentContext:\n    def add_resource(self, value):\n        return value\n",
+        "from pkg import add_resource\n\n\ndef main():\n    add_resource(\"hello\")\n"};
+    ASSERT_TRUE(py_fixture_expect(files, contents, 4, "app.py.__file__", "IMPORTS", NULL,
+                                  "src.pkg._context.add_resource"));
+    ASSERT_TRUE(py_fixture_expect(files, contents, 4, "app.main", "CALLS", NULL,
+                                  "src.pkg._context.add_resource"));
+    PASS();
+}
+
 SUITE(pipeline) {
     RUN_TEST(pipeline_python_bare_call_skips_method_guess);
     RUN_TEST(pipeline_python_class_body_call_keeps_sibling_method);
     RUN_TEST(pipeline_python_bare_reference_never_binds_a_method);
+    RUN_TEST(pipeline_python_import_never_binds_a_method);
+    /* end of the Python resolution block */
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound);
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound_parallel);
     RUN_TEST(pipeline_cross_file_method_defines_method_sequential);
