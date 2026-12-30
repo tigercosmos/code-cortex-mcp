@@ -14736,6 +14736,432 @@ TEST(cpp_unclosed_class_takes_no_foreign_members) {
     PASS();
 }
 
+typedef struct {
+    const char *label;
+    const char *name;
+    uint32_t start_line;
+    const char *qualified_name;
+} want_def_t;
+
+/* Each wanted def is there, and no other of its name on its line. */
+static bool defs_are_exactly(const CBMFileResult *r, const want_def_t *want, size_t n) {
+    bool ok = true;
+    for (size_t w = 0; w < n; w++) {
+        int hits = 0;
+        int at_site = 0;
+        for (int i = 0; i < r->defs.count; i++) {
+            const CBMDefinition *d = &r->defs.items[i];
+            at_site += d->start_line == want[w].start_line && strcmp(d->name, want[w].name) == 0;
+            hits += strcmp(d->label, want[w].label) == 0 && strcmp(d->name, want[w].name) == 0 &&
+                    d->start_line == want[w].start_line &&
+                    strcmp(d->qualified_name, want[w].qualified_name) == 0;
+        }
+        if (hits != 1 || at_site != 1) {
+            printf("  %s %s line %u: %d of %d\n", want[w].label, want[w].qualified_name,
+                   want[w].start_line, hits, at_site);
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+TEST(cpp_class_rescued_with_standalone_macro_in_if_issue3498) {
+    const char *with_export =
+        "#define FMT_BEGIN_EXPORT\n"
+        "#define FMT_ALWAYS_INLINE inline\n"
+        "#define FMT_CONSTEXPR constexpr\n"
+        "#define FMT_HAS_BUILTIN(x) 0\n"
+        "namespace core {\n"
+        "constexpr auto is_constant_evaluated(bool v = false) noexcept -> bool { return v; }\n"
+        "}\n"
+        "FMT_BEGIN_EXPORT\n"
+        "template <typename Char> class basic_string_view {\n"
+        " private:\n"
+        "  const Char* data_;\n"
+        "  size_t size_;\n"
+        " public:\n"
+        "  using value_type = Char;\n"
+        "  constexpr basic_string_view() noexcept : data_(nullptr), size_(0) {}\n"
+        "  constexpr basic_string_view(const Char* s, size_t n) noexcept : data_(s), size_(n) {}\n"
+        "#if FMT_GCC_VERSION\n"
+        "  FMT_ALWAYS_INLINE\n"
+        "#endif\n"
+        "  FMT_CONSTEXPR basic_string_view(const Char* s) : data_(s), size_(0) {\n"
+        "#if FMT_HAS_BUILTIN(__builtin_strlen) || FMT_GCC_VERSION\n"
+        "    if (std::is_same<Char, char>::value && !core::is_constant_evaluated()) {\n"
+        "      size_ = __builtin_strlen(core::narrow(s));\n"
+        "      return;\n"
+        "    }\n"
+        "#endif\n"
+        "    size_ = core::length(s);\n"
+        "  }\n"
+        "  int compare(const basic_string_view& other) const { return compare_helper(); }\n"
+        "  void swap(basic_string_view& other) { member_swap_helper(); }\n"
+        "};\n"
+        "template <typename Char>\n"
+        "void swap(basic_string_view<Char>& a, basic_string_view<Char>& b) {\n"
+        "  free_swap_helper();\n"
+        "}\n";
+
+    const char *no_export =
+        "#define FMT_ALWAYS_INLINE inline\n"
+        "#define FMT_CONSTEXPR constexpr\n"
+        "#define FMT_HAS_BUILTIN(x) 0\n"
+        "namespace core {\n"
+        "constexpr auto is_constant_evaluated(bool v = false) noexcept -> bool { return v; }\n"
+        "}\n"
+        "template <typename Char> class basic_string_view {\n"
+        " private:\n"
+        "  const Char* data_;\n"
+        "  size_t size_;\n"
+        " public:\n"
+        "  using value_type = Char;\n"
+        "  constexpr basic_string_view() noexcept : data_(nullptr), size_(0) {}\n"
+        "  constexpr basic_string_view(const Char* s, size_t n) noexcept : data_(s), size_(n) {}\n"
+        "#if FMT_GCC_VERSION\n"
+        "  FMT_ALWAYS_INLINE\n"
+        "#endif\n"
+        "  FMT_CONSTEXPR basic_string_view(const Char* s) : data_(s), size_(0) {\n"
+        "#if FMT_HAS_BUILTIN(__builtin_strlen) || FMT_GCC_VERSION\n"
+        "    if (std::is_same<Char, char>::value && !core::is_constant_evaluated()) {\n"
+        "      size_ = __builtin_strlen(core::narrow(s));\n"
+        "      return;\n"
+        "    }\n"
+        "#endif\n"
+        "    size_ = core::length(s);\n"
+        "  }\n"
+        "  int compare(const basic_string_view& other) const { return compare_helper(); }\n"
+        "  void swap(basic_string_view& other) { member_swap_helper(); }\n"
+        "};\n"
+        "template <typename Char>\n"
+        "void swap(basic_string_view<Char>& a, basic_string_view<Char>& b) {\n"
+        "  free_swap_helper();\n"
+        "}\n";
+
+    const char *cases[2] = {with_export, no_export};
+    for (int c = 0; c < 2; c++) {
+        CBMFileResult *r = extract(cases[c], CBM_LANG_CPP, "t", "view.h");
+        ASSERT_NOT_NULL(r);
+        ASSERT_TRUE(has_def(r, "Class", "basic_string_view"));
+        ASSERT_TRUE(m946_has_def_qn(r, "t.view.basic_string_view"));
+        ASSERT_FALSE(has_def(r, "Function", "basic_string_view"));
+        ASSERT_TRUE(has_def(r, "Method", "basic_string_view"));
+        ASSERT_TRUE(m946_has_def_qn(r, "t.view.basic_string_view.basic_string_view"));
+        ASSERT_TRUE(has_def(r, "Method", "compare"));
+        ASSERT_TRUE(m946_has_def_qn(r, "t.view.basic_string_view.compare"));
+        ASSERT_FALSE(has_def(r, "Function", "compare"));
+        ASSERT_TRUE(has_def(r, "Method", "swap"));
+        ASSERT_TRUE(m946_has_def_qn(r, "t.view.basic_string_view.swap"));
+        ASSERT_TRUE(has_def(r, "Function", "swap"));
+        ASSERT_TRUE(m946_has_def_qn(r, "t.view.swap"));
+
+        bool member_swap_call_ok = false;
+        bool free_swap_call_ok = false;
+        bool free_swap_moved_into_class = false;
+        for (int i = 0; i < r->calls.count; i++) {
+            const CBMCall *call = &r->calls.items[i];
+            if (!call->callee_name || !call->enclosing_func_qn) {
+                continue;
+            }
+            if (strcmp(call->callee_name, "member_swap_helper") == 0 &&
+                strcmp(call->enclosing_func_qn, "t.view.basic_string_view.swap") == 0) {
+                member_swap_call_ok = true;
+            }
+            if (strcmp(call->callee_name, "free_swap_helper") == 0) {
+                if (strcmp(call->enclosing_func_qn, "t.view.swap") == 0) {
+                    free_swap_call_ok = true;
+                } else if (strcmp(call->enclosing_func_qn, "t.view.basic_string_view.swap") == 0) {
+                    free_swap_moved_into_class = true;
+                }
+            }
+        }
+        ASSERT_TRUE(member_swap_call_ok);
+        ASSERT_TRUE(free_swap_call_ok);
+        ASSERT_FALSE(free_swap_moved_into_class);
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
+TEST(cpp_class_rescued_with_comment_in_multiline_macro_call_issue3498) {
+    const char *src =
+        "#define FMT_ALWAYS_INLINE inline\n"
+        "#define FMT_CONSTEXPR constexpr\n"
+        "#define FMT_HAS_BUILTIN(x) 0\n"
+        "#define FMT_ENABLE_IF(...) enable_if_t<(__VA_ARGS__), int> = 0\n"
+        "template <typename Char> class basic_string_view {\n"
+        " private:\n"
+        "  const Char* data_;\n"
+        "  size_t size_;\n"
+        "\n"
+        " public:\n"
+        "  constexpr basic_string_view() noexcept : data_(nullptr), size_(0) {}\n"
+        "#if FMT_GCC_VERSION\n"
+        "  FMT_ALWAYS_INLINE\n"
+        "#endif\n"
+        "  FMT_CONSTEXPR basic_string_view(const Char* s) : data_(s), size_(0) {\n"
+        "#if FMT_HAS_BUILTIN(__builtin_strlen) || FMT_GCC_VERSION\n"
+        "    if (std::is_same<Char, char>::value && !is_constant_evaluated()) {\n"
+        "      size_ = __builtin_strlen(narrow(s));\n"
+        "      return;\n"
+        "    }\n"
+        "#endif\n"
+        "    size_ = length(s);\n"
+        "  }\n"
+        "  template <\n"
+        "      typename S,\n"
+        "      FMT_ENABLE_IF(is_std_string_like<S>::value&&  //\n"
+        "                        std::is_same<typename S::value_type, Char>::value)>\n"
+        "  constexpr basic_string_view(const S& s) noexcept\n"
+        "      : data_(s.data()), size_(s.size()) {}\n"
+        "  FMT_CONSTEXPR auto compare(basic_string_view other) const -> int {\n"
+        "    return compare_helper(other);\n"
+        "  }\n"
+        "};\n";
+
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "t", "view.h");
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(has_def(r, "Class", "basic_string_view"));
+    ASSERT_TRUE(m946_has_def_qn(r, "t.view.basic_string_view"));
+    ASSERT_TRUE(has_def(r, "Method", "compare"));
+    ASSERT_TRUE(m946_has_def_qn(r, "t.view.basic_string_view.compare"));
+    ASSERT_FALSE(has_def(r, "Function", "compare"));
+    bool template_ctor = false;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->label && strcmp(d->label, "Method") == 0 && d->qualified_name &&
+            strncmp(d->qualified_name, "t.view.basic_string_view.basic_string_view@overload_",
+                    sizeof("t.view.basic_string_view.basic_string_view@overload_") - 1) == 0 &&
+            d->start_line == 24 && d->end_line == 29) { /* from its template<...> */
+            template_ctor = true;
+        }
+    }
+    ASSERT_TRUE(template_ctor);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(extract_cpp_export_macro_template_class_issue3335) {
+    CBMFileResult *r = extract("template <typename T>\n"
+                               "class GTEST_API_ Plain {\n"
+                               " public:\n"
+                               "  int Value() { return plain_call(); }\n"
+                               "};\n"
+                               "template <typename T>\n"
+                               "class GTEST_API_ Derived : public Base<T> {\n"
+                               " public:\n"
+                               "  int Value() { return derived_call(); }\n"
+                               "};\n",
+                               CBM_LANG_CPP, "p", "g.h");
+    ASSERT_NOT_NULL(r);
+    static const want_def_t want[] = {
+        {"Class", "Plain", 2, "p.g.Plain"},
+        {"Method", "Value", 4, "p.g.Plain.Value"},
+        {"Class", "Derived", 7, "p.g.Derived"},
+        {"Method", "Value", 9, "p.g.Derived.Value"},
+    };
+    ASSERT_TRUE(defs_are_exactly(r, want, sizeof(want) / sizeof(want[0])));
+    ASSERT_FALSE(has_def(r, "Function", "Plain"));
+    ASSERT_FALSE(has_def_any(r, "Base"));
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(extract_cpp_export_macro_rescues_past_64_defs_issue3335) {
+    enum { CLASSES = 70, CAP = CLASSES * 80 };
+    static char src[CAP];
+    size_t len = 0;
+    for (int i = 0; i < CLASSES; i++) {
+        len += (size_t)snprintf(
+            src + len, CAP - len,
+            "class GTEST_API_ C%d {\n public:\n  C%d();\n  int M%d() { return %d; }\n};\n", i, i, i,
+            i);
+    }
+    ASSERT_LT(len, (size_t)CAP);
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "p", "g.h");
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(has_def(r, "Class", "C69"));
+    ASSERT_TRUE(has_def(r, "Method", "M0"));
+    ASSERT_TRUE(has_def(r, "Method", "M69"));
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(extract_cpp_export_macro_collector_trailing_underscore_issue3335) {
+    const char *src = "class GTEST_API_ A; class LIB_EXPORT_ B; class LIB_IMPORT_ C;\n"
+                      "class LIB_DLLEXPORT_ D; class LIB_DEPRECATED_ E; class UI_API F;\n"
+                      "class GTEST_API_ Again; /* NOTE_API_ */ const char *s = \"TEXT_API_\";\n"
+                      "int GTEST_API__, X_API_, _API_, Mixed_API_, TIMEOUT_MS_, GTEST_API_EXTRA;\n"
+                      "int API_, MAX_SIZE, _;\n";
+    static const char *const want[] = {"GTEST_API_",     "LIB_EXPORT_",     "LIB_IMPORT_",
+                                       "LIB_DLLEXPORT_", "LIB_DEPRECATED_", "UI_API"};
+    char out[CBM_EXPORT_MACRO_MAX][CBM_EXPORT_MACRO_NAME_MAX];
+    int n = cbm_export_macro_candidates(src, (int)strlen(src), out, CBM_EXPORT_MACRO_MAX);
+    ASSERT_EQ(n, 6);
+    for (int i = 0; i < n; i++) {
+        ASSERT_STR_EQ(out[i], want[i]);
+    }
+    PASS();
+}
+
+TEST(extract_cpp_runaway_class_takes_no_methods_issue3335) {
+    CBMFileResult *r =
+        extract("#ifndef FMT_MODULE\n"
+                "#define FMT_BEGIN_NAMESPACE namespace fmt {\n"
+                "#define FMT_END_NAMESPACE }\n"
+                "#if defined(FMT_LIB_EXPORT)\n"
+                "FMT_BEGIN_NAMESPACE\n"
+                "template <typename Context> class basic_format_args {\n"
+                "  FMT_CONSTEXPR auto get(int id) const -> format_arg {\n"
+                "    if (!is_packed()) {\n"
+                "      if (unsigned(id) < unsigned(max_size())) arg = args_[id];\n"
+                "    }\n"
+                "    if (arg.type_ != detail::type::none_type) arg.value_ = values_[id];\n"
+                "  }\n"
+                "};\n"
+                "FMT_INLINE auto format_to(char (&out)[N], format_string<T...> fmt, T&&... args)\n"
+                "    -> format_to_result {\n"
+                "  return consume(out);\n"
+                "}\n"
+                "inline int arg(int x) { return arg_call(x); }\n"
+                "FMT_END_NAMESPACE\n"
+                "#endif\n"
+                "#endif\n",
+                CBM_LANG_CPP, "p", "g.h");
+    ASSERT_NOT_NULL(r);
+    static const want_def_t want[] = {
+        {"Function", "format_to", 14, "p.g.format_to"},
+        {"Function", "arg", 18, "p.g.arg"},
+    };
+    ASSERT_TRUE(has_def(r, "Class", "basic_format_args"));
+    ASSERT_TRUE(defs_are_exactly(r, want, sizeof(want) / sizeof(want[0])));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* As above, with templates: a raw ERROR region alone does not put what follows
+ * the runaway class into it, and calls name the free function as their scope. */
+TEST(cpp_runaway_class_ends_where_its_braces_close) {
+    CBMFileResult *r =
+        extract("#ifndef FMT_MODULE\n"
+                "#define FMT_BEGIN_NAMESPACE namespace fmt {\n"
+                "#define FMT_END_NAMESPACE }\n"
+                "#if defined(FMT_LIB_EXPORT)\n"
+                "FMT_BEGIN_NAMESPACE\n"
+                "template <typename Context> class basic_format_args {\n"
+                "  FMT_CONSTEXPR auto get(int id) const -> format_arg {\n"
+                "    if (!is_packed()) {\n"
+                "      if (unsigned(id) < unsigned(max_size())) arg = args_[id];\n"
+                "    }\n"
+                "    if (arg.type_ != detail::type::none_type) arg.value_ = values_[id];\n"
+                "  }\n"
+                "};\n"
+                "template <typename... T>\n"
+                "FMT_INLINE void print(format_string<T...> fmt, T&&... args) {\n"
+                "  return vprint(fmt);\n"
+                "}\n"
+                "template <typename... T>\n"
+                "FMT_INLINE void print(FILE* f, format_string<T...> fmt, T&&... args) {\n"
+                "  return vprint(f, fmt);\n"
+                "}\n"
+                "FMT_END_NAMESPACE\n"
+                "#endif\n"
+                "#endif\n",
+                CBM_LANG_CPP, "p", "g.h");
+    ASSERT_NOT_NULL(r);
+    int prints = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (strcmp(d->name, "print") == 0 && d->start_line > 0) {
+            ASSERT_STR_EQ(d->label, "Function");
+            ASSERT_EQ(strncmp(d->qualified_name, "p.g.print", 9), 0);
+            prints++;
+        }
+        if (strcmp(d->name, "basic_format_args") == 0 && strcmp(d->label, "Class") == 0) {
+            ASSERT_EQ(d->end_line, 13);
+        }
+    }
+    ASSERT_EQ(prints, 2);
+    for (int i = 0; i < r->calls.count; i++) {
+        if (strcmp(r->calls.items[i].callee_name, "vprint") == 0) {
+            ASSERT_EQ(strncmp(r->calls.items[i].enclosing_func_qn, "p.g.print", 9), 0);
+        }
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+/* fmt core.h: the raw parse ends the class at the misparsed `#if` and reads the
+ * overloads after it as free functions. All of them move, their anchor and the
+ * calls in their bodies too. */
+TEST(cpp_rescued_class_takes_the_whole_overload_family) {
+    CBMFileResult *r = extract("template <class C> class VIEW_API view {\n"
+                               " public:\n"
+                               "  bool starts(view v) const { return probe1(v); }\n"
+                               "  bool starts(C c) const { return probe2(c); }\n"
+                               "};\n"
+                               "int after() { return 1; }\n",
+                               CBM_LANG_CPP, "t", "v.h");
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(def_at_qn(r, "Class", "t.v.view"));
+    ASSERT_NOT_NULL(def_at_qn(r, "OverloadSet", "t.v.view.starts"));
+    int methods = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (strcmp(d->name, "starts") == 0) {
+            ASSERT_EQ(strncmp(d->qualified_name, "t.v.view.starts", 15), 0);
+            methods += strcmp(d->label, "Method") == 0;
+        }
+    }
+    ASSERT_EQ(methods, 2);
+    int scoped = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        const CBMCall *c = &r->calls.items[i];
+        if (strncmp(c->callee_name, "probe", 5) == 0) {
+            ASSERT_EQ(strncmp(c->enclosing_func_qn, "t.v.view.starts", 15), 0);
+            scoped++;
+        }
+    }
+    ASSERT_GTE(scoped, 2);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The members a rescued class only declares, and its fields, come back with it
+ * (leveldb's `class LEVELDB_EXPORT Iterator` is all pure virtuals). */
+TEST(cpp_rescued_export_class_keeps_declared_members) {
+    CBMFileResult *r = extract("#pragma once\n"
+                               "namespace l {\n"
+                               "class LIB_EXPORT Iterator {\n"
+                               " public:\n"
+                               "  virtual bool Valid() const = 0;\n"
+                               "  virtual void Next() = 0;\n"
+                               "  int size() { return size_; }\n"
+                               " private:\n"
+                               "  int size_;\n"
+                               "};\n"
+                               "}\n",
+                               CBM_LANG_CPP, "t", "it.h");
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(def_at_qn(r, "Class", "t.it.Iterator"));
+    ASSERT_NOT_NULL(def_at_qn(r, "Method", "t.it.Iterator.size"));
+    ASSERT_NOT_NULL(def_at_qn(r, "Field", "t.it.Iterator.size_"));
+    for (const char *name : {"Valid", "Next"}) {
+        int declared = 0;
+        for (int i = 0; i < r->defs.count; i++) {
+            const CBMDefinition *d = &r->defs.items[i];
+            if (strcmp(d->name, name) == 0) {
+                ASSERT_STR_EQ(d->label, "Declaration");
+                ASSERT_NOT_NULL(strstr(d->qualified_name, "Iterator."));
+                declared++;
+            }
+        }
+        ASSERT_EQ(declared, 1);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
 /* An OverloadSet anchor carries its members' test verdict: in a test file
  * the zeroed anchor stored is_test:false while every overload was test code
  * (leveldb db_test.cc). */
@@ -15338,6 +15764,15 @@ SUITE(extraction) {
     RUN_TEST(cpp_namespace_opened_after_many_sibling_blocks_stays_a_function);
     RUN_TEST(cpp_out_of_line_parent_drops_file_namespaces);
     RUN_TEST(cpp_macro_before_a_scoped_return_type_keeps_the_definition);
+    RUN_TEST(cpp_class_rescued_with_standalone_macro_in_if_issue3498);
+    RUN_TEST(cpp_class_rescued_with_comment_in_multiline_macro_call_issue3498);
+    RUN_TEST(extract_cpp_export_macro_template_class_issue3335);
+    RUN_TEST(extract_cpp_export_macro_rescues_past_64_defs_issue3335);
+    RUN_TEST(extract_cpp_export_macro_collector_trailing_underscore_issue3335);
+    RUN_TEST(extract_cpp_runaway_class_takes_no_methods_issue3335);
+    RUN_TEST(cpp_runaway_class_ends_where_its_braces_close);
+    RUN_TEST(cpp_rescued_export_class_keeps_declared_members);
+    RUN_TEST(cpp_rescued_class_takes_the_whole_overload_family);
     RUN_TEST(cpp_misread_class_head_names_no_function_after_its_base);
     RUN_TEST(cpp_unclosed_class_takes_no_foreign_members);
     RUN_TEST(extract_variants_only_in_c_preprocessor_languages_c1);
