@@ -77,6 +77,7 @@ enum {
 #include "foundation/compat_regex.h"
 #include "foundation/str_util.h"
 #include "foundation/hash_table.h"
+#include "helpers.h" /* cbm_is_test_path */
 
 #define XXH_INLINE_ALL
 #include "xxhash/xxhash.h"
@@ -6126,10 +6127,22 @@ const char *cbm_qn_to_top_package(const char *qn) {
 }
 
 bool cbm_is_test_file_path(const char *fp) {
-    if (!fp || fp[0] == '\0') {
+    return cbm_is_test_path(fp);
+}
+
+bool cbm_store_is_test_code(const char *file_path, const char *properties_json) {
+    if (cbm_is_test_path(file_path)) {
+        return true;
+    }
+    /* Every writer spells the flag this way; the parse only rules out a match
+     * nested in another value. */
+    if (!properties_json || !strstr(properties_json, "\"is_test\":true")) {
         return false;
     }
-    return strstr(fp, "test") != NULL;
+    yyjson_doc *doc = yyjson_read(properties_json, strlen(properties_json), 0);
+    bool is_test = yyjson_is_true(yyjson_obj_get(yyjson_doc_get_root(doc), "is_test"));
+    yyjson_doc_free(doc);
+    return is_test;
 }
 
 /* File extension → language name mapping (table-driven) */

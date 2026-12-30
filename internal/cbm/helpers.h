@@ -39,7 +39,15 @@ int cbm_classify_string(const char *str, int len);
 // Check if a name is exported per language convention.
 bool cbm_is_exported(const char *name, CBMLanguage lang);
 
-// Check if a file is a test file based on path and language.
+// The one rule for "is this path test code": a test directory on the path, or
+// the test file-name convention of the file's extension. Everything that asks
+// by path shares it: extraction's is_test flag, TESTS edges, importance,
+// trace_path's include_tests, inspect_symbol, semantic_query's order and
+// get_architecture's routes. NULL and "" are not tests.
+bool cbm_is_test_path(const char *path);
+
+// cbm_is_test_path plus what only the detected language can decide (MATLAB's
+// Test*.m).
 bool cbm_is_test_file(const char *rel_path, CBMLanguage lang);
 
 // Find the innermost enclosing function node by walking parent chain.

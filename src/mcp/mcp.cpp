@@ -5319,32 +5319,8 @@ static yyjson_doc *resolve_trace_edge_types(const char *args, const char *mode,
     return NULL;
 }
 
-/* Check if a file path looks like a test file. The substring checks below only
- * catch a tests/ directory nested under another path component
- * (".../tests/foo"); a PROJECT-ROOT-RELATIVE path like "tests/repro/foo.c" has
- * no leading slash before "tests" and fell through undetected, leaking whole
- * test subtrees into trace_path results with the default include_tests=false
- * (#1294). */
-static bool is_test_file(const char *in_path) {
-    if (!in_path) {
-        return false;
-    }
-    /* Case-insensitive: PcapPlusPlus keeps its suites under "Tests/" and
-     * "Packet++Test/", which the case-sensitive check let through as
-     * production callers with include_tests=false. */
-    char path[CBM_SZ_1K];
-    size_t n = 0;
-    for (; in_path[n] && n + 1 < sizeof(path); n++) {
-        path[n] = (char)tolower((unsigned char)in_path[n]);
-    }
-    path[n] = '\0';
-    return strstr(path, "/test") != NULL || strstr(path, "test_") != NULL ||
-           strstr(path, "_test.") != NULL || strstr(path, "/tests/") != NULL ||
-           strstr(path, "/spec/") != NULL || strstr(path, ".test.") != NULL ||
-           strncmp(path, "tests/", SLEN("tests/")) == 0 ||
-           strncmp(path, "test/", SLEN("test/")) == 0 ||
-           strncmp(path, "spec/", SLEN("spec/")) == 0 ||
-           strncmp(path, "__tests__/", SLEN("__tests__/")) == 0;
+static bool node_is_test_code(const cbm_node_t *node) {
+    return cbm_store_is_test_code(node->file_path, node->properties_json);
 }
 
 /* Convert BFS traversal results into a yyjson_mut array. */
@@ -5418,7 +5394,7 @@ static const char *bfs_edge_args_for_hop(cbm_traverse_result_t *tr, int64_t hop_
  * lists implementations for the emitted rows only. */
 static bool bfs_row_kept(const cbm_traverse_result_t *tr, int i, bool include_tests,
                          double min_confidence) {
-    if (!include_tests && is_test_file(tr->visited[i].node.file_path)) {
+    if (!include_tests && node_is_test_code(&tr->visited[i].node)) {
         return false;
     }
     /* Confidence filter: keep the root always; otherwise require at
@@ -5440,7 +5416,7 @@ static yyjson_mut_val *bfs_to_json_array(yyjson_mut_doc *doc, cbm_traverse_resul
     yyjson_mut_val *arr = yyjson_mut_arr(doc);
     for (int i = 0; i < tr->visited_count; i++) {
         const char *fp = tr->visited[i].node.file_path;
-        bool test = is_test_file(fp);
+        bool test = node_is_test_code(&tr->visited[i].node);
         if (!bfs_row_kept(tr, i, include_tests, min_confidence)) {
             continue;
         }
@@ -5490,7 +5466,7 @@ static yyjson_mut_val *bfs_to_json_array(yyjson_mut_doc *doc, cbm_traverse_resul
  * the name, the edge is kept.
  *
  * FORK-LOCAL. This payload names callers in two places — the callers/callees
- * arrays (filtered by is_test_file) and the caller_edges/callee_edges arrays
+ * arrays (filtered by node_is_test_code) and the caller_edges/callee_edges arrays
  * (previously not). Before test-directory detection was fixed, both leaked a
  * tests/ caller and at least AGREED; filtering only the first would leave the
  * edge array naming a caller absent from the caller list, which is worse than
@@ -5507,7 +5483,7 @@ static bool bfs_name_is_filtered_test(const cbm_traverse_result_t *tr, const cha
             continue;
         }
         saw = true;
-        if (!is_test_file(tr->visited[i].node.file_path)) {
+        if (!node_is_test_code(&tr->visited[i].node)) {
             return false; /* a non-test node owns this name */
         }
     }
@@ -5537,7 +5513,7 @@ static const cbm_node_t *bfs_node_by_id(const cbm_traverse_result_t *tr, int64_t
 static bool bfs_endpoint_is_test(const cbm_traverse_result_t *tr, int64_t id, const char *name) {
     const cbm_node_t *n = bfs_node_by_id(tr, id);
     if (n) {
-        return is_test_file(n->file_path);
+        return node_is_test_code(n);
     }
     return bfs_name_is_filtered_test(tr, name);
 }
@@ -5881,7 +5857,7 @@ static void py_ctor_bridge_add_marker(yyjson_mut_doc *doc, yyjson_mut_val *root,
 }
 
 static bool trace_accept_production_file(const char *file_path, void *) {
-    return !is_test_file(file_path);
+    return !cbm_is_test_path(file_path);
 }
 
 /* BFS from EVERY node sharing the resolved name and merge the results, so the
@@ -6019,7 +5995,7 @@ static void trace_possibles_visit(cbm_store_t *store, int contract, int64_t id, 
         return;
     }
     cbm_da_push(frontier, id);
-    if (include_tests || !is_test_file(impl.file_path)) {
+    if (include_tests || !node_is_test_code(&impl)) {
         trace_possible_t item = {contract, impl};
         int before = out->items.count;
         cbm_da_push(&out->items, item);
@@ -6550,7 +6526,7 @@ static int trace_direct_path_to_json(cbm_store_t *store, const char *project, co
     int examined_edges = 0;
     int finish = -1;
     bool truncated = false;
-    if (include_tests || !is_test_file(steps[0].node.file_path)) {
+    if (include_tests || !node_is_test_code(&steps[0].node)) {
         if (is_target(steps[0].node.id)) {
             finish = 0;
         }
@@ -6595,7 +6571,7 @@ static int trace_direct_path_to_json(cbm_store_t *store, const char *project, co
                     trace_path_steps_free(&steps);
                     return CBM_STORE_ERR;
                 }
-                if (node_rc != CBM_STORE_OK || (!include_tests && is_test_file(next.file_path))) {
+                if (node_rc != CBM_STORE_OK || (!include_tests && node_is_test_code(&next))) {
                     free_node_contents(&next);
                     continue;
                 }
@@ -13658,8 +13634,7 @@ static char *handle_inspect_symbol_impl(cbm_mcp_server_t *srv, const char *args)
         inspect_collect_neighbors(store, nodes, node_count, true, "CALLS", &all_in);
     }
     for (int i = 0; i < all_in.count; i++) {
-        inspect_neighbors_t *dst =
-            is_test_file(all_in.items[i].node.file_path) ? &c.tests : &c.callers;
+        inspect_neighbors_t *dst = node_is_test_code(&all_in.items[i].node) ? &c.tests : &c.callers;
         if (dst->count == dst->cap) {
             int ncap = dst->cap ? dst->cap * 2 : 16;
             inspect_neighbor_t *grown = (inspect_neighbor_t *)realloc(
@@ -15124,7 +15099,7 @@ char *cbm_mcp_edit_impact_note(cbm_mcp_server_t *srv, const char *project, const
             }
             callers_total++;
             const char *fp = caller.file_path ? caller.file_path : "";
-            bool test = is_test_file(fp);
+            bool test = node_is_test_code(&caller);
             if (test) {
                 test_callers++;
             }

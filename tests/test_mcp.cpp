@@ -9690,6 +9690,102 @@ TEST(snippet_c_macro_namespace_c1) {
 }
 
 
+/* trace_path hides and marks tests by the rule TESTS edges use (upstream
+ * 2cceb3f19, 6e3d8c296). The substring rule it replaces dropped every caller in
+ * a file such as latest_news.py ("test_") and kept Java's *Test and Ruby's
+ * *_spec callers. */
+TEST(tool_trace_path_uses_the_shared_test_rule) {
+    static const struct {
+        const char *path;
+        const char *properties;
+        bool is_test;
+    } cases[] = {
+        {"news/latest_news.py", "{}", false},
+        {"src/contest_rules.py", "{}", false},
+        {"fastapi/testclient.py", "{}", false},
+        {"e2e/login.spec.ts", "{}", true},
+        {"src/FooTest.java", "{}", true},
+        {"src/PodSpec.java", "{}", false},
+        {"lib/user_spec.rb", "{}", true},
+        {"Tests/Suite/run.cpp", "{}", true},
+        {"polls/tests.py", "{}", true},
+        {"src/inline.rs", "{\"is_test\":true}", true},
+        {"src/plain.rs", "{\"is_test\":false}", false},
+        {"src/nested.rs", "{\"nested\":{\"is_test\":true}}", false},
+    };
+    const int count = (int)(sizeof(cases) / sizeof(cases[0]));
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    cbm_mcp_server_set_project(srv, "trace-kinds");
+    cbm_store_upsert_project(st, "trace-kinds", "/tmp/trace-kinds");
+    cbm_node_t hub = {.project = "trace-kinds",
+                      .label = "Function",
+                      .name = "hub",
+                      .qualified_name = "trace-kinds.hub",
+                      .file_path = "src/hub.py"};
+    int64_t hub_id = cbm_store_upsert_node(st, &hub);
+    ASSERT_GT(hub_id, 0);
+    for (int i = 0; i < count; i++) {
+        char name[32];
+        char qn[64];
+        snprintf(name, sizeof(name), "case_%02d", i);
+        snprintf(qn, sizeof(qn), "trace-kinds.%s", name);
+        cbm_node_t n = {.project = "trace-kinds",
+                        .label = "Function",
+                        .name = name,
+                        .qualified_name = qn,
+                        .file_path = cases[i].path,
+                        .properties_json = cases[i].properties};
+        int64_t id = cbm_store_upsert_node(st, &n);
+        ASSERT_GT(id, 0);
+        cbm_edge_t e = {
+            .project = "trace-kinds", .source_id = id, .target_id = hub_id, .type = "CALLS"};
+        ASSERT_GT(cbm_store_insert_edge(st, &e), 0);
+    }
+    for (int with_tests = 0; with_tests < 2; with_tests++) {
+        char args[256];
+        snprintf(args, sizeof(args),
+                 "{\"project\":\"trace-kinds\",\"function_name\":\"hub\","
+                 "\"direction\":\"inbound\",\"depth\":1,\"include_tests\":%s}",
+                 with_tests ? "true" : "false");
+        char *resp = cbm_mcp_handle_tool(srv, "trace_path", args);
+        ASSERT_NOT_NULL(resp);
+        char *inner = extract_text_content(resp);
+        free(resp);
+        yyjson_doc *doc = yyjson_read(inner, strlen(inner), 0);
+        ASSERT_NOT_NULL(doc);
+        yyjson_val *callers = yyjson_obj_get(yyjson_doc_get_root(doc), "callers");
+        yyjson_val *edges = yyjson_obj_get(yyjson_doc_get_root(doc), "caller_edges");
+        for (int i = 0; i < count; i++) {
+            char name[32];
+            snprintf(name, sizeof(name), "case_%02d", i);
+            yyjson_val *row = NULL;
+            size_t idx = 0;
+            size_t max = 0;
+            yyjson_val *it = NULL;
+            yyjson_arr_foreach(callers, idx, max, it) {
+                if (strcmp(yyjson_get_str(yyjson_obj_get(it, "name")), name) == 0) {
+                    row = it;
+                }
+            }
+            bool want = with_tests || !cases[i].is_test;
+            if ((row != NULL) != want) {
+                fprintf(stderr, "  %s: listed=%d\n", cases[i].path, row != NULL);
+            }
+            ASSERT_EQ(row != NULL, want);
+            if (row) {
+                ASSERT_EQ(yyjson_is_true(yyjson_obj_get(row, "is_test")), cases[i].is_test);
+            }
+        }
+        ASSERT_EQ(yyjson_arr_size(edges), yyjson_arr_size(callers));
+        yyjson_doc_free(doc);
+        free(inner);
+    }
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
 SUITE(mcp) {
     RUN_TEST(autoindex_limit_guards_non_git_root_issue713);
     RUN_TEST(autoindex_limit_admits_under_limit_issue713);
@@ -9973,4 +10069,5 @@ SUITE(mcp) {
     RUN_TEST(search_code_early_errors_release_path_filter_regex);
     RUN_TEST(tool_trace_path_definition_beats_c_macro_c1);
     RUN_TEST(snippet_c_macro_namespace_c1);
+    RUN_TEST(tool_trace_path_uses_the_shared_test_rule);
 }

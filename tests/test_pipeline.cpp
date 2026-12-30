@@ -1953,6 +1953,76 @@ TEST(testdetect_is_test_file) {
     PASS();
 }
 
+/* One rule (cbm_is_test_path); cbm_is_test_file only adds what needs the
+ * detected language. Upstream 6e3d8c296, 64216da7b. */
+TEST(testdetect_path_and_file_rules_agree) {
+    static const struct {
+        const char *path;
+        CBMLanguage lang;
+        bool is_test;
+    } cases[] = {
+        /* a word that merely contains "test" */
+        {"news/latest_news.py", CBM_LANG_PYTHON, false},
+        {"app/contest_rules.py", CBM_LANG_PYTHON, false},
+        {"latest/test/x.py", CBM_LANG_PYTHON, true},
+        {"src/latest/index.ts", CBM_LANG_TYPESCRIPT, false},
+        {"src/my__tests__/main.ts", CBM_LANG_TYPESCRIPT, false},
+        {"src/testimonials.ts", CBM_LANG_TYPESCRIPT, false},
+        {"fastapi/testclient.py", CBM_LANG_PYTHON, false},
+        /* file names */
+        {"polls/tests.py", CBM_LANG_PYTHON, true},
+        {"src/parser/tests.rs", CBM_LANG_RUST, true},
+        {"src/commands/test.ts", CBM_LANG_TYPESCRIPT, false},
+        {"lib/user_test.rb", CBM_LANG_RUBY, true},
+        {"lib/user_spec.rb", CBM_LANG_RUBY, true},
+        {"api/pod_spec.go", CBM_LANG_GO, false},
+        {"interop/test_grpc.pb.go", CBM_LANG_GO, false},
+        {"interop/orca_test.go", CBM_LANG_GO, true},
+        {"scripts/test_lib.sh", CBM_LANG_BASH, false},
+        {"tests/lib.sh", CBM_LANG_BASH, true},
+        {"lib/a_test.js", CBM_LANG_JAVASCRIPT, true},
+        {"lib/a.test.mjs", CBM_LANG_JAVASCRIPT, true},
+        {"lib/a_spec.js", CBM_LANG_JAVASCRIPT, true},
+        {"src/OrderTests.cs", CBM_LANG_CSHARP, true},
+        {"src/OrderTest.scala", CBM_LANG_SCALA, true},
+        {"util/env_unittest.cc", CBM_LANG_CPP, true},
+        /* directories: whole segments, case ignored */
+        {"Tests/Packet++Test/PacketUtils.cpp", CBM_LANG_CPP, true},
+        {"src/Tests/Helper.cs", CBM_LANG_CSHARP, true},
+        {"pkg/testdata/a.go", CBM_LANG_GO, true},
+        {"src/test_helpers/main.ts", CBM_LANG_TYPESCRIPT, false},
+        /* JVM source sets and names */
+        {"src/main/java/com/app/PodSpec.java", CBM_LANG_JAVA, false},
+        {"RetrySpec.kt", CBM_LANG_KOTLIN, false},
+        {"src/test/kotlin/com/app/RetrySpec.kt", CBM_LANG_KOTLIN, true},
+        {"OrderServiceTests.java", CBM_LANG_JAVA, true},
+        {"OrderServiceTests.kt", CBM_LANG_KOTLIN, true},
+        {"SyncWorkerIT.kt", CBM_LANG_KOTLIN, true},
+        {"AUDIT.java", CBM_LANG_JAVA, false},
+        {"IT.java", CBM_LANG_JAVA, false},
+        {"Test.java", CBM_LANG_JAVA, false},
+        {"src/integrationTest/kotlin/com/app/Fixtures.kt", CBM_LANG_KOTLIN, true},
+        {"src/main/java/com/app/spec/Pod.java", CBM_LANG_JAVA, false},
+        {"src/main/kotlin/com/app/test/Harness.kt", CBM_LANG_KOTLIN, false},
+        {"tests/fixtures/app/src/main/java/A.java", CBM_LANG_JAVA, true},
+        {"src/main/x/src/test/java/A.java", CBM_LANG_JAVA, true},
+    };
+    for (const auto &c : cases) {
+        if (cbm_is_test_path(c.path) != c.is_test || cbm_is_test_file(c.path, c.lang) != c.is_test) {
+            fprintf(stderr, "  wrong test verdict: %s\n", c.path);
+        }
+        ASSERT_EQ(cbm_is_test_path(c.path), c.is_test);
+        ASSERT_EQ(cbm_is_test_file(c.path, c.lang), c.is_test);
+    }
+    ASSERT_FALSE(cbm_is_test_path(NULL));
+    ASSERT_FALSE(cbm_is_test_path(""));
+    ASSERT_FALSE(cbm_is_test_file(NULL, CBM_LANG_MATLAB));
+    /* .m is MATLAB or Objective-C: only the language can tell */
+    ASSERT_TRUE(cbm_is_test_file("TestSolver.m", CBM_LANG_MATLAB));
+    ASSERT_FALSE(cbm_is_test_path("TestSolver.m"));
+    PASS();
+}
+
 TEST(testdetect_is_test_function) {
     /* Test function patterns */
     ASSERT_TRUE(cbm_is_test_func_name("TestCreate"));  /* Go */
@@ -20911,6 +20981,7 @@ SUITE(pipeline) {
     RUN_TEST(githistory_limits_to_max);
     /* Test detection */
     RUN_TEST(testdetect_is_test_file);
+    RUN_TEST(testdetect_path_and_file_rules_agree);
     RUN_TEST(testdetect_is_test_function);
     /* Implements pass (graph buffer based) */
     RUN_TEST(implements_creates_override);

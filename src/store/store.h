@@ -933,6 +933,12 @@ const char *cbm_strip_case_flag(const char *pattern);
 const char *cbm_qn_to_package(const char *qn);
 const char *cbm_qn_to_top_package(const char *qn);
 bool cbm_is_test_file_path(const char *fp);
+
+/* Is a node test code: the path rule every consumer shares (cbm_is_test_path,
+ * internal/cbm/helpers.h), or the is_test verdict extraction stored in its
+ * properties, which also covers a test inside a production file (Rust's
+ * `mod tests`). trace_path, inspect_symbol and semantic_query ask it. */
+bool cbm_store_is_test_code(const char *file_path, const char *properties_json);
 int cbm_store_find_architecture_docs(cbm_store_t *s, const char *project, char ***out, int *count);
 
 /* ── Community detection (Leiden) ──────────────────────────────── */

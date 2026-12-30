@@ -383,9 +383,6 @@ bool cbm_python_external_base_contradicts(CBMLanguage lang, const CBMImportArray
 /* Check if a file path is worth tracking for git history analysis. */
 bool cbm_is_trackable_file(const char *path);
 
-/* Check if a file path looks like a test file (language-agnostic). */
-bool cbm_is_test_path(const char *path);
-
 /* True when a graph-buffer node carries is_test:true in its properties JSON.
  * The incremental registry seed has only the persisted node, not the
  * CBMDefinition the definition passes hand to the registry, and both must give

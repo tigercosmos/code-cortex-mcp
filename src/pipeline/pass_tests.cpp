@@ -57,11 +57,11 @@ bool cbm_pipeline_caller_is_test(const cbm_gbuf_node_t *source, const char *rel,
            cbm_registry_test_double_path(rel);
 }
 
-/* A directory that roots a project's tests. */
+/* A directory that roots a project's tests (case ignored, as cbm_is_test_path). */
 static bool test_root_dir_segment(const char *seg, size_t len) {
     static const char *const roots[] = {"test", "tests", "spec", "specs", "__tests__"};
     for (size_t i = 0; i < sizeof(roots) / sizeof(roots[0]); i++) {
-        if (strlen(roots[i]) == len && memcmp(seg, roots[i], len) == 0) {
+        if (strlen(roots[i]) == len && strncasecmp(seg, roots[i], len) == 0) {
             return true;
         }
     }
@@ -116,68 +116,6 @@ const char *cbm_pipeline_caller_test_scope(const cbm_gbuf_node_t *source, const 
     }
     free(qn);
     return out;
-}
-
-/* Helper to check suffix. */
-static bool str_ends_with(const char *s, size_t slen, const char *suffix) {
-    size_t sflen = strlen(suffix);
-    return slen >= sflen && strcmp(s + slen - sflen, suffix) == 0;
-}
-
-/* Check if a file path looks like a test file (language-agnostic). */
-bool cbm_is_test_path(const char *path) {
-    if (!path) {
-        return false;
-    }
-    const char *base = strrchr(path, '/');
-    base = base ? base + SKIP_ONE : path;
-    size_t len = strlen(path);
-
-    /* Prefix-based: Python test_*.py */
-    if (strncmp(base, "test_", SLEN("test_")) == 0) {
-        return true;
-    }
-
-    /* Suffix-based: _test.<ext> pattern (Go, Python, Rust, C++, Lua) */
-    if (str_ends_with(path, len, "_test.go") || str_ends_with(path, len, "_test.py") ||
-        str_ends_with(path, len, "_test.rs") || str_ends_with(path, len, "_test.cpp") ||
-        str_ends_with(path, len, "_test.cc") || str_ends_with(path, len, "_test.cxx") ||
-        str_ends_with(path, len, "_test.c") || str_ends_with(path, len, "_unittest.cc") ||
-        str_ends_with(path, len, "_unittest.cpp") || str_ends_with(path, len, "_test.lua")) {
-        return true;
-    }
-
-    /* .test.<ext> / .spec.<ext> pattern (JS/TS/TSX) */
-    if (strstr(path, ".test.ts") || strstr(path, ".spec.ts") || strstr(path, ".test.js") ||
-        strstr(path, ".spec.js") || strstr(path, ".test.tsx") || strstr(path, ".spec.tsx")) {
-        return true;
-    }
-
-    /* Name ends with "Test" or "Spec" before extension (Java, Kotlin, C#, PHP, Scala) */
-    if (str_ends_with(path, len, "Test.java") || str_ends_with(path, len, "Test.kt") ||
-        str_ends_with(path, len, "Test.cs") || str_ends_with(path, len, "Test.php") ||
-        str_ends_with(path, len, "Spec.scala")) {
-        return true;
-    }
-
-    /* Directory-based: __tests__/, tests/, test/, spec/ */
-    if (strstr(path, "__tests__/") || strstr(path, "/tests/") || strstr(path, "/test/") ||
-        strstr(path, "/spec/")) {
-        return true;
-    }
-    /* Also match if path STARTS with these directories */
-    if (strncmp(path, "tests/", SLEN("tests/")) == 0 ||
-        strncmp(path, "test/", SLEN("test/")) == 0 || strncmp(path, "spec/", SLEN("spec/")) == 0 ||
-        strncmp(path, "__tests__/", SLEN("__tests__/")) == 0) {
-        return true;
-    }
-
-    /* Ruby: _spec.rb suffix */
-    if (str_ends_with(path, len, "_spec.rb")) {
-        return true;
-    }
-
-    return false;
 }
 
 /* Check if a function name looks like a test function (language-agnostic). */

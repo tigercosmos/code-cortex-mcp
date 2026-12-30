@@ -39,7 +39,6 @@ enum {
     MIN_ROUTE_LEN = 3,
     MIN_SYS_PATH_LEN = 4,
     MAX_ROUTE_SCAN = 20,
-    NOEXT_BUF = 256,
     MIN_HEX_LEN = 3,
     MAX_HEX_NAME_LEN = 64,
     INIT_FILE_LEN = 8,  /* strlen("__init__") */
@@ -331,81 +330,135 @@ static const char *path_basename(const char *path) {
     return last ? last + SKIP_ONE : path;
 }
 
-// Strip extension from basename
-static void strip_ext(const char *base, char *buf, size_t buflen) {
-    const char *dot = strrchr(base, '.');
-    if (dot && dot != base) {
-        size_t len = (size_t)(dot - base);
-        if (len >= buflen) {
-            len = buflen - SKIP_ONE;
-        }
-        memcpy(buf, base, len);
-        buf[len] = '\0';
-    } else {
-        snprintf(buf, buflen, "%s", base);
+// True when seg[0..len) is the lowercase ASCII word `word`, case ignored.
+static bool segment_is(const char *seg, size_t len, const char *word) {
+    if (strlen(word) != len) {
+        return false;
     }
+    for (size_t i = 0; i < len; i++) {
+        char c = seg[i] >= 'A' && seg[i] <= 'Z' ? (char)(seg[i] - 'A' + 'a') : seg[i];
+        if (c != word[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The directory half of the test rule: true when a segment of path[0..dir_end)
+// names a test directory. Whole segments only (latest/, contest/ are not
+// tests), case ignored (Tests/ is the C#, Swift and PHP convention). In a
+// .java/.kt file whose last source set is src/main/, the packages below it are
+// production code whatever they are called (upstream 64216da7).
+static bool path_in_test_dir(const char *path, size_t dir_end, bool jvm) {
+    static const char *const dirs[] = {"test", "tests", "spec", "__tests__", "testdata"};
+    const char *prev = NULL;
+    size_t prev_len = 0;
+    bool in_jvm_main = false;
+    for (const char *seg = path; seg < path + dir_end;) {
+        const char *slash = (const char *)memchr(seg, '/', (size_t)(path + dir_end - seg));
+        size_t len = (size_t)((slash ? slash : path + dir_end) - seg);
+        bool under_src = prev && prev_len == 3 && memcmp(prev, "src", 3) == 0;
+        if (under_src &&
+            (segment_is(seg, len, "test") || segment_is(seg, len, "integrationtest"))) {
+            return true;
+        }
+        if (jvm && under_src && segment_is(seg, len, "main")) {
+            in_jvm_main = true;
+        }
+        for (size_t i = 0; !in_jvm_main && i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+            if (segment_is(seg, len, dirs[i])) {
+                return true;
+            }
+        }
+        prev = seg;
+        prev_len = len;
+        seg += len + SKIP_ONE;
+    }
+    return false;
+}
+
+// `stem` (length `len`) ends with `suffix` and something precedes it.
+static bool stem_has_suffix(const char *stem, size_t len, const char *suffix) {
+    size_t n = strlen(suffix);
+    return len > n && memcmp(stem + len - n, suffix, n) == 0;
+}
+
+static bool ext_in(const char *ext, const char *const *exts) {
+    for (; *exts; exts++) {
+        if (strcmp(ext, *exts) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The file-name half of the test rule. The extension selects the language's
+// convention, so no caller needs to know the language.
+static bool is_test_basename(const char *base) {
+    static const char *const js[] = {".js",  ".jsx", ".ts",  ".tsx", ".mjs",
+                                     ".cjs", ".mts", ".cts", NULL};
+    static const char *const jvm[] = {".java", ".kt", NULL};
+    static const char *const tests_file[] = {".py", ".rs", NULL};
+    static const char *const shell[] = {".sh", ".bash", ".zsh", NULL};
+    const char *ext = strrchr(base, '.');
+    if (ext && ext_in(ext, shell)) {
+        // No convention: test_lib.sh is what build and release scripts source.
+        return false;
+    }
+    if (ext && strcmp(ext, ".go") == 0) {
+        // The go tool's own rule: test_grpc.pb.go is compiled into the package.
+        return has_suffix(base, "_test.go");
+    }
+    if (has_prefix(base, "test_")) {
+        return true;
+    }
+    if (!ext || ext == base) {
+        return false;
+    }
+    size_t len = (size_t)(ext - base);
+    if (stem_has_suffix(base, len, "_test") || stem_has_suffix(base, len, "_unittest")) {
+        return true;
+    }
+    if (ext_in(ext, tests_file)) { // Django's app/tests.py, Rust's `mod tests;`
+        return segment_is(base, len, "tests");
+    }
+    if (ext_in(ext, js)) {
+        return strstr(base, ".test.") || strstr(base, ".spec.") ||
+               stem_has_suffix(base, len, "_spec");
+    }
+    if (ext_in(ext, jvm)) {
+        // *Spec is a test only in a test directory: PodSpec.java and
+        // RetrySpec.kt are production classes. IT needs a lowercase letter
+        // before it (OrderIT, not AUDIT).
+        return stem_has_suffix(base, len, "Test") || stem_has_suffix(base, len, "Tests") ||
+               (stem_has_suffix(base, len, "IT") && base[len - 3] >= 'a' && base[len - 3] <= 'z');
+    }
+    if (strcmp(ext, ".scala") == 0) {
+        return has_suffix(base, "Test.scala") || has_suffix(base, "Spec.scala");
+    }
+    if (strcmp(ext, ".cs") == 0) {
+        return has_suffix(base, "Test.cs") || has_suffix(base, "Tests.cs");
+    }
+    if (strcmp(ext, ".rb") == 0) {
+        return stem_has_suffix(base, len, "_spec");
+    }
+    return has_suffix(base, "Test.php");
+}
+
+bool cbm_is_test_path(const char *path) {
+    if (!path || !path[0]) {
+        return false;
+    }
+    const char *base = path_basename(path);
+    bool jvm = has_suffix(base, ".java") || has_suffix(base, ".kt");
+    return is_test_basename(base) || path_in_test_dir(path, (size_t)(base - path), jvm);
 }
 
 bool cbm_is_test_file(const char *rel_path, CBMLanguage lang) {
-    if (!rel_path) {
-        return false;
-    }
-    const char *base = path_basename(rel_path);
-
-    /* Directory-based and LANGUAGE-AGNOSTIC: a file under a conventional test
-     * directory is a test file regardless of its own basename (e.g.
-     * tests/helpers/fixtures.c, which no per-language suffix/prefix rule below
-     * would catch). Mirrors the directory set cbm_is_test_path already uses for
-     * TESTS-edge detection, so the extraction-time flag agrees with it (#1294). */
-    if (strstr(rel_path, "__tests__/") || strstr(rel_path, "/tests/") ||
-        strstr(rel_path, "/test/") || strstr(rel_path, "/spec/") ||
-        has_prefix(rel_path, "tests/") || has_prefix(rel_path, "test/") ||
-        has_prefix(rel_path, "spec/") || has_prefix(rel_path, "__tests__/")) {
-        return true;
-    }
-
-    switch (lang) {
-    case CBM_LANG_GO:
-        return has_suffix(base, "_test.go");
-    case CBM_LANG_PYTHON:
-        return has_prefix(base, "test_") || has_suffix(base, "_test.py");
-    case CBM_LANG_JAVASCRIPT:
-    case CBM_LANG_TYPESCRIPT:
-    case CBM_LANG_TSX: {
-        char noext[NOEXT_BUF];
-        strip_ext(base, noext, sizeof(noext));
-        return has_suffix(noext, ".test") || has_suffix(noext, ".spec") ||
-               has_suffix(noext, "_test") || has_suffix(noext, "_spec") ||
-               has_prefix(base, "test_");
-    }
-    case CBM_LANG_JAVA:
-    case CBM_LANG_KOTLIN:
-    case CBM_LANG_SCALA:
-        return has_suffix(base, "Test.java") || has_suffix(base, "Tests.java") ||
-               has_suffix(base, "Spec.java") || has_suffix(base, "Test.kt") ||
-               has_suffix(base, "Spec.kt") || has_suffix(base, "Test.scala") ||
-               has_suffix(base, "Spec.scala");
-    case CBM_LANG_RUST:
-        // Rust tests are typically mod tests inside the file, but test files too
-        return has_suffix(base, "_test.rs") || has_prefix(base, "test_");
-    case CBM_LANG_RUBY:
-        return has_suffix(base, "_test.rb") || has_suffix(base, "_spec.rb") ||
-               has_prefix(base, "test_");
-    case CBM_LANG_PHP:
-        return has_suffix(base, "Test.php");
-    case CBM_LANG_CSHARP:
-        return has_suffix(base, "Tests.cs") || has_suffix(base, "Test.cs");
-    case CBM_LANG_CPP:
-    case CBM_LANG_C:
-        return has_suffix(base, "_test.c") || has_suffix(base, "_test.cc") ||
-               has_suffix(base, "_test.cpp") || has_suffix(base, "_test.cxx") ||
-               has_suffix(base, "_unittest.cc") || has_suffix(base, "_unittest.cpp") ||
-               has_prefix(base, "test_");
-    case CBM_LANG_MATLAB:
-        return has_prefix(base, "test_") || has_prefix(base, "Test");
-    default:
-        return false;
-    }
+    // MATLAB's class-based tests share the .m extension with Objective-C, so
+    // only the detected language can tell them.
+    return cbm_is_test_path(rel_path) ||
+           (rel_path && lang == CBM_LANG_MATLAB && has_prefix(path_basename(rel_path), "Test"));
 }
 
 // --- AST traversal helpers ---

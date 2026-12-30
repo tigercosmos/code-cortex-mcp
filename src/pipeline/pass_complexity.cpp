@@ -21,6 +21,7 @@
 #include "foundation/compat.h"
 #include "foundation/hash_table.h"
 #include "cbm.h"
+#include "helpers.h" /* cbm_is_test_path */
 
 #include <algorithm>
 #include <atomic>

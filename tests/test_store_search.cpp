@@ -1420,7 +1420,7 @@ TEST(store_is_test_file_various) {
     ASSERT_TRUE(cbm_is_test_file_path("test_handler.py"));
     ASSERT_TRUE(cbm_is_test_file_path("handler_test.go"));
     ASSERT_TRUE(cbm_is_test_file_path("handler.test.ts"));
-    ASSERT_FALSE(cbm_is_test_file_path("handler.spec.ts")); /* "spec" not "test" — no match */
+    ASSERT_TRUE(cbm_is_test_file_path("handler.spec.ts"));
     ASSERT_TRUE(cbm_is_test_file_path("src/__tests__/handler.js"));
     ASSERT_TRUE(cbm_is_test_file_path("tests/unit/handler.py"));
 
@@ -1428,6 +1428,7 @@ TEST(store_is_test_file_various) {
     ASSERT_FALSE(cbm_is_test_file_path("handler.go"));
     ASSERT_FALSE(cbm_is_test_file_path("main.py"));
     ASSERT_FALSE(cbm_is_test_file_path("service.ts"));
+    ASSERT_FALSE(cbm_is_test_file_path("news/latest_routes.py"));
 
     /* Edge: NULL and empty */
     ASSERT_FALSE(cbm_is_test_file_path(NULL));
