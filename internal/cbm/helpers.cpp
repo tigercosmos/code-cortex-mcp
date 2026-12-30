@@ -613,6 +613,50 @@ bool cbm_kind_in_set(TSNode node, const char **types) {
     return kind_in_set_strcmp(node, (const char *const *)types);
 }
 
+void cbm_member_iter_init(CBMMemberIter *it, TSNode body, CBMLanguage lang, bool named) {
+    it->cursor = ts_tree_cursor_new(body);
+    it->conditional = cbm_conditional_block_types(lang);
+    it->depth = 0;
+    it->started = false;
+    it->named = named;
+}
+
+void cbm_member_iter_done(CBMMemberIter *it) {
+    ts_tree_cursor_delete(&it->cursor);
+}
+
+static bool member_iter_advance(CBMMemberIter *it) {
+    if (!it->started) {
+        it->started = true;
+        return ts_tree_cursor_goto_first_child(&it->cursor);
+    }
+    while (!ts_tree_cursor_goto_next_sibling(&it->cursor)) {
+        if (it->depth == 0) {
+            return false;
+        }
+        ts_tree_cursor_goto_parent(&it->cursor);
+        it->depth--;
+    }
+    return true;
+}
+
+bool cbm_member_iter_next(CBMMemberIter *it, TSNode *out) {
+    while (member_iter_advance(it)) {
+        TSNode node = ts_tree_cursor_current_node(&it->cursor);
+        while (cbm_kind_in_set(node, it->conditional) &&
+               ts_tree_cursor_goto_first_child(&it->cursor)) {
+            it->depth++;
+            node = ts_tree_cursor_current_node(&it->cursor);
+        }
+        if (cbm_kind_in_set(node, it->conditional) || (it->named && !ts_node_is_named(node))) {
+            continue; /* an empty conditional block, or a token */
+        }
+        *out = node;
+        return true;
+    }
+    return false;
+}
+
 /* Free the calling thread's node-type bitset cache (the calloc'd `bits` arrays
  * that cbm_kind_in_set builds lazily). The cache is thread-local, so each worker
  * thread and the main thread must call this at teardown (worker exit / process

@@ -22560,6 +22560,53 @@ TEST(pipeline_python_reexports_survive_incremental_edits) {
     PASS();
 }
 
+/* ── C++ definitions, on the same three routes as the Go fixtures ──────── */
+
+/* Nodes with this label whose QN ends in `.<tail>`. */
+static int cpp_twin_nodes(sqlite3 *db, const char *label, const char *tail) {
+    sqlite3_stmt *stmt = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT qualified_name FROM nodes WHERE label=?1", -1, &stmt,
+                           nullptr) != SQLITE_OK) {
+        return -1;
+    }
+    sqlite3_bind_text(stmt, 1, label, -1, SQLITE_TRANSIENT);
+    std::string want = std::string(".") + tail;
+    int hits = 0;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const char *qn = reinterpret_cast<const char *>(sqlite3_column_text(stmt, 0));
+        size_t n = qn ? strlen(qn) : 0;
+        hits += n >= want.size() && strcmp(qn + n - want.size(), want.c_str()) == 0;
+    }
+    sqlite3_finalize(stmt);
+    return hits;
+}
+
+/* Class members under #if/#else have nodes, and calls reach them. */
+static const GoTwinFile cpp_conditional_member_files[] = {
+    {"k.cpp", "void helper() {}\nstruct K {\n#ifdef WIN\n  int wfield;\n"
+              "  void win() { helper(); }\n#else\n  void nix() { helper(); }\n#endif\n"
+              "  void last() { nix(); }\n};\nvoid use(K *k) { k->win(); }\n"},
+    {"decoy.cpp", "struct Decoy { void win(); void nix(); };\nvoid Decoy::win() {}\n"
+                  "void Decoy::nix() {}\n"},
+    {nullptr, nullptr}};
+
+static int cpp_conditional_member_check(sqlite3 *db, const char *mode) {
+    int nodes = cpp_twin_nodes(db, "Method", "k.K.win") + cpp_twin_nodes(db, "Method", "k.K.nix") +
+                cpp_twin_nodes(db, "Field", "k.K.wfield");
+    int out = go_twin_calls(db, "nix", "k.helper", false);
+    int in =
+        go_twin_calls(db, "use", "k.K.win", false) + go_twin_calls(db, "last", "k.K.nix", false);
+    int decoy = go_twin_calls(db, "use", "Decoy.win", false) +
+                go_twin_calls(db, "last", "Decoy.nix", false);
+    printf("  cpp conditional members (%s): nodes=%d out=%d in=%d decoy=%d\n", mode, nodes, out, in,
+           decoy);
+    return !(nodes == 3 && out == 1 && in == 2 && decoy == 0);
+}
+
+TEST(pipeline_cpp_conditional_members) {
+    return go_twins("cppcond", cpp_conditional_member_files, cpp_conditional_member_check);
+}
+
 SUITE(pipeline) {
     RUN_TEST(pipeline_python_bare_call_skips_method_guess);
     RUN_TEST(pipeline_python_class_body_call_keeps_sibling_method);
@@ -22574,6 +22621,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_python_source_root_package_imports);
     RUN_TEST(pipeline_python_reexports_survive_incremental_edits);
     /* end of the Python resolution block */
+    RUN_TEST(pipeline_cpp_conditional_members);
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound);
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound_parallel);
     RUN_TEST(pipeline_cross_file_method_defines_method_sequential);

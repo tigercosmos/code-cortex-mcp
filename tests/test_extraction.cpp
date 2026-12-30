@@ -14249,6 +14249,132 @@ TEST(extraction_marker_round_trips_non_ascii_environment_path) {
 }
 #endif
 
+/* The definition with this label and qualified name, or null. */
+static const CBMDefinition *def_at_qn(const CBMFileResult *r, const char *label, const char *qn) {
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->qualified_name && strcmp(d->label, label) == 0 &&
+            strcmp(d->qualified_name, qn) == 0) {
+            return d;
+        }
+    }
+    return nullptr;
+}
+
+/* A type whose body is one #if/#elif/#else chain of `arms` arms, a method and a
+ * field in each, and a member after it. The grammars nest the arms
+ * right-recursively, one level per arm. Returns the members that are missing or
+ * have the wrong owner or line. */
+static int conditional_chain_missing(CBMLanguage lang, const char *path, const char *open,
+                                     const char *close, int arms, bool fields, bool methods) {
+    std::string src = open;
+    int line = 1;
+    std::vector<std::pair<std::string, int>> want;
+    for (int i = 0; i <= arms; i++) {
+        std::string n = std::to_string(i);
+        src += i == arms ? "#else\n" : (i == 0 ? "#if A_0\n" : "#elif A_" + n + "\n");
+        line++;
+        if (fields) {
+            src += "  int f_" + n + ";\n";
+            want.push_back({"f_" + n, ++line});
+        }
+        if (methods) {
+            src += lang == CBM_LANG_OBJC ? "- (void)m_" + n + " {}\n" : "  void m_" + n + "() {}\n";
+            want.push_back({"m_" + n, ++line});
+        }
+    }
+    src += "#endif\n";
+    line++;
+    if (fields) {
+        src += "  int f_tail;\n";
+        want.push_back({"f_tail", ++line});
+    }
+    src += close;
+    CBMFileResult *r = extract(src.c_str(), lang, "t", path);
+    if (!r) {
+        return -1;
+    }
+    int missing = 0;
+    for (const auto &[name, at] : want) {
+        const CBMDefinition *d =
+            def_at_qn(r, name[0] == 'f' ? "Field" : "Method", ("t.k.K." + name).c_str());
+        if (!d || !d->parent_class || strcmp(d->parent_class, "t.k.K") != 0 ||
+            d->start_line != (uint32_t)at) {
+            missing++;
+        }
+    }
+    cbm_free_result(r);
+    return missing;
+}
+
+/* Members under #if/#ifdef/#elif/#else belong to the class (upstream 42a93202,
+ * 66c55adb); they had no node, at any depth. */
+TEST(extract_class_members_inside_conditional_blocks) {
+    for (int arms : {1, 3, 19, 40}) {
+        ASSERT_EQ(conditional_chain_missing(CBM_LANG_CPP, "k.cpp", "struct K {\n", "};\n", arms,
+                                            true, true),
+                  0);
+        ASSERT_EQ(conditional_chain_missing(CBM_LANG_CUDA, "k.cu", "struct K {\n", "};\n", arms,
+                                            true, true),
+                  0);
+        ASSERT_EQ(
+            conditional_chain_missing(CBM_LANG_C, "k.c", "struct K {\n", "};\n", arms, true, false),
+            0);
+        ASSERT_EQ(conditional_chain_missing(CBM_LANG_CSHARP, "k.cs", "class K {\n", "}\n", arms,
+                                            true, true),
+                  0);
+        ASSERT_EQ(conditional_chain_missing(CBM_LANG_OBJC, "k.m", "@implementation K\n", "@end\n",
+                                            arms, false, true),
+                  0);
+    }
+    PASS();
+}
+
+/* A class declared inside a class's #if block keeps its nesting, the calls in a
+ * conditional member have that member as their caller, and the C# and C++ LSPs
+ * see conditional members as members. */
+TEST(extract_conditional_member_calls_and_nested_classes) {
+    CBMFileResult *r = extract("void helper() {}\nstruct K {\n#ifdef WIN\n"
+                               "  struct Inner { void deep() { helper(); } };\n"
+                               "  void win() { helper(); }\n#else\n  void nix() { tail(); }\n"
+                               "#endif\n  void tail() { win(); }\n};\n",
+                               CBM_LANG_CPP, "t", "k.cpp");
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(def_at_qn(r, "Class", "t.k.K.Inner"));
+    ASSERT_NOT_NULL(def_at_qn(r, "Method", "t.k.K.Inner.deep"));
+    const char *want[][2] = {
+        {"t.k.K.win", "t.k.helper"}, {"t.k.K.nix", "t.k.K.tail"}, {"t.k.K.tail", "t.k.K.win"}};
+    for (const auto &w : want) {
+        bool found = false;
+        for (int i = 0; i < r->resolved_calls.count; i++) {
+            const CBMResolvedCall *c = &r->resolved_calls.items[i];
+            found = found || (c->caller_qn && c->callee_qn && strcmp(c->caller_qn, w[0]) == 0 &&
+                              strcmp(c->callee_qn, w[1]) == 0);
+        }
+        if (!found) {
+            printf("  missing %s -> %s\n", w[0], w[1]);
+        }
+        ASSERT_TRUE(found);
+    }
+    cbm_free_result(r);
+    r = extract("class K {\n#if WIN\n  class Inner { void Deep() {} }\n  void Win() {}\n#else\n"
+                "  void Nix() {}\n#endif\n  void Last() { Win(); }\n}\n"
+                "class Other { void Win() {} }\n",
+                CBM_LANG_CSHARP, "t", "k.cs");
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(def_at_qn(r, "Method", "t.k.K.Inner.Deep"));
+    ASSERT_NOT_NULL(def_at_qn(r, "Method", "t.k.K.Nix"));
+    bool own = false;
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *c = &r->resolved_calls.items[i];
+        own = own || (c->caller_qn && c->callee_qn && strstr(c->caller_qn, "K.Last") &&
+                      strstr(c->callee_qn, "K.Win"));
+    }
+    ASSERT_TRUE(own);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* An OverloadSet anchor carries its members' test verdict: in a test file
  * the zeroed anchor stored is_test:false while every overload was test code
  * (leveldb db_test.cc). */
@@ -14840,6 +14966,8 @@ SUITE(extraction) {
     RUN_TEST(extract_cpp_enum_inside_class_keeps_class_scope_c1);
     RUN_TEST(extract_c_enum_macro_wrapped_list_c1);
     RUN_TEST(extract_c_variants_lists_same_file_duplicates_c1);
+    RUN_TEST(extract_class_members_inside_conditional_blocks);
+    RUN_TEST(extract_conditional_member_calls_and_nested_classes);
     RUN_TEST(extract_variants_only_in_c_preprocessor_languages_c1);
     RUN_TEST(extract_cpp_template_specialization_preprocessed_qn_single_spelling);
     RUN_TEST(extract_c_misnested_raw_struct_replaced_by_flat_copy);

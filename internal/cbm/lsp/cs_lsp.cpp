@@ -2014,10 +2014,11 @@ static void cs_process_type_decl(CSLSPContext *ctx, TSNode node) {
         TSNode body = ts_node_child_by_field_name(node, "body", 4);
         if (ts_node_is_null(body)) body = cs_child_named_kind(node, "declaration_list");
         if (!ts_node_is_null(body)) {
-            uint32_t nc = ts_node_child_count(body);
-            for (uint32_t i = 0; i < nc; i++) {
-                TSNode c = ts_node_child(body, i);
-                if (ts_node_is_null(c) || !ts_node_is_named(c)) continue;
+            /* Members inside #if/#elif/#else are members too. */
+            CBMMemberIter it;
+            cbm_member_iter_init(&it, body, CBM_LANG_CSHARP, true);
+            TSNode c = {};
+            while (cbm_member_iter_next(&it, &c)) {
                 const char *k = ts_node_type(c);
                 if (strcmp(k, "method_declaration") == 0 ||
                     strcmp(k, "constructor_declaration") == 0 ||
@@ -2038,6 +2039,7 @@ static void cs_process_type_decl(CSLSPContext *ctx, TSNode node) {
                     cs_process_type_decl(ctx, c);
                 }
             }
+            cbm_member_iter_done(&it);
         }
         /* Records with primary constructor parameter list — bind in a synthetic
          * `.ctor` scope so any default-value expressions get resolved. */

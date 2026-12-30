@@ -238,6 +238,24 @@ bool cbm_kind_in_set(TSNode node, const char **types);
 // teardown so the thread-local cache is not reported as a leak).
 void cbm_kind_in_set_free_cache(void);
 
+/* The members of a class body (or any block), flattened through conditional
+ * blocks: a method, field or nested class inside #if/#ifdef/#else/#elif
+ * (cbm_conditional_block_types) is still a member of its class (upstream
+ * 42a93202). One tree cursor: linear in the body's width, no recursion and no
+ * depth cap -- the grammars nest an #elif chain one level per arm (upstream
+ * 66c55adb). Call cbm_member_iter_done when finished. */
+typedef struct {
+    TSTreeCursor cursor;
+    const char **conditional;
+    int depth; /* conditional blocks entered below the body */
+    bool started;
+    bool named; /* yield named nodes only */
+} CBMMemberIter;
+
+void cbm_member_iter_init(CBMMemberIter *it, TSNode body, CBMLanguage lang, bool named);
+bool cbm_member_iter_next(CBMMemberIter *it, TSNode *out);
+void cbm_member_iter_done(CBMMemberIter *it);
+
 // Check if node has an ancestor of the given kind, within max_depth levels.
 bool cbm_has_ancestor_kind(TSNode node, const char *kind, int max_depth);
 

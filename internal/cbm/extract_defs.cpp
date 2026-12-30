@@ -7134,21 +7134,31 @@ static void push_method_def(CBMExtractCtx *ctx, TSNode child, TSNode class_node,
     cbm_defs_push(&ctx->result->defs, a, def);
 }
 
+enum { OBJC_IMPL_STACK_CAP = 16 };
+
 // Extract methods from an ObjC implementation_definition node.
 static void extract_objc_impl_methods(CBMExtractCtx *ctx, TSNode impl_node, const char *class_qn,
                                       const CBMLangSpec *spec) {
-    uint32_t nc = ts_node_child_count(impl_node);
-    for (uint32_t j = 0; j < nc; j++) {
-        TSNode inner = ts_node_child(impl_node, j);
-        if (ts_node_is_null(inner)) {
-            continue;
-        }
-        if (cbm_kind_in_set(inner, spec->function_node_types)) {
-            TSNode nm = resolve_method_name(inner, ctx->language);
-            if (!ts_node_is_null(nm)) {
-                push_method_def(ctx, inner, impl_node, class_qn, spec, nm);
+    /* A #if/#else block inside @implementation wraps each branch's members in
+     * another implementation_definition: walk those nested wrappers too. */
+    TSNodeStack pending;
+    ts_nstack_init(&pending, ctx, OBJC_IMPL_STACK_CAP);
+    ts_nstack_push(&pending, impl_node);
+    while (pending.count > 0) {
+        CBMMemberIter it;
+        cbm_member_iter_init(&it, ts_nstack_pop(&pending), ctx->language, true);
+        TSNode inner = {};
+        while (cbm_member_iter_next(&it, &inner)) {
+            if (cbm_kind_in_set(inner, spec->function_node_types)) {
+                TSNode nm = resolve_method_name(inner, ctx->language);
+                if (!ts_node_is_null(nm)) {
+                    push_method_def(ctx, inner, impl_node, class_qn, spec, nm);
+                }
+            } else if (strcmp(ts_node_type(inner), "implementation_definition") == 0) {
+                ts_nstack_push(&pending, inner);
             }
         }
+        cbm_member_iter_done(&it);
     }
 }
 
@@ -7193,47 +7203,28 @@ bool cbm_csharp_is_extension_block(TSNode node, TSNode class_node, const char *s
  * as local_function_statement; a property in the block parses as ERROR and is
  * beyond recovery without a grammar that knows the construct (#2071).
  *
- * A member inside `#if`/`#elif`/`#else` is still a member (upstream 70286404,
- * which reads the body through the member iterator that upstream's 42a93202
- * introduced; this fork has no such iterator, so the conditional blocks are
- * flattened here with a bounded worklist). Only the block's own statements
- * are members: a local function inside one of those methods is not. */
+ * A member inside `#if`/`#elif`/`#else` is still a member (upstream 70286404).
+ * Only the block's own statements are members: a local function inside one of
+ * those methods is not. */
 static void extract_csharp_extension_members(CBMExtractCtx *ctx, TSNode ext_node, TSNode class_node,
                                              const char *class_qn, const CBMLangSpec *spec) {
-    enum { EXT_COND_DEPTH_MAX = 16 };
     TSNode body = cbm_find_child_by_kind(ext_node, "block");
     if (ts_node_is_null(body)) {
         return;
     }
-    TSNode pending[EXT_COND_DEPTH_MAX];
-    int npending = 0;
-    pending[npending++] = body;
-    while (npending > 0) {
-        TSNode cur = pending[--npending];
-        uint32_t count = ts_node_child_count(cur);
-        for (uint32_t i = 0; i < count; i++) {
-            TSNode member = ts_node_child(cur, i);
-            if (ts_node_is_null(member)) {
-                continue;
-            }
-            const char *mk = ts_node_type(member);
-            if (strcmp(mk, "preproc_if") == 0 || strcmp(mk, "preproc_elif") == 0 ||
-                strcmp(mk, "preproc_else") == 0) {
-                if (npending < EXT_COND_DEPTH_MAX) {
-                    pending[npending++] = member;
-                }
-                continue;
-            }
-            if (strcmp(mk, "local_function_statement") != 0) {
-                continue;
-            }
-            TSNode name = resolve_method_name(member, ctx->language);
-            if (ts_node_is_null(name)) {
-                continue;
-            }
+    CBMMemberIter it;
+    cbm_member_iter_init(&it, body, ctx->language, true);
+    TSNode member = {};
+    while (cbm_member_iter_next(&it, &member)) {
+        if (strcmp(ts_node_type(member), "local_function_statement") != 0) {
+            continue;
+        }
+        TSNode name = resolve_method_name(member, ctx->language);
+        if (!ts_node_is_null(name)) {
             push_method_def(ctx, member, class_node, class_qn, spec, name);
         }
     }
+    cbm_member_iter_done(&it);
 }
 
 // Extract methods inside a class body
@@ -7244,13 +7235,10 @@ static void extract_class_methods(CBMExtractCtx *ctx, TSNode class_node, const c
         return;
     }
 
-    uint32_t count = ts_node_child_count(body);
-    for (uint32_t i = 0; i < count; i++) {
-        TSNode child = ts_node_child(body, i);
-        if (ts_node_is_null(child)) {
-            continue;
-        }
-
+    CBMMemberIter it;
+    cbm_member_iter_init(&it, body, ctx->language, false);
+    TSNode child = {};
+    while (cbm_member_iter_next(&it, &child)) {
         /* C# 14 extension block: emit the members it holds as methods of the
          * enclosing type, rather than the block itself as a constructor named
          * `extension` with its members buried in the body (#2071). */
@@ -7299,6 +7287,7 @@ static void extract_class_methods(CBMExtractCtx *ctx, TSNode class_node, const c
 
         push_method_def(ctx, method_node, class_node, class_qn, spec, name_node);
     }
+    cbm_member_iter_done(&it);
 }
 
 // --- Rust impl block extraction ---
@@ -9001,9 +8990,10 @@ static void extract_class_fields(CBMExtractCtx *ctx, TSNode class_node, const ch
     }
 
     CBMArena *a = ctx->arena;
-    uint32_t count = ts_node_named_child_count(body);
-    for (uint32_t i = 0; i < count; i++) {
-        TSNode child = ts_node_named_child(body, i);
+    CBMMemberIter it;
+    cbm_member_iter_init(&it, body, ctx->language, true);
+    TSNode child = {};
+    while (cbm_member_iter_next(&it, &child)) {
         if (!cbm_kind_in_set(child, spec->field_node_types)) {
             continue;
         }
@@ -9107,6 +9097,7 @@ static void extract_class_fields(CBMExtractCtx *ctx, TSNode class_node, const ch
             cbm_defs_push(&ctx->result->defs, a, def);
         }
     }
+    cbm_member_iter_done(&it);
 }
 
 // Extract class-level variables (field declarations inside class bodies)
@@ -9121,13 +9112,15 @@ static void extract_class_variables(CBMExtractCtx *ctx, TSNode class_node,
         return;
     }
 
-    uint32_t count = ts_node_named_child_count(body);
-    for (uint32_t i = 0; i < count; i++) {
-        TSNode child = ts_node_named_child(body, i);
+    CBMMemberIter it;
+    cbm_member_iter_init(&it, body, ctx->language, true);
+    TSNode child = {};
+    while (cbm_member_iter_next(&it, &child)) {
         if (cbm_kind_in_set(child, spec->variable_node_types)) {
             extract_var_names(ctx, child, spec);
         }
     }
+    cbm_member_iter_done(&it);
 }
 
 // --- Module node + main walk ---
@@ -9496,8 +9489,9 @@ static void push_nested_class_nodes(TSNode body, const CBMLangSpec *spec, wd_sta
                     const char *ck = ts_node_type(child);
                     /* A decorated nested class (Python `@dataclass class Meta:` in
                      * a class body) is still nested here: the decorated_definition
-                     * wraps the class_definition. */
+                     * wraps the class_definition. So is one inside #if/#else. */
                     if (strcmp(ck, "field_declaration") == 0 ||
+                        cbm_kind_in_set(child, cbm_conditional_block_types(spec->language)) ||
                         strcmp(ck, "template_declaration") == 0 || strcmp(ck, "declaration") == 0 ||
                         (ctx->language == CBM_LANG_PYTHON &&
                          strcmp(ck, "decorated_definition") == 0)) {

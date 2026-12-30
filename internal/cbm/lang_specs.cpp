@@ -4275,6 +4275,32 @@ static const std::array<CBMLangSpec, CBM_LANG_COUNT> &lang_specs_table() {
 static_assert(std::tuple_size_v<std::array<CBMLangSpec, CBM_LANG_COUNT>> == CBM_LANG_COUNT,
               "lang_specs table size must match CBM_LANG_COUNT");
 
+/* Conditional-compilation blocks per grammar (the `*_in_field_declaration_list`
+ * and `*_in_top_level` forms are aliased to these names by the grammars). Every
+ * name must exist in the grammar, or cbm_kind_in_set falls back to strcmp. */
+static const char *c_family_conditional_types[] = {
+    "preproc_if", "preproc_ifdef", "preproc_else", "preproc_elif", "preproc_elifdef", NULL};
+static const char *csharp_conditional_types[] = {"preproc_if", "preproc_else", "preproc_elif",
+                                                 NULL};
+
+const char **cbm_conditional_block_types(CBMLanguage lang) {
+    switch (lang) {
+    case CBM_LANG_C:
+    case CBM_LANG_CPP:
+    case CBM_LANG_CUDA:
+    case CBM_LANG_OBJC:
+    case CBM_LANG_GLSL:
+    case CBM_LANG_HLSL:
+    case CBM_LANG_ISPC:
+    case CBM_LANG_SLANG:
+        return c_family_conditional_types;
+    case CBM_LANG_CSHARP:
+        return csharp_conditional_types;
+    default:
+        return NULL;
+    }
+}
+
 const CBMLangSpec *cbm_lang_spec(CBMLanguage lang) {
     if (lang < 0 || lang >= CBM_LANG_COUNT) {
         return NULL;
