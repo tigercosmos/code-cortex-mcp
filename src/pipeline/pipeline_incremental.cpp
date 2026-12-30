@@ -679,6 +679,22 @@ static int incr_relink_edges(incr_edges_t *st, bool last) {
     return linked;
 }
 
+/* cbm_pipeline_ctx_t.before_imports: the IMPORTS edges only, while the
+ * definitions pass runs. They stay saved: incr_relink_edges links the rest once
+ * that pass is done, and finds these in place. */
+static void incr_restore_imports(void *data) {
+    const incr_edges_t *st = (const incr_edges_t *)data;
+    for (const incr_saved_edge_t &s : st->saved) {
+        const cbm_gbuf_node_t *src =
+            s.type == "IMPORTS" ? cbm_gbuf_find_by_qn(st->gbuf, s.source_qn.c_str()) : NULL;
+        const cbm_gbuf_node_t *tgt =
+            src ? cbm_gbuf_find_by_qn(st->gbuf, s.target_qn.c_str()) : NULL;
+        if (tgt) {
+            cbm_gbuf_insert_edge(st->gbuf, src->id, tgt->id, s.type.c_str(), s.props.c_str());
+        }
+    }
+}
+
 /* ── Nodes that stand on edges alone ─────────────────────────────── */
 
 static void incr_keep_linked(const cbm_gbuf_edge_t *edge, void *userdata) {
@@ -1496,6 +1512,8 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
          * of the whole discovered set, as in a full run. */
         .stem_marks = &stem_marks,
         .namespace_map_partial = true, /* maps are built from changed files only */
+        .before_imports = incr_restore_imports,
+        .before_imports_data = &edges,
     };
 
     incr_create_files(existing, project, &stem_marks, changed_files, ci, history);

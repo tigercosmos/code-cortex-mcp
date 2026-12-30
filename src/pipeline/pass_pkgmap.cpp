@@ -26,11 +26,13 @@
 
 #include <yyjson/yyjson.h>
 
+#include <algorithm>
 #include <ctype.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <string>
 #include <sys/stat.h>
 
 /* Read an entire file into a malloc'd buffer. Returns NULL on failure. */
@@ -2501,6 +2503,167 @@ static bool relative_import_path(const char *source_rel, const char *module_path
     return true;
 }
 
+/* ── Python packages (fork-side) ──────────────────────────────────── */
+
+static bool node_is_module_like(const cbm_gbuf_node_t *n) {
+    return n && n->label &&
+           (strcmp(n->label, "Module") == 0 || strcmp(n->label, "File") == 0 ||
+            strcmp(n->label, "Folder") == 0);
+}
+
+/* The File node of `<dir>/__init__.py`, or NULL when `dir` is no package. */
+static const cbm_gbuf_node_t *python_package_init(const cbm_pipeline_ctx_t *ctx, const char *dir,
+                                                  size_t dir_len) {
+    char path[PKGMAP_PATH_BUF];
+    int n = snprintf(path, sizeof(path), "%.*s/__init__.py", (int)dir_len, dir);
+    if (dir_len == 0 || n < 0 || (size_t)n >= sizeof(path)) {
+        return NULL;
+    }
+    char *qn = cbm_pipeline_fqn_compute(ctx->project_name, path, "__file__");
+    const cbm_gbuf_node_t *file = qn ? cbm_gbuf_find_by_qn(ctx->gbuf, qn) : NULL;
+    free(qn);
+    return file;
+}
+
+/* The packages one lookup has visited: a cycle ends there, and so does a chain
+ * longer than any real one. */
+enum { PY_REEXPORT_MAX = 32 };
+typedef struct {
+    const cbm_gbuf_node_t *packages[PY_REEXPORT_MAX];
+    int count;
+} py_reexport_walk_t;
+
+/* The local name an IMPORTS edge binds. */
+static std::string import_edge_name(const cbm_gbuf_edge_t *edge) {
+    static const char key[] = "\"local_name\":\"";
+    const char *value = edge->properties_json ? strstr(edge->properties_json, key) : NULL;
+    if (!value) {
+        return {};
+    }
+    value += sizeof(key) - SKIP_ONE;
+    return std::string(value, strcspn(value, "\""));
+}
+
+static const cbm_gbuf_node_t *find_member_node(const cbm_pipeline_ctx_t *ctx,
+                                               const cbm_gbuf_node_t *owner,
+                                               const std::string &name) {
+    return cbm_gbuf_find_by_qn(ctx->gbuf,
+                               (std::string(owner->qualified_name) + "." + name).c_str());
+}
+
+/* What `from <package> import <name>` names when the package does not define
+ * `name` itself: the re-export in its `__init__.py`. The re-exports are that
+ * file's IMPORTS edges, resolved before any other file's
+ * (cbm_pipeline_import_order) and present for unchanged files on incremental
+ * runs. `from .x import name` and `from .x import y as name` bind `name`
+ * itself. A star import binds only the name of the module it reads, so a name
+ * nothing binds is looked up in the modules the file imports. Two different
+ * answers are none. */
+static const cbm_gbuf_node_t *python_reexport(const cbm_pipeline_ctx_t *ctx,
+                                              const cbm_gbuf_node_t *package, const char *name,
+                                              py_reexport_walk_t *walk) {
+    const cbm_gbuf_node_t *init =
+        package->file_path
+            ? python_package_init(ctx, package->file_path, strlen(package->file_path))
+            : NULL;
+    for (int i = 0; i < walk->count; i++) {
+        if (walk->packages[i] == package) {
+            return NULL;
+        }
+    }
+    const cbm_gbuf_edge_t **edges = NULL;
+    int edge_count = 0;
+    if (!init || walk->count >= PY_REEXPORT_MAX ||
+        cbm_gbuf_find_edges_by_source_type(ctx->gbuf, init->id, "IMPORTS", &edges, &edge_count) !=
+            0) {
+        return NULL;
+    }
+    walk->packages[walk->count++] = package;
+
+    bool bound = false;
+    for (int i = 0; i < edge_count; i++) {
+        bound = bound || import_edge_name(edges[i]) == name;
+    }
+    const cbm_gbuf_node_t *found = NULL;
+    for (int i = 0; i < edge_count; i++) {
+        const std::string local = import_edge_name(edges[i]);
+        const cbm_gbuf_node_t *hit = cbm_gbuf_find_by_id(ctx->gbuf, edges[i]->target_id);
+        if (!hit || (bound && local != name)) {
+            continue;
+        }
+        if (strcmp(hit->label, "Folder") == 0) {
+            /* `from pkg.mod import *` stops at the Folder of pkg. */
+            const cbm_gbuf_node_t *module = find_member_node(ctx, hit, local);
+            hit = node_is_module_like(module) ? module : hit;
+        }
+        const char *leaf = import_last_segment(hit->qualified_name);
+        if (!bound || (node_is_module_like(hit) && strcmp(leaf, name) != 0)) {
+            /* `hit` is the module `name` comes from, not `name`. */
+            if (!node_is_module_like(hit) || (!bound && local != leaf)) {
+                continue;
+            }
+            const cbm_gbuf_node_t *def = find_member_node(ctx, hit, name);
+            if (!def && strcmp(hit->label, "Folder") == 0) {
+                def = python_reexport(ctx, hit, name, walk);
+            }
+            bool names_def =
+                def && !node_is_module_like(def) && import_targetable_label(def->label);
+            hit = names_def ? def : NULL;
+        }
+        if (found && hit && hit != found) {
+            return NULL;
+        }
+        found = hit ? hit : found;
+    }
+    return found;
+}
+
+void cbm_pipeline_link_import_package(const cbm_pipeline_ctx_t *ctx,
+                                      const cbm_gbuf_node_t *source_file, const char *source_rel,
+                                      const CBMImport *imp, const cbm_gbuf_node_t *target) {
+    const char *path = imp->module_path;
+    const char *leaf_dot = strrchr(path, '.');
+    if (path[0] == '.' || !leaf_dot || node_is_module_like(target) ||
+        cbm_language_for_filename(path_leaf(source_rel)) != CBM_LANG_PYTHON) {
+        return;
+    }
+    /* The resolver drops the imported name itself. */
+    char *qn = cbm_pipeline_resolve_module(ctx, source_rel, path);
+    const cbm_gbuf_node_t *package = qn ? cbm_gbuf_find_by_qn(ctx->gbuf, qn) : NULL;
+    free(qn);
+    if (package && package->label && strcmp(package->label, "Folder") == 0 &&
+        find_member_node(ctx, package, leaf_dot + SKIP_ONE) != target) {
+        const std::string module(path, (size_t)(leaf_dot - path));
+        char escaped[CBM_SZ_256];
+        cbm_json_escape(escaped, sizeof(escaped), module.c_str());
+        const std::string props = "{\"local_name\":\"" + std::string(escaped) + "\"}";
+        cbm_gbuf_insert_edge(ctx->gbuf, source_file->id, package->id, "IMPORTS", props.c_str());
+    }
+}
+
+/* 0 for any file but a package's `__init__.py`, which ranks by its depth. */
+static int python_package_rank(const cbm_file_info_t *file) {
+    const char *rel = file->rel_path;
+    if (file->language != CBM_LANG_PYTHON || !rel || strcmp(path_leaf(rel), "__init__.py") != 0) {
+        return 0;
+    }
+    return SKIP_ONE + (int)std::count(rel, rel + strlen(rel), '/');
+}
+
+int *cbm_pipeline_import_order(const cbm_file_info_t *files, int file_count) {
+    int *order = file_count > 0 ? (int *)malloc((size_t)file_count * sizeof(int)) : NULL;
+    if (!order) {
+        return NULL;
+    }
+    for (int i = 0; i < file_count; i++) {
+        order[i] = i;
+    }
+    std::stable_sort(order, order + file_count, [files](int a, int b) {
+        return python_package_rank(&files[a]) > python_package_rank(&files[b]);
+    });
+    return order;
+}
+
 /* Python/TS from-import of a MEMBER: module_path is often "pkg.mod.symbol"
  * while module resolution lands on the Module node "pkg.mod". Prefer the
  * member Function/Class when it exists — required for `from M import f as g`
@@ -2512,7 +2675,8 @@ static bool relative_import_path(const char *source_rel, const char *module_path
  * A Python package import (`from pkg import X`) resolves to the package's
  * Folder, while X is defined in pkg/__init__.py under the package scope
  * `pkg.X` (upstream 132ded8c: package symbols resolve under their package).
- * Prefer that member the same way. */
+ * Prefer that member the same way, and after it the definition the package
+ * re-exports as X (python_reexport). */
 static const cbm_gbuf_node_t *prefer_import_member(const cbm_pipeline_ctx_t *ctx,
                                                    const char *source_rel, const CBMImport *imp,
                                                    const cbm_gbuf_node_t *target, bool php_only) {
@@ -2541,7 +2705,70 @@ static const cbm_gbuf_node_t *prefer_import_member(const cbm_pipeline_ctx_t *ctx
         strcmp(member->label, "File") != 0) {
         return member;
     }
+    if (python_package && !member) {
+        py_reexport_walk_t walk = {};
+        const cbm_gbuf_node_t *exported = python_reexport(ctx, target, sym, &walk);
+        return exported ? exported : target;
+    }
     return target;
+}
+
+/* A Python import whose first segment is a top-level package below a source
+ * root (`src/click/`, or `tests/` on sys.path): Strategy 1 reads the path from
+ * the repository root and misses it. The one Folder of that name with an
+ * `__init__.py` whose parent directory has none is the package; several are no
+ * answer, and neither is a member the package does not export. */
+static const cbm_gbuf_node_t *resolve_python_source_root(const cbm_pipeline_ctx_t *ctx,
+                                                         const char *source_rel,
+                                                         const CBMImport *imp) {
+    const char *path = imp->module_path;
+    size_t seg_len = strcspn(path, ".");
+    char name[CBM_SZ_256];
+    if (seg_len == 0 || seg_len >= sizeof(name)) {
+        return NULL; /* relative */
+    }
+    memcpy(name, path, seg_len);
+    name[seg_len] = '\0';
+    const cbm_gbuf_node_t **hits = NULL;
+    int hit_count = 0;
+    if (cbm_gbuf_find_by_name(ctx->gbuf, name, &hits, &hit_count) != 0 || !hits) {
+        return NULL;
+    }
+    const cbm_gbuf_node_t *package = NULL;
+    for (int i = 0; i < hit_count; i++) {
+        const char *dir = hits[i]->file_path;
+        const char *slash = dir ? strrchr(dir, '/') : NULL;
+        if (!hits[i]->label || strcmp(hits[i]->label, "Folder") != 0 || !slash ||
+            !python_package_init(ctx, dir, strlen(dir)) ||
+            python_package_init(ctx, dir, (size_t)(slash - dir))) {
+            continue;
+        }
+        if (package) {
+            return NULL;
+        }
+        package = hits[i];
+    }
+    if (!package || !path[seg_len]) {
+        return package;
+    }
+    char qn[CBM_SZ_512];
+    int n = snprintf(qn, sizeof(qn), "%s%s", package->qualified_name, path + seg_len);
+    if (n < 0 || (size_t)n >= sizeof(qn)) {
+        return NULL;
+    }
+    const cbm_gbuf_node_t *exact = cbm_gbuf_find_by_qn(ctx->gbuf, qn);
+    if (exact) {
+        bool named =
+            node_is_module_like(exact) || (import_targetable_label(exact->label) &&
+                                           !import_candidate_is_python_local(ctx->gbuf, exact));
+        return named ? exact : NULL;
+    }
+    *strrchr(qn, '.') = '\0';
+    const cbm_gbuf_node_t *owner = cbm_gbuf_find_by_qn(ctx->gbuf, qn);
+    const cbm_gbuf_node_t *member = node_is_module_like(owner)
+                                        ? prefer_import_member(ctx, source_rel, imp, owner, false)
+                                        : NULL;
+    return member != owner ? member : NULL;
 }
 
 /* ── ECMAScript import specifiers (upstream 18629353) ─────────────── */
@@ -2873,6 +3100,13 @@ static const cbm_gbuf_node_t *resolve_import_strategies(
                 break;
             }
             *dot = '\0';
+        }
+    }
+
+    if (src_lang == CBM_LANG_PYTHON) {
+        const cbm_gbuf_node_t *member = resolve_python_source_root(ctx, source_rel, imp);
+        if (member && (!source_file_qn || strcmp(member->qualified_name, source_file_qn) != 0)) {
+            return member;
         }
     }
 

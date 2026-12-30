@@ -188,6 +188,13 @@ typedef struct {
      * keep the generic (PHP-only) strategies and no vendor evidence is
      * recorded (#1186). */
     bool namespace_map_partial;
+
+    /* Called once per run when every definition node exists and before the
+     * first import is resolved. An incremental run re-links the unchanged
+     * files' IMPORTS edges into re-parsed files there: a Python package's
+     * re-exports are read from the edges of its __init__.py. NULL: nothing. */
+    void (*before_imports)(void *data);
+    void *before_imports_data;
 } cbm_pipeline_ctx_t;
 
 static inline int cbm_pipeline_relpath_is_excluded(const char *rel_path, char *const *excluded_dirs,
@@ -271,6 +278,22 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
                                                         const char *source_file_qn,
                                                         const CBMImport *imp,
                                                         CBMHashTable *namespace_map);
+
+/* The order in which the files' imports are resolved: Python packages'
+ * `__init__.py` first, the deepest first, then the other files as given. An
+ * import from a package follows the re-exports in its `__init__.py`, which are
+ * that file's IMPORTS edges. Both drivers use it. Returns `file_count` indexes
+ * the caller frees, or NULL without memory: then take the files as given. */
+int *cbm_pipeline_import_order(const cbm_file_info_t *files, int file_count);
+
+/* `from django.db.models import Count` reaches the package as well as the class
+ * it re-exports from another file: link the package's Folder too, or a name
+ * guess in the importing file no longer prefers the package's definitions. The
+ * local name of that edge is the dotted path as written, which no callee spells.
+ * No-op for any other import. */
+void cbm_pipeline_link_import_package(const cbm_pipeline_ctx_t *ctx,
+                                      const cbm_gbuf_node_t *source_file, const char *source_rel,
+                                      const CBMImport *imp, const cbm_gbuf_node_t *target);
 
 /* Resolve a Method's parent type when its rel_path-derived parent QN does not
  * match a node (out-of-line / cross-file definitions: Go methods declared in a

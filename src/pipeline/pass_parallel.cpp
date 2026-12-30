@@ -1482,6 +1482,7 @@ static int create_imports_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *re
             cbm_gbuf_insert_edge(ctx->gbuf, source_node->id, target->id, "IMPORTS",
                                  cbm_json_props_checked(imp_props, in, sizeof(imp_props)));
             count++;
+            cbm_pipeline_link_import_package(ctx, source_node, rel, imp, target);
         }
     }
     free(file_qn);
@@ -1671,7 +1672,6 @@ int cbm_build_registry_from_cache(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
                                                    files[i].language, py_prefix_len, &reg_entries);
         }
 
-        imports_edges += create_imports_edges(ctx, result, rel, namespace_map);
         /* #1186 vendor evidence for the resolve workers. MUST match
          * pass_definitions.cpp. */
         cbm_pipeline_php_classify_imports(ctx, result, rel, namespace_map);
@@ -1679,6 +1679,21 @@ int cbm_build_registry_from_cache(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
         create_env_configures(ctx, result, rel);
         cbm_gbuf_set_edge_writer(ctx->gbuf, NULL, NULL);
     }
+    /* MUST match pass_definitions.cpp. */
+    if (ctx->before_imports) {
+        ctx->before_imports(ctx->before_imports_data);
+    }
+    int *order = cbm_pipeline_import_order(files, file_count);
+    for (int k = 0; k < file_count; k++) {
+        const int i = order ? order[k] : k;
+        if (result_cache[i]) {
+            cbm_gbuf_set_edge_writer(ctx->gbuf, NULL, files[i].rel_path);
+            imports_edges +=
+                create_imports_edges(ctx, result_cache[i], files[i].rel_path, namespace_map);
+            cbm_gbuf_set_edge_writer(ctx->gbuf, NULL, NULL);
+        }
+    }
+    free(order);
 
     /* Publish instead of free: the call pass needs the same declared-package
      * set to tell an in-tree package path from a third-party one (#1355).

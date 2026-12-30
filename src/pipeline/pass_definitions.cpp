@@ -758,6 +758,7 @@ static int create_import_edges_for_file(cbm_pipeline_ctx_t *ctx, const CBMFileRe
             cbm_gbuf_insert_edge(ctx->gbuf, source_node->id, target->id, "IMPORTS",
                                  cbm_json_props_checked(imp_props, in, sizeof(imp_props)));
             count++;
+            cbm_pipeline_link_import_package(ctx, source_node, rel, imp, target);
         }
     }
     free(file_qn);
@@ -962,7 +963,12 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
         CBMHashTable *namespace_map =
             cbm_pipeline_namespace_map_build(ctx->project_name, local_cache, rels, file_count);
         free(rels);
-        for (int i = 0; i < file_count; i++) {
+        if (ctx->before_imports) {
+            ctx->before_imports(ctx->before_imports_data);
+        }
+        int *order = cbm_pipeline_import_order(files, file_count);
+        for (int k = 0; k < file_count; k++) {
+            const int i = order ? order[k] : k;
             if (cbm_pipeline_check_cancel(ctx)) {
                 break;
             }
@@ -980,6 +986,7 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
             create_env_configures_for_file(ctx, result, files[i].rel_path);
             cbm_gbuf_set_edge_writer(ctx->gbuf, NULL, NULL);
         }
+        free(order);
         /* Publish instead of free: the call pass needs the same declared-package
          * set to tell an in-tree package path from a third-party one (#1355).
          * The pipeline owns it from here. Twin: cbm_build_registry_from_cache. */

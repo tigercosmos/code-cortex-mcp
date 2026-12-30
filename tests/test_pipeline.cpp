@@ -22419,6 +22419,141 @@ TEST(pipeline_index_file_owns_its_names) {
     PASS();
 }
 
+/* `from httpq import Client` names the class the package's __init__.py
+ * re-exports. At the repository root the import stopped at the package Folder
+ * and `Client().fetch()` had no edge; below src/ the import found the class by
+ * its name alone. Followed here: `as`, a package that re-exports a
+ * subpackage's name, and a star import. The import still reaches the package. */
+TEST(pipeline_python_import_follows_package_reexports) {
+    static const char *const files[] = {
+        "httpq/__init__.py", "httpq/_client.py", "httpq/net/__init__.py", "httpq/net/_pool.py",
+        "httpq/_extra.py",   "other.py",         "main.py"};
+    static const char *const contents[] = {
+        "from ._client import Client\nfrom ._client import Client as Session\n"
+        "from .net import Pool\nfrom ._extra import *\n",
+        "class Client:\n    def fetch(self):\n        return 1\n",
+        "from ._pool import Pool\n",
+        "class Pool:\n    def fetch(self):\n        return 2\n",
+        "class Extra:\n    def fetch(self):\n        return 3\n",
+        "class Client:\n    def fetch(self):\n        return 4\n\n\n"
+        "class Session:\n    pass\n\n\nclass Pool:\n    pass\n\n\nclass Extra:\n    pass\n",
+        "from httpq import Client, Extra, Pool, Session\n\n\n"
+        "def named():\n    return Client().fetch()\n\n\n"
+        "def renamed():\n    return Session().fetch()\n\n\n"
+        "def nested():\n    return Pool().fetch()\n\n\n"
+        "def starred():\n    return Extra().fetch()\n"};
+    static const char *const want[][2] = {{"main.named", "httpq._client.Client.fetch"},
+                                          {"main.renamed", "httpq._client.Client.fetch"},
+                                          {"main.nested", "httpq.net._pool.Pool.fetch"},
+                                          {"main.starred", "httpq._extra.Extra.fetch"}};
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        ASSERT_TRUE(
+            py_fixture_expect(files, contents, 7, want[i][0], "CALLS", "fetch", want[i][1]));
+    }
+    ASSERT_TRUE(
+        py_fixture_expect(files, contents, 7, "main.py.__file__", "IMPORTS", "httpq", "httpq"));
+    PASS();
+}
+
+/* Two answers are none, packages that re-export each other end, and a name the
+ * package never binds is not looked for elsewhere: the import stays on the
+ * package. */
+TEST(pipeline_python_reexport_is_bounded_and_unambiguous) {
+    static const char *const files[] = {"pkg/__init__.py", "pkg/a.py", "pkg/b.py",
+                                        "ring/__init__.py", "ring/sub/__init__.py", "main.py"};
+    static const char *const contents[] = {
+        "from .a import *\nfrom .b import *\n", "class Twice:\n    pass\n",
+        "class Twice:\n    pass\n", "from .sub import Lost\n", "from ring import Lost\n",
+        "from pkg import Twice\nfrom ring import Lost\n"};
+    ASSERT_TRUE(py_fixture_expect(files, contents, 6, "main.py.__file__", "IMPORTS", "Twice", ""));
+    ASSERT_TRUE(py_fixture_expect(files, contents, 6, "main.py.__file__", "IMPORTS", "Lost", ""));
+    ASSERT_TRUE(py_fixture_expect(files, contents, 6, "main.py.__file__", "IMPORTS", "pkg", "pkg"));
+    PASS();
+}
+
+/* A package below src/ without a manifest: `import click` found nothing, and
+ * the call went to the method Group.command by its name. */
+TEST(pipeline_python_source_root_package_imports) {
+    static const char *const files[] = {"src/click/__init__.py", "src/click/core.py",
+                                        "src/click/decorators.py", "examples/app.py"};
+    static const char *const contents[] = {
+        "from .core import Group as Group\nfrom .decorators import command as command\n",
+        "class Group:\n    def command(self, n):\n        return n\n",
+        "def command(n):\n    return n\n",
+        "import click\nfrom click import command as make\n\n\n"
+        "def attribute():\n    return click.command(1)\n\n\ndef named():\n    return make(1)\n"};
+    ASSERT_TRUE(py_fixture_expect(files, contents, 4, "examples.app.attribute", "CALLS", NULL,
+                                  "src.click.decorators.command"));
+    ASSERT_TRUE(py_fixture_expect(files, contents, 4, "examples.app.named", "CALLS", NULL,
+                                  "src.click.decorators.command"));
+    PASS();
+}
+
+/* 1 when main.py in `dbpath` imports and calls httpq._client.Client, 0 when
+ * either edge is missing, -1 on a database error. */
+static int reexport_edges_present(const char *dbpath) {
+    sqlite3 *db = NULL;
+    sqlite3_stmt *stmt = NULL;
+    int present = -1;
+    if (sqlite3_open_v2(dbpath, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(
+            db,
+            "SELECT count(DISTINCT e.type) FROM edges e JOIN nodes t ON t.id = e.target_id "
+            "JOIN nodes s ON s.id = e.source_id WHERE s.file_path = 'main.py' AND "
+            "e.type IN ('CALLS', 'IMPORTS') AND "
+            "t.qualified_name LIKE '%.httpq._client.Client'",
+            -1, &stmt, NULL) == SQLITE_OK &&
+        sqlite3_step(stmt) == SQLITE_ROW) {
+        present = sqlite3_column_int(stmt, 0) == 2;
+    }
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    return present;
+}
+
+/* An incremental run resolves the changed files only: the re-exports come from
+ * the edges of an __init__.py that did not change, also when the re-exported
+ * file changed in the same run. (`client.fetch()` needs the cross-file LSP,
+ * which incremental runs skip for any import.) */
+TEST(pipeline_python_reexports_survive_incremental_edits) {
+    char root[256] = "/tmp/cbm_reexport_incr_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(root));
+    const std::string repo = std::string(root) + "/source";
+    const std::string init = repo + "/httpq/__init__.py";
+    const std::string client = repo + "/httpq/_client.py";
+    const std::string main_py = repo + "/main.py";
+    const std::string decoy = repo + "/aaa.py";
+    const std::string dbpath = std::string(root) + "/graph.db";
+    ASSERT_EQ(th_write_file(decoy.c_str(), "class Client:\n    pass\n"), 0);
+    ASSERT_EQ(th_write_file(init.c_str(), "from ._client import Client\n"), 0);
+    ASSERT_EQ(
+        th_write_file(client.c_str(), "class Client:\n    def fetch(self):\n        return 1\n"),
+        0);
+    ASSERT_EQ(th_write_file(main_py.c_str(), "from httpq import Client\n\n\ndef go():\n"
+                                             "    return Client()\n"),
+              0);
+    int present[4] = {-1, -1, -1, -1};
+    for (int run = 0; run < 4; run++) {
+        if (run == 1 || run == 2) {
+            th_append_file(main_py.c_str(), "\n# edited caller\n");
+        }
+        if (run == 2 || run == 3) {
+            th_append_file(client.c_str(), "\n# edited class\n");
+        }
+        cbm_pipeline_t *pipeline = cbm_pipeline_new(repo.c_str(), dbpath.c_str(), CBM_MODE_FULL);
+        ASSERT_NOT_NULL(pipeline);
+        int rc = cbm_pipeline_run(pipeline);
+        cbm_pipeline_free(pipeline);
+        ASSERT_EQ(rc, 0);
+        present[run] = reexport_edges_present(dbpath.c_str());
+    }
+    th_rmtree(root);
+    for (int run = 0; run < 4; run++) {
+        ASSERT_EQ(present[run], 1);
+    }
+    PASS();
+}
+
 SUITE(pipeline) {
     RUN_TEST(pipeline_python_bare_call_skips_method_guess);
     RUN_TEST(pipeline_python_class_body_call_keeps_sibling_method);
@@ -22428,6 +22563,10 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_python_function_local_import_binds_in_its_def);
     RUN_TEST(pipeline_python_http_client_object_sends_requests);
     RUN_TEST(pipeline_index_file_owns_its_names);
+    RUN_TEST(pipeline_python_import_follows_package_reexports);
+    RUN_TEST(pipeline_python_reexport_is_bounded_and_unambiguous);
+    RUN_TEST(pipeline_python_source_root_package_imports);
+    RUN_TEST(pipeline_python_reexports_survive_incremental_edits);
     /* end of the Python resolution block */
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound);
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound_parallel);

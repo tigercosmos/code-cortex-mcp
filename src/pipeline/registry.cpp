@@ -1846,7 +1846,7 @@ static cbm_resolution_t resolve_import_map(const cbm_registry_t *r, const char *
                 size_t klen = strlen(qn);
                 if (klen < rd_len + ds_len || strncmp(qn, resolved_dot, rd_len) != 0 ||
                     strcmp(qn + klen - ds_len, dot_suffix) != 0 ||
-                        (on_module && label_is_method(cbm_registry_label_of(r, qn)))) {
+                    (on_module && label_is_method(cbm_registry_label_of(r, qn)))) {
                     continue;
                 }
                 size_t inner = klen - rd_len - ds_len;
