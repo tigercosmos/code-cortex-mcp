@@ -312,11 +312,11 @@ TEST(registry_test_caller_ranks_test_candidates_like_real_code) {
 
     cbm_registry_resolve_cache_begin(8);
     cbm_resolution_t res = cbm_registry_resolve_ref(r, "MockTime", "proj.clients.tests.ClientTest",
-                                                    NULL, NULL, 0, CBM_LANG_JAVA,
+                                                    NULL, NULL, 0, CBM_LANG_JAVA, NULL, false,
                                                     "proj.clients.tests");
     ASSERT_STR_EQ(res.qualified_name, "proj.clients.tests.utils.MockTime");
     res = cbm_registry_resolve_ref(r, "MockTime", "proj.clients.tests.ClientTest", NULL, NULL, 0,
-                                   CBM_LANG_JAVA, NULL);
+                                   CBM_LANG_JAVA, NULL, false, NULL);
     ASSERT_STR_EQ(res.qualified_name, "proj.streams.support.MockTime");
     cbm_registry_resolve_cache_end();
     cbm_registry_free(r);
@@ -331,11 +331,13 @@ TEST(registry_test_caller_keeps_penalty_outside_its_scope) {
     /* Another test app: the shared `proj.tests` root is not its scope. */
     cbm_resolution_t res =
         cbm_registry_resolve_ref(r, "books.filter", "proj.tests.admin_inlines.tests", NULL,
-                                 NULL, 0, CBM_LANG_PYTHON, "proj.tests.admin_inlines");
+                                 NULL, 0, CBM_LANG_PYTHON, NULL, false,
+                                 "proj.tests.admin_inlines");
     ASSERT_STR_EQ(res.qualified_name, "proj.django.db.models.query.QuerySet.filter");
     /* The app's own tests bind its own manager. */
     res = cbm_registry_resolve_ref(r, "books.filter", "proj.tests.custom_managers.tests",
-                                   NULL, NULL, 0, CBM_LANG_PYTHON, "proj.tests.custom_managers");
+                                   NULL, NULL, 0, CBM_LANG_PYTHON, NULL, false,
+                                   "proj.tests.custom_managers");
     ASSERT_STR_EQ(res.qualified_name,
                   "proj.tests.custom_managers.models.BaseCustomManager.filter");
     cbm_registry_free(r);

@@ -496,11 +496,16 @@ cbm_resolution_t cbm_registry_resolve_call_scoped(const cbm_registry_t *r, const
  * (cbm_pipeline_caller_test_scope), NULL for production code. A test
  * candidate inside the scope takes no test penalty, so tests bind their own
  * helpers by proximity (upstream 799e8cd5); every other test candidate, and
- * every candidate of a production reference, keeps the full rule. */
+ * every candidate of a production reference, keeps the full rule. `scope_qn`
+ * is the enclosing function's QN (the module's outside one) and `is_write`
+ * says the reference assigns the name; both matter for a bare Python name
+ * only, which no name guess binds to a Method and no assignment binds outside
+ * its own file. */
 cbm_resolution_t cbm_registry_resolve_ref(const cbm_registry_t *r, const char *ref_name,
                                           const char *module_qn, const char **import_map_keys,
                                           const char **import_map_vals, int import_map_count,
-                                          CBMLanguage lang, const char *caller_test);
+                                          CBMLanguage lang, const char *scope_qn, bool is_write,
+                                          const char *caller_test);
 
 /* Per-file memoization cache for is_import_reachable. Thread-local —
  * each resolve worker owns its own cache. Call _begin at the start

@@ -518,6 +518,16 @@ void cbm_registry_import_map_cache_end(void) {
     _import_map_cache = NULL;
 }
 
+/* Which same-name candidates a name guess may choose from. The Python flags
+ * are set together with NAME_RULE_PY_BARE (resolve_python_bare). */
+typedef enum : uint8_t {
+    NAME_RULE_ANY = 0,
+    NAME_RULE_C_CALL = 1,   /* bare C call: no Field, no Method */
+    NAME_RULE_PY_BARE = 2,  /* bare Python name: no Method */
+    NAME_RULE_PY_OWN = 4,   /* ... except one of a class of this file (class body) */
+    NAME_RULE_PY_WRITE = 8, /* ... and nothing else: an assignment */
+} name_rule_t;
+
 /* ── Per-file full-result cache for cbm_registry_resolve ──────────
  *
  * THE big one: 98.7% of resolve_calls CPU on kubernetes lives inside
@@ -535,7 +545,7 @@ void cbm_registry_import_map_cache_end(void) {
 typedef struct {
     cbm_resolution_t res;
     size_t scope_len;  /* raw and Python-scoped requests may share one file cache */
-    bool skip_members; /* a C call and a C reference to the same name share it */
+    uint8_t name_rule; /* name_rule_t: a call and a reference to the same name share the key */
     bool calls_path;   /* a call and a reference to the same name share it too */
     bool cs_keywords;  /* a C# call and a C# reference to the same name share it too */
     bool caller_test;  /* a test and a production function of one file share it too */
@@ -1716,7 +1726,10 @@ int cbm_registry_size(const cbm_registry_t *r) {
 
 /* ── Resolution ──────────────────────────────────────────────────── */
 
-/* Callback context for import_map_suffix scan */
+static bool label_is_method(const char *label) {
+    return label && strcmp(label, "Method") == 0;
+}
+
 /* Strategy 1: Import map lookup (exact → suffix fallback) */
 static cbm_resolution_t resolve_import_map(const cbm_registry_t *r, const char *prefix,
                                            const char *suffix, const char **keys, const char **vals,
@@ -2811,46 +2824,40 @@ static void candidates_without_members(const cbm_registry_t *r, const qn_array_t
     view->cap = n;
 }
 
-/* Strategy 3+4: Name lookup + suffix match. skip_members: the callee cannot
- * name a member (a bare C call: C has no methods, and a struct member is only
- * ever reached through its object), so Field and Method nodes do not compete.
- * With a Field in the bucket, a unique header function became a suffix_match
- * that the #725 guard then refused (.h is C++): kernel `put_page(page)`
- * 345 -> 9 callers (upstream 2026-10-13 graph audit). Dropping only the
- * Fields made libc `read()` the unique name of a C++ adapter's Method. */
-static cbm_resolution_t resolve_name_lookup(const cbm_registry_t *r, const char *callee_name,
-                                            const char *module_qn, const char **import_vals,
-                                            int import_count, bool skip_members, CBMLanguage lang,
-                                            const test_caller_t *caller_test) {
+/* `qn` is a member of a class of the calling file: every segment between the
+ * file's symbol scope (`module_qn[0, scope_len)`) and the final name is a
+ * class. */
+static bool py_own_class_member(const cbm_registry_t *r, const char *qn, const char *module_qn,
+                                size_t scope_len) {
+    if (!module_qn || strncmp(qn, module_qn, scope_len) != 0 || qn[scope_len] != '.') {
+        return false;
+    }
+    const char *seg = strchr(qn + scope_len + SKIP_ONE, '.');
+    if (!seg) {
+        return false;
+    }
+    char owner[CBM_SZ_1K];
+    for (; seg; seg = strchr(seg + SKIP_ONE, '.')) {
+        size_t len = (size_t)(seg - qn);
+        if (len >= sizeof(owner)) {
+            return false;
+        }
+        memcpy(owner, qn, len);
+        owner[len] = '\0';
+        if (!cbm_label_is_type_like(cbm_registry_label_of(r, owner))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Strategies 3.5, 3 and 4 over the candidates `arr` (not empty). */
+static cbm_resolution_t resolve_name_candidates(const cbm_registry_t *r, const qn_array_t *arr,
+                                                const char *callee_name, const char *module_qn,
+                                                const char **import_vals, int import_count,
+                                                CBMLanguage lang,
+                                                const test_caller_t *caller_test) {
     gate_scope_t gate = gate_scope(lang);
-    const char *lookup = simple_name(callee_name);
-    qn_array_t *arr = (qn_array_t *)cbm_ht_get(r->by_name, lookup);
-    if (!arr || arr->count == 0) {
-        return empty_result();
-    }
-    if (arr->count > REG_MAX_CANDIDATES) {
-        return empty_result(); /* unresolvably ambiguous — see REG_MAX_CANDIDATES */
-    }
-    qn_array_t view;
-    // cppcheck-suppress variableScope ; view.items points here
-    char *view_items[REG_MAX_CANDIDATES];
-    if (skip_members) {
-        candidates_without_members(r, arr, &view, view_items);
-        if (view.count == 0) {
-            return empty_result();
-        }
-        arr = &view;
-    }
-    qn_array_t ns_view;
-    // cppcheck-suppress variableScope ; ns_view.items points here
-    char *ns_items[REG_MAX_CANDIDATES];
-    if ((lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA) &&
-        candidates_in_cpp_namespace(arr, callee_name, &ns_view, ns_items)) {
-        if (ns_view.count == 0) {
-            return empty_result();
-        }
-        arr = &ns_view;
-    }
 
     /* Strategy 3.5: a qualified callee disambiguates among multiple same-name
      * candidates by full qualified tail, before bare-name scoring collapses
@@ -2909,14 +2916,131 @@ static cbm_resolution_t resolve_name_lookup(const cbm_registry_t *r, const char 
     return empty_result();
 }
 
+/* The Methods among `arr` that are members of a class of the calling file
+ * (`own`), or the candidates that are no Method and that the file's imports
+ * reach (`!own`), in `view`, backed by `items` of REG_MAX_CANDIDATES. */
+static void candidates_for_python_bare(const cbm_registry_t *r, const qn_array_t *arr, bool own,
+                                       const char *module_qn, size_t scope_len,
+                                       const char **import_vals, int import_count, qn_array_t *view,
+                                       char **items) {
+    int n = 0;
+    for (int i = 0; i < arr->count; i++) {
+        bool method = label_is_method(cbm_registry_label_of(r, arr->items[i]));
+        if (method == own &&
+            (own ? py_own_class_member(r, arr->items[i], module_qn, scope_len)
+                 : import_vals && is_import_reachable(arr->items[i], import_vals, import_count))) {
+            items[n++] = arr->items[i];
+        }
+    }
+    memset(view, 0, sizeof(*view));
+    view->items = items;
+    view->count = n;
+    view->cap = n;
+}
+
+/* A bare Python name never binds a Method by a name guess: a method is named
+ * through a receiver (`self.m`, `obj.m`, `Cls.m`). Upstream 97ebc7d3 states
+ * it for calls (celery's `group(...)` bound the method chunks.group, not the
+ * class canvas.group); here it covers references and assignments too (78% of
+ * django's WRITES were `data = ...` onto GDALBand.data and the like).
+ *
+ * The one legal bare spelling is a class body naming a method defined earlier
+ * in it (`save.alters_data = True`, `@x.setter`, `lookups = wrap(lookups)`).
+ * The extractor records no enclosing function there, so such a reference
+ * (NAME_RULE_PY_OWN) binds a method of a class of its own file first. An
+ * assignment (NAME_RULE_PY_WRITE) binds a name of its own scope: nothing else
+ * is left for it to guess.
+ *
+ * Every other answer that is no Method stands. A Method is refused, and the
+ * next choice binds only where the file's imports reach it (django's
+ * `reverse(...)`; click's builtin `open(...)` must not go from _LazyFile.open
+ * to a function of an example script). */
+static cbm_resolution_t resolve_python_bare(const cbm_registry_t *r, const qn_array_t *arr,
+                                            const char *callee_name, const char *module_qn,
+                                            const char **import_vals, int import_count,
+                                            size_t scope_len, uint8_t rule, CBMLanguage lang,
+                                            const test_caller_t *caller_test) {
+    qn_array_t view;
+    char *items[REG_MAX_CANDIDATES];
+    if (rule & NAME_RULE_PY_OWN) {
+        candidates_for_python_bare(r, arr, true, module_qn, scope_len, NULL, 0, &view, items);
+        if (view.count > 0) {
+            return resolve_name_candidates(r, &view, callee_name, module_qn, import_vals,
+                                           import_count, lang, caller_test);
+        }
+    }
+    if (rule & NAME_RULE_PY_WRITE) {
+        return empty_result();
+    }
+    cbm_resolution_t res = resolve_name_candidates(r, arr, callee_name, module_qn, import_vals,
+                                                   import_count, lang, caller_test);
+    if (!label_is_method(cbm_registry_label_of(r, res.qualified_name))) {
+        return res;
+    }
+    candidates_for_python_bare(r, arr, false, module_qn, scope_len, import_vals, import_count,
+                               &view, items);
+    return view.count > 0 ? resolve_name_candidates(r, &view, callee_name, module_qn, import_vals,
+                                                    import_count, lang, caller_test)
+                          : empty_result();
+}
+
+/* Strategy 3+4: Name lookup + suffix match. `rule` (name_rule_t) says which
+ * namesakes compete. NAME_RULE_C_CALL: the callee cannot name a member (a
+ * bare C call: C has no methods, and a struct member is only ever reached
+ * through its object), so Field and Method nodes do not compete.
+ * With a Field in the bucket, a unique header function became a suffix_match
+ * that the #725 guard then refused (.h is C++): kernel `put_page(page)`
+ * 345 -> 9 callers (upstream 2026-10-13 graph audit). Dropping only the
+ * Fields made libc `read()` the unique name of a C++ adapter's Method. */
+static cbm_resolution_t resolve_name_lookup(const cbm_registry_t *r, const char *callee_name,
+                                            const char *module_qn, const char **import_vals,
+                                            int import_count, size_t scope_len, uint8_t rule,
+                                            CBMLanguage lang, const test_caller_t *caller_test) {
+    const char *lookup = simple_name(callee_name);
+    qn_array_t *arr = (qn_array_t *)cbm_ht_get(r->by_name, lookup);
+    if (!arr || arr->count == 0) {
+        return empty_result();
+    }
+    if (arr->count > REG_MAX_CANDIDATES) {
+        return empty_result(); /* unresolvably ambiguous — see REG_MAX_CANDIDATES */
+    }
+    qn_array_t view;
+    // cppcheck-suppress variableScope ; view.items points here
+    char *view_items[REG_MAX_CANDIDATES];
+    if (rule & NAME_RULE_PY_BARE) {
+        return resolve_python_bare(r, arr, callee_name, module_qn, import_vals, import_count,
+                                   scope_len, rule, lang, caller_test);
+    }
+    if (rule == NAME_RULE_C_CALL) {
+        candidates_without_members(r, arr, &view, view_items);
+        if (view.count == 0) {
+            return empty_result();
+        }
+        arr = &view;
+    }
+    qn_array_t ns_view;
+    // cppcheck-suppress variableScope ; ns_view.items points here
+    char *ns_items[REG_MAX_CANDIDATES];
+    if ((lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA) &&
+        candidates_in_cpp_namespace(arr, callee_name, &ns_view, ns_items)) {
+        if (ns_view.count == 0) {
+            return empty_result();
+        }
+        arr = &ns_view;
+    }
+
+    return resolve_name_candidates(r, arr, callee_name, module_qn, import_vals, import_count, lang,
+                                   caller_test);
+}
+
 /* The strategy chain shared by both public resolve variants. No caching here —
  * cbm_registry_resolve owns the per-file cache. `lang`: see
  * receiver_chain_admits; `caller_test`: see candidate_score. */
 static cbm_resolution_t registry_resolve_chain(const cbm_registry_t *r, const char *callee_name,
                                                const char *module_qn, const char **import_map_keys,
                                                const char **import_map_vals, int import_map_count,
-                                               size_t scope_len, bool skip_members,
-                                               CBMLanguage lang, const test_caller_t *caller_test) {
+                                               size_t scope_len, uint8_t rule, CBMLanguage lang,
+                                               const test_caller_t *caller_test) {
     /* Split callee at the first path separator: "pkg.Func" → prefix="pkg",
      * suffix="Func".  Rust/C++ use "::" rather than ".", so honor whichever
      * separator appears first ("lib::square" → prefix="lib", suffix="square").
@@ -2954,7 +3078,7 @@ static cbm_resolution_t registry_resolve_chain(const cbm_registry_t *r, const ch
     if (!(res.qualified_name && res.qualified_name[0])) {
         /* Strategy 3+4: name lookup */
         res = resolve_name_lookup(r, callee_name, module_qn, import_map_vals, import_map_count,
-                                  skip_members, lang, caller_test);
+                                  scope_len, rule, lang, caller_test);
     }
 
     return res;
@@ -2966,7 +3090,7 @@ static cbm_resolution_t registry_resolve_chain(const cbm_registry_t *r, const ch
 static cbm_resolution_t registry_resolve_scoped(const cbm_registry_t *r, const char *callee_name,
                                                 const char *module_qn, const char **import_map_keys,
                                                 const char **import_map_vals, int import_map_count,
-                                                size_t scope_len, bool skip_members,
+                                                size_t scope_len, uint8_t rule,
                                                 CBMLanguage call_lang,
                                                 const test_caller_t *caller_test) {
     if (!r || !callee_name) {
@@ -2985,7 +3109,7 @@ static cbm_resolution_t registry_resolve_scoped(const cbm_registry_t *r, const c
     bool cs_keywords = call_lang == CBM_LANG_CSHARP;
     resolve_cache_entry_t *cached =
         _resolve_cache ? (resolve_cache_entry_t *)cbm_ht_get(_resolve_cache, callee_name) : NULL;
-    if (cached && cached->scope_len == scope_len && cached->skip_members == skip_members &&
+    if (cached && cached->scope_len == scope_len && cached->name_rule == rule &&
         cached->calls_path == calls_path && cached->cs_keywords == cs_keywords &&
         cached->caller_test == (caller_test != NULL)) {
         return cached->res;
@@ -2993,7 +3117,7 @@ static cbm_resolution_t registry_resolve_scoped(const cbm_registry_t *r, const c
 
     cbm_resolution_t res =
         registry_resolve_chain(r, callee_name, module_qn, import_map_keys, import_map_vals,
-                               import_map_count, scope_len, skip_members, call_lang, caller_test);
+                               import_map_count, scope_len, rule, call_lang, caller_test);
 
     /* Data relations (Table/View) are LINEAGE-ONLY registry members. Common
      * table names (users, orders, config) collide with code identifiers in
@@ -3011,7 +3135,7 @@ static cbm_resolution_t registry_resolve_scoped(const cbm_registry_t *r, const c
         /* Same key, different effective scope or member choice: reuse its owned entry/key. */
         cached->res = res;
         cached->scope_len = scope_len;
-        cached->skip_members = skip_members;
+        cached->name_rule = rule;
         cached->calls_path = calls_path;
         cached->cs_keywords = cs_keywords;
         cached->caller_test = caller_test != NULL;
@@ -3020,7 +3144,7 @@ static cbm_resolution_t registry_resolve_scoped(const cbm_registry_t *r, const c
         if (e) {
             e->res = res;
             e->scope_len = scope_len;
-            e->skip_members = skip_members;
+            e->name_rule = rule;
             e->calls_path = calls_path;
             e->cs_keywords = cs_keywords;
             e->caller_test = caller_test != NULL;
@@ -3039,8 +3163,8 @@ cbm_resolution_t cbm_registry_resolve(const cbm_registry_t *r, const char *calle
                                       const char *module_qn, const char **import_map_keys,
                                       const char **import_map_vals, int import_map_count) {
     return registry_resolve_scoped(r, callee_name, module_qn, import_map_keys, import_map_vals,
-                                   import_map_count, module_qn ? strlen(module_qn) : 0, false,
-                                   CBM_LANG_COUNT, NULL);
+                                   import_map_count, module_qn ? strlen(module_qn) : 0,
+                                   NAME_RULE_ANY, CBM_LANG_COUNT, NULL);
 }
 
 static size_t lang_scope_len(const char *module_qn, CBMLanguage lang) {
@@ -3053,34 +3177,63 @@ cbm_resolution_t cbm_registry_resolve_lang(const cbm_registry_t *r, const char *
                                            const char **import_map_vals, int import_map_count,
                                            CBMLanguage lang) {
     return registry_resolve_scoped(r, callee_name, module_qn, import_map_keys, import_map_vals,
-                                   import_map_count, lang_scope_len(module_qn, lang), false,
+                                   import_map_count, lang_scope_len(module_qn, lang), NAME_RULE_ANY,
                                    CBM_LANG_COUNT, NULL);
+}
+
+/* The name_rule_t of a Python reference or call written in `scope_qn`, the
+ * enclosing function's QN (the module's at module level and in a class body). */
+static uint8_t python_bare_rule(const cbm_registry_t *r, const char *name, const char *scope_qn,
+                                bool is_write) {
+    if (!name || strpbrk(name, ".:")) {
+        return NAME_RULE_ANY;
+    }
+    uint8_t rule = NAME_RULE_PY_BARE;
+    const char *label = scope_qn ? cbm_registry_label_of(r, scope_qn) : NULL;
+    if (!label || (strcmp(label, "Function") != 0 && strcmp(label, "Method") != 0)) {
+        rule |= NAME_RULE_PY_OWN;
+    }
+    if (is_write) {
+        rule |= NAME_RULE_PY_WRITE;
+    }
+    return rule;
 }
 
 cbm_resolution_t cbm_registry_resolve_ref(const cbm_registry_t *r, const char *ref_name,
                                           const char *module_qn, const char **import_map_keys,
                                           const char **import_map_vals, int import_map_count,
-                                          CBMLanguage lang, const char *caller_test) {
+                                          CBMLanguage lang, const char *scope_qn, bool is_write,
+                                          const char *caller_test) {
     test_caller_t tc = {caller_test, lang};
     return registry_resolve_scoped(r, ref_name, module_qn, import_map_keys, import_map_vals,
-                                   import_map_count, lang_scope_len(module_qn, lang), false,
+                                   import_map_count, lang_scope_len(module_qn, lang),
+                                   lang == CBM_LANG_PYTHON
+                                       ? python_bare_rule(r, ref_name, scope_qn, is_write)
+                                       : (uint8_t)NAME_RULE_ANY,
                                    CBM_LANG_COUNT, caller_test ? &tc : NULL);
 }
 
 static cbm_resolution_t resolve_call_lang(const cbm_registry_t *r, const char *callee_name,
                                           const char *module_qn, const char **import_map_keys,
                                           const char **import_map_vals, int import_map_count,
-                                          CBMLanguage lang, const char *caller_test) {
+                                          CBMLanguage lang, const char *scope_qn,
+                                          const char *caller_test) {
     test_caller_t tc = {caller_test, lang};
     /* A bare C call never names a member: a struct member is reached through
      * its object (cbm_call_onto_field_policy refuses every Field it lands on)
      * and C has no methods. So its Field and Method namesakes do not compete
-     * for the name; a C member call and every other language keep them. */
-    bool skip_members = lang == CBM_LANG_C && callee_name && !strchr(callee_name, '.') &&
-                        !strstr(callee_name, "->");
+     * for the name; a C member call keeps them. A bare Python call has its
+     * own rule (resolve_python_bare); every other language takes all. */
+    uint8_t rule = NAME_RULE_ANY;
+    if (lang == CBM_LANG_PYTHON) {
+        rule = python_bare_rule(r, callee_name, scope_qn, false);
+    } else if (lang == CBM_LANG_C && callee_name && !strchr(callee_name, '.') &&
+               !strstr(callee_name, "->")) {
+        rule = NAME_RULE_C_CALL;
+    }
     return registry_resolve_scoped(r, callee_name, module_qn, import_map_keys, import_map_vals,
-                                   import_map_count, lang_scope_len(module_qn, lang), skip_members,
-                                   lang, caller_test ? &tc : NULL);
+                                   import_map_count, lang_scope_len(module_qn, lang), rule, lang,
+                                   caller_test ? &tc : NULL);
 }
 
 cbm_resolution_t cbm_registry_resolve_call_lang(const cbm_registry_t *r, const char *callee_name,
@@ -3088,7 +3241,7 @@ cbm_resolution_t cbm_registry_resolve_call_lang(const cbm_registry_t *r, const c
                                                 const char **import_map_vals, int import_map_count,
                                                 CBMLanguage lang) {
     return resolve_call_lang(r, callee_name, module_qn, import_map_keys, import_map_vals,
-                             import_map_count, lang, NULL);
+                             import_map_count, lang, NULL, NULL);
 }
 
 cbm_resolution_t cbm_registry_resolve_lineage(const cbm_registry_t *r, const char *callee_name,
@@ -3103,8 +3256,8 @@ cbm_resolution_t cbm_registry_resolve_lineage(const cbm_registry_t *r, const cha
      * would poison one variant with the other's semantics. A SQL file holds few
      * distinct relation refs, so the chain walk stays cheap. */
     return registry_resolve_chain(r, callee_name, module_qn, import_map_keys, import_map_vals,
-                                  import_map_count, module_qn ? strlen(module_qn) : 0, false,
-                                  CBM_LANG_COUNT, NULL);
+                                  import_map_count, module_qn ? strlen(module_qn) : 0,
+                                  NAME_RULE_ANY, CBM_LANG_COUNT, NULL);
 }
 
 /* ── Fuzzy Resolve ──────────────────────────────────────────────── */
@@ -3821,5 +3974,5 @@ cbm_resolution_t cbm_registry_resolve_call_scoped(const cbm_registry_t *r, const
         }
     }
     return resolve_call_lang(r, callee_name, module_qn, import_map_keys, import_map_vals,
-                             import_map_count, lang, caller_test);
+                             import_map_count, lang, scope_qn, caller_test);
 }

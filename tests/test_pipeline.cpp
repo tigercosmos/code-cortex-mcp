@@ -22103,7 +22103,155 @@ TEST(pipeline_grpc_calls_reach_the_declared_service) {
     return go_twins("grpc", grpc_twin_files, grpc_twin_check);
 }
 
+/* Index `files` (plus 52 filler modules on the parallel route, four workers)
+ * and write to `out` the QN of each `type` edge `caller` has onto a node named
+ * `name` (any node when NULL), without the project prefix, comma-separated;
+ * empty when there is none. */
+static int py_fixture_targets(bool parallel, const char *const *files, const char *const *contents,
+                              int n, const char *caller, const char *type, const char *name,
+                              char *out, size_t outsz) {
+    enum { PY_FILLERS = 52, PY_MAX_FILES = 12 };
+    static char names[PY_FILLERS][32];
+    static char bodies[PY_FILLERS][48];
+    const char *all_files[PY_MAX_FILES + PY_FILLERS];
+    const char *all_contents[PY_MAX_FILES + PY_FILLERS];
+    int count = 0;
+    for (int i = 0; i < n && i < PY_MAX_FILES; i++, count++) {
+        all_files[count] = files[i];
+        all_contents[count] = contents[i];
+    }
+    for (int i = 0; parallel && i < PY_FILLERS; i++, count++) {
+        snprintf(names[i], sizeof(names[i]), "fill/f%d.py", i);
+        snprintf(bodies[i], sizeof(bodies[i]), "def filler_%d():\n    return %d\n", i, i);
+        all_files[count] = names[i];
+        all_contents[count] = bodies[i];
+    }
+    const char *old_workers = getenv("CBM_WORKERS");
+    char *saved = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", parallel ? "4" : "1", 1);
+    int rc = -1;
+    out[0] = '\0';
+    if (setup_lang_repo(all_files, all_contents, count) == 0) {
+        char db[512];
+        snprintf(db, sizeof(db), "%s/test.db", g_lang_tmpdir);
+        cbm_pipeline_t *p = cbm_pipeline_new(g_lang_tmpdir, db, CBM_MODE_FULL);
+        cbm_store_t *s = p && cbm_pipeline_run(p) == 0 ? cbm_store_open_path(db) : NULL;
+        if (s) {
+            const char *proj = cbm_pipeline_project_name(p);
+            size_t plen = strlen(proj);
+            char caller_qn[512];
+            snprintf(caller_qn, sizeof(caller_qn), "%s.%s", proj, caller);
+            cbm_node_t src = {};
+            cbm_edge_t *edges = NULL;
+            int ne = 0;
+            if (cbm_store_find_node_by_qn(s, proj, caller_qn, &src) == CBM_STORE_OK) {
+                cbm_store_find_edges_by_source_type(s, src.id, type, &edges, &ne);
+            }
+            for (int i = 0; i < ne; i++) {
+                cbm_node_t t = {};
+                if (cbm_store_find_node_by_id(s, edges[i].target_id, &t) == CBM_STORE_OK &&
+                    t.name && t.qualified_name && (!name || strcmp(t.name, name) == 0)) {
+                    const char *tail = strncmp(t.qualified_name, proj, plen) == 0 &&
+                                               t.qualified_name[plen] == '.'
+                                           ? t.qualified_name + plen + 1
+                                           : t.qualified_name;
+                    size_t used = strlen(out);
+                    snprintf(out + used, outsz - used, "%s%s", used ? "," : "", tail);
+                }
+                cbm_node_free_fields(&t);
+            }
+            cbm_store_free_edges(edges, ne);
+            cbm_node_free_fields(&src);
+            cbm_store_close(s);
+            rc = 0;
+        }
+        cbm_pipeline_free(p);
+        teardown_lang_repo();
+    }
+    if (saved) {
+        cbm_setenv("CBM_WORKERS", saved, 1);
+        free(saved);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    return rc;
+}
+
+/* True when `caller` has exactly `want` as its `type` targets named `name`, on
+ * the sequential and on the parallel route. */
+static bool py_fixture_expect(const char *const *files, const char *const *contents, int n,
+                              const char *caller, const char *type, const char *name,
+                              const char *want) {
+    bool ok = true;
+    for (int par = 0; par < 2; par++) {
+        char got[512];
+        int rc = py_fixture_targets(par != 0, files, contents, n, caller, type, name, got,
+                                    sizeof(got));
+        if (rc != 0 || strcmp(got, want) != 0) {
+            printf("  %s %s %s on the %s route: got \"%s\" want \"%s\" (rc=%d)\n", caller, type,
+                   name ? name : "*", par ? "parallel" : "sequential", got, want, rc);
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+/* A bare Python call never binds a Method by a name guess (upstream 97ebc7d3).
+ * celery's shape: pkg/__init__.py re-exports lazily, so only a name guess
+ * binds `group(...)`; the class wins over the method chunks.group. */
+TEST(pipeline_python_bare_call_skips_method_guess) {
+    static const char *const files[] = {"pkg/__init__.py", "pkg/canvas.py", "user.py"};
+    static const char *const contents[] = {
+        "import importlib\n\n\ndef __getattr__(name):\n"
+        "    return getattr(importlib.import_module(\"pkg.canvas\"), name)\n",
+        "class group:\n    def __init__(self, *tasks):\n        self.tasks = tasks\n\n\n"
+        "class chunks:\n    def group(self):\n        return 1\n\n"
+        "    def open(self, p):\n        return p\n",
+        "from pkg import group\n\n\ndef go():\n    open(\"AUTHORS\")\n    return group(1, 2)\n"};
+    ASSERT_TRUE(py_fixture_expect(files, contents, 3, "user.go", "CALLS", "group",
+                                  "pkg.canvas.group"));
+    ASSERT_TRUE(py_fixture_expect(files, contents, 3, "user.go", "CALLS", "open", ""));
+    PASS();
+}
+
+/* A class-body bare call to a method defined earlier in that body is legal
+ * Python and keeps its link on both routes. */
+TEST(pipeline_python_class_body_call_keeps_sibling_method) {
+    static const char *const files[] = {"mod.py", "other.py"};
+    static const char *const contents[] = {
+        "class Settings:\n    def helper():\n        return 1\n\n    value = helper()\n",
+        "class Other:\n    def helper(self):\n        return 2\n"};
+    ASSERT_TRUE(py_fixture_expect(files, contents, 2, "mod", "CALLS", "helper",
+                                  "mod.Settings.helper"));
+    PASS();
+}
+
+/* References and assignments follow the same rule: a parameter or a local
+ * `data` is no Band.data. A receiver, a class and a class-body name keep their
+ * links. */
+TEST(pipeline_python_bare_reference_never_binds_a_method) {
+    static const char *const files[] = {"band.py", "use.py", "shapes.py"};
+    static const char *const contents[] = {
+        "class Band:\n    def data(self):\n        return 1\n\n"
+        "    def label(self):\n        return 2\n",
+        "from band import Band\n\n\ndef go(data):\n    label = data\n    kind = Band\n"
+        "    return label, kind\n\n\ndef bound(band):\n    cb = band.data\n    return cb\n",
+        "class Shape:\n    def area(self):\n        return 1\n\n    area.cached = True\n"
+        "    size = area\n"};
+    ASSERT_TRUE(py_fixture_expect(files, contents, 3, "use.go", "USAGE", "data", ""));
+    ASSERT_TRUE(py_fixture_expect(files, contents, 3, "use.go", "WRITES", NULL, ""));
+    ASSERT_TRUE(py_fixture_expect(files, contents, 3, "use.go", "USAGE", "Band", "band.Band"));
+    ASSERT_TRUE(
+        py_fixture_expect(files, contents, 3, "use.bound", "USAGE", "data", "band.Band.data"));
+    ASSERT_TRUE(
+        py_fixture_expect(files, contents, 3, "shapes", "USAGE", "area", "shapes.Shape.area"));
+    PASS();
+}
+
 SUITE(pipeline) {
+    RUN_TEST(pipeline_python_bare_call_skips_method_guess);
+    RUN_TEST(pipeline_python_class_body_call_keeps_sibling_method);
+    RUN_TEST(pipeline_python_bare_reference_never_binds_a_method);
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound);
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound_parallel);
     RUN_TEST(pipeline_cross_file_method_defines_method_sequential);
