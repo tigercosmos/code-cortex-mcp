@@ -8885,6 +8885,24 @@ static const char *CPP_PREPROC_SIGNATURE_GAP_SRC =
 
 /* #946 fixture from the original report: both preprocessor choices must keep
  * raw definitions primary while recovering later methods at original lines. */
+/* Grammars take lookahead 0 for the end of the input: a NUL byte in a string
+ * literal cost every definition after it. */
+TEST(extract_nul_byte_in_string_keeps_later_definitions) {
+    static const char src[] = "export function key(a: string, b: string): string {\n"
+                              "  return a + '\0' + b;\n"
+                              "}\n"
+                              "export function later(): number { return 1; }\n";
+    CBMFileResult *r = cbm_extract_file(src, (int)(sizeof(src) - 1), CBM_LANG_TYPESCRIPT, "t",
+                                        "key.ts", 0, NULL, NULL);
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->parse_incomplete);
+    ASSERT_EQ(r->error_region_count, 0);
+    ASSERT(has_def(r, "Function", "key"));
+    ASSERT(has_def(r, "Function", "later"));
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(extract_cpp_preproc_signature_gap_issue946) {
     const char *defines[] = {"FLYME_GRAPHICS_EXTEND_LUMARGB", NULL};
     for (int enabled = 0; enabled < 2; enabled++) {
@@ -14184,6 +14202,7 @@ SUITE(extraction) {
     RUN_TEST(extract_cpp_pointer_and_reference_bindings_do_not_construct_objects);
     RUN_TEST(extract_c_ifdef_split_brace_fn_recovered_issue961);
     RUN_TEST(extract_cpp_preproc_signature_gap_issue946);
+    RUN_TEST(extract_nul_byte_in_string_keeps_later_definitions);
     RUN_TEST(extract_cpp_preproc_macro_generated_callable_skipped_issue949);
     RUN_TEST(extract_c_ifdef_split_brace_after_include_remapped_issue949);
     RUN_TEST(extract_preprocessed_call_lines_stay_in_original_file);
