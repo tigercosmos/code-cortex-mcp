@@ -7,6 +7,7 @@
 #include "foundation/compat.h" // CBM_TLS
 #include "foundation/log.h"    // cbm_log_error -- walker stack allocation failure
 #include <algorithm>           // std::find_if
+#include <iterator>            // std::begin/std::end on an array
 #include <limits.h>            // INT_MAX
 #include <stdint.h>            // SIZE_MAX
 #include <stdio.h>             // snprintf

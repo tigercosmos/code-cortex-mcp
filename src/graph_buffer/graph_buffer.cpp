@@ -1625,7 +1625,10 @@ static long edge_props_line(const char *props_json) {
     const char *value = p + sizeof(line_key) - SKIP_ONE;
     char *end = NULL;
     long line = strtol(value, &end, 10);
-    return (end == value || line < 0) ? CBM_NOT_FOUND : line;
+    if (end == value || line < 0) {
+        return CBM_NOT_FOUND;
+    }
+    return line;
 }
 
 /* Decide whether an incoming property blob replaces the stored one on a
