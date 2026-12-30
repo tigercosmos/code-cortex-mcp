@@ -21352,6 +21352,37 @@ TEST(pipeline_go_non_test_never_calls_test) {
     return go_twins("nontest", go_non_test_files, go_non_test_check);
 }
 
+/* The one implementer in the project answers for a project interface only
+ * (upstream 39146b87): behind a context.Context is as a rule a type of the
+ * standard library, not a test's fake. */
+static const GoTwinFile go_one_implementer_files[] = {
+    {"go.mod", go_twin_mod},
+    {"fake/context.go",
+     "package fake\n\nimport (\n\t\"context\"\n\t\"time\"\n)\n\ntype Context struct{}\n\n"
+     "func (c *Context) Deadline() (time.Time, bool) { return time.Time{}, false }\n\n"
+     "func (c *Context) Done() <-chan struct{} { return nil }\n\n"
+     "func (c *Context) Err() error { return nil }\n\n"
+     "func (c *Context) Value(key any) any { return nil }\n\n"
+     "func Beside(ctx context.Context) error { return ctx.Err() }\n"},
+    {"model/model.go", "package model\n\ntype Store interface{ Keep(id string) }\n\n"
+                       "type disk struct{}\n\nfunc (d *disk) Keep(id string) {}\n"},
+    {"svc/svc.go", "package svc\n\nimport (\n\t\"context\"\n\n\t\"example.com/demo/model\"\n)\n\n"
+                   "func Param(ctx context.Context) error { return ctx.Err() }\n\n"
+                   "func Project(s model.Store) { s.Keep(\"a\") }\n"},
+    {nullptr, nullptr}};
+
+static int go_one_implementer_check(sqlite3 *db, const char *mode) {
+    static const GoTwinWant want[] = {{"Beside", "fake.Context.Err", 0},
+                                      {"Param", "fake.Context.Err", 0},
+                                      {"Project", "model.Store.Keep", 1},
+                                      {nullptr, nullptr, 0}};
+    return go_twin_expect(db, mode, want);
+}
+
+TEST(pipeline_go_one_implementer_of_project_interfaces_only) {
+    return go_twins("implementer", go_one_implementer_files, go_one_implementer_check);
+}
+
 
 SUITE(pipeline) {
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound);
@@ -21906,6 +21937,7 @@ SUITE(go_pipeline) {
     RUN_TEST(pipeline_go_foreign_receiver_not_bound_by_name);
     RUN_TEST(pipeline_go_foreign_receiver_without_go_mod);
     RUN_TEST(pipeline_go_non_test_never_calls_test);
+    RUN_TEST(pipeline_go_one_implementer_of_project_interfaces_only);
 }
 
 /* ══════════════════════════════════════════════════════════════════

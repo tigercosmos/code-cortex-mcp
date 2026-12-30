@@ -1427,6 +1427,13 @@ static void emit_unresolved_call(GoLSPContext* ctx, const char* expr_text, const
 
 // --- Walk call expressions and resolve them ---
 
+/* Whether two QNs begin with the same name: for two names of the project that is
+ * the project's own (upstream 39146b87). */
+static bool go_same_qn_root(const char *a, const char *b) {
+    size_t len = strcspn(a, ".");
+    return len == strcspn(b, ".") && strncmp(a, b, len) == 0;
+}
+
 static void resolve_calls_in_node_inner(GoLSPContext* ctx, TSNode node) {
     if (ts_node_is_null(node)) return;
     const char* kind = ts_node_type(node);
@@ -1560,7 +1567,11 @@ static void resolve_calls_in_node_inner(GoLSPContext* ctx, TSNode node) {
                                         }
                                     }
 
-                                    if (impl_count == 1 && sole_impl_qn) {
+                                    // The one type of the project with the methods of an interface
+                                    // from outside is no answer: behind a context.Context is as a
+                                    // rule a type of the standard library, not a test's fake.
+                                    if (impl_count == 1 && sole_impl_qn &&
+                                        go_same_qn_root(iface_qn, sole_impl_qn)) {
                                         // Single implementer: resolve to concrete method
                                         const CBMRegisteredFunc* concrete_method =
                                             cbm_registry_lookup_method(ctx->registry, sole_impl_qn, field_name);
