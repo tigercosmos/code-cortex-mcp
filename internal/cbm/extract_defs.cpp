@@ -8539,15 +8539,15 @@ static void walk_variables_iter(CBMExtractCtx *ctx, TSNode root, const CBMLangSp
     TSNodeStack stack;
     ts_nstack_init(&stack, ctx, CBM_SZ_256);
     ts_nstack_push(&stack, root);
+    TSNodeStack children; /* of one node, last first: indexed access is quadratic */
+    ts_nstack_init(&children, ctx, CBM_SZ_256);
 
     while (stack.count > 0) {
         TSNode node = ts_nstack_pop(&stack);
-        uint32_t count = ts_node_child_count(node);
-        for (int i = (int)count - SKIP_CHAR; i >= 0; i--) {
-            TSNode child = ts_node_child(node, (uint32_t)i);
-            if (ts_node_is_null(child)) {
-                continue;
-            }
+        children.count = 0;
+        ts_nstack_push_children(&children, node);
+        for (int i = 0; i < children.count; i++) {
+            TSNode child = children.items[i];
             if (cbm_kind_in_set(child, spec->variable_node_types)) {
                 /* parent of `child` is `node` (we're iterating its children) —
                  * pass it directly to avoid the O(n) ts_node_parent rescan. */
@@ -8629,24 +8629,51 @@ static void extract_yaml_toplevel_keys(CBMExtractCtx *ctx, TSNode root) {
     }
 }
 
-// Descend to a JSON document's top-level object. Returns a null node if absent.
+/* From the cursor's node on through its later siblings: the first node of
+ * kind `kind`, or a null node. One step per sibling; ts_node_child(n, i) and
+ * ts_node_named_child(n, i) restart at the first child on every call, so a
+ * node scanned by index costs the square of its width. */
+static TSNode json_sibling_of_kind(TSTreeCursor *cur, const char *kind) {
+    do {
+        CBM_SYNTAX_WORK(1);
+        TSNode node = ts_tree_cursor_current_node(cur);
+        if (strcmp(ts_node_type(node), kind) == 0) {
+            return node;
+        }
+    } while (ts_tree_cursor_goto_next_sibling(cur));
+    TSNode null_node = {};
+    return null_node;
+}
+
+/* Descend to a JSON document's top-level object: the root itself, else its
+ * first `object` child, else the first `object` child of one of its named
+ * children, in order. Returns a null node if absent.
+ *
+ * A malformed document parses into one flat ERROR root that holds every token
+ * (40,000 unclosed `[`), so both levels are walked with one cursor. Scanned by
+ * index, that file took 20 s to index. */
 static TSNode find_json_toplevel_object(TSNode root) {
     if (strcmp(ts_node_type(root), "object") == 0) {
         return root;
     }
-    TSNode obj = cbm_find_child_by_kind(root, "object");
-    if (!ts_node_is_null(obj)) {
-        return obj;
+    TSNode obj = {};
+    TSTreeCursor cur = ts_tree_cursor_new(root);
+    if (ts_tree_cursor_goto_first_child(&cur)) {
+        obj = json_sibling_of_kind(&cur, "object");
     }
-    uint32_t n = ts_node_named_child_count(root);
-    for (uint32_t i = 0; i < n; i++) {
-        TSNode inner = cbm_find_child_by_kind(ts_node_named_child(root, i), "object");
-        if (!ts_node_is_null(inner)) {
-            return inner;
+    ts_tree_cursor_reset(&cur, root);
+    bool more = ts_node_is_null(obj) && ts_tree_cursor_goto_first_child(&cur);
+    while (more) {
+        CBM_SYNTAX_WORK(1);
+        if (ts_node_is_named(ts_tree_cursor_current_node(&cur)) &&
+            ts_tree_cursor_goto_first_child(&cur)) {
+            obj = json_sibling_of_kind(&cur, "object");
+            ts_tree_cursor_goto_parent(&cur);
         }
+        more = ts_node_is_null(obj) && ts_tree_cursor_goto_next_sibling(&cur);
     }
-    TSNode null_node = {};
-    return null_node;
+    ts_tree_cursor_delete(&cur);
+    return obj;
 }
 
 /* #519: a config file's own prose sits in a top-level `description` (or one of
@@ -8706,20 +8733,22 @@ static const char *config_pair_value_if_key(CBMExtractCtx *ctx, TSNode pair, con
 // config_desc_keys priority order.
 static const char *config_container_description(CBMExtractCtx *ctx, TSNode container,
                                                 const char *pair_kind) {
-    uint32_t n = ts_node_named_child_count(container);
-    for (const char *const *k = config_desc_keys; *k; k++) {
-        for (uint32_t i = 0; i < n; i++) {
-            TSNode pair = ts_node_named_child(container, i);
-            if (strcmp(ts_node_type(pair), pair_kind) != 0) {
-                continue;
-            }
-            const char *v = config_pair_value_if_key(ctx, pair, *k);
-            if (v && v[0]) {
-                return v;
+    const char *found = NULL;
+    TSTreeCursor cur = ts_tree_cursor_new(container);
+    for (const char *const *k = config_desc_keys; *k && !found; k++) {
+        ts_tree_cursor_reset(&cur, container);
+        bool more = ts_tree_cursor_goto_first_child(&cur);
+        for (; more && !found; more = ts_tree_cursor_goto_next_sibling(&cur)) {
+            CBM_SYNTAX_WORK(1);
+            TSNode pair = ts_tree_cursor_current_node(&cur);
+            if (strcmp(ts_node_type(pair), pair_kind) == 0) {
+                const char *v = config_pair_value_if_key(ctx, pair, *k);
+                found = v && v[0] ? v : NULL;
             }
         }
     }
-    return NULL;
+    ts_tree_cursor_delete(&cur);
+    return found;
 }
 
 /* #519 entry point: the file-level description a config document declares about

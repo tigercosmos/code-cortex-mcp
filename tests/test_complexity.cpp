@@ -93,6 +93,34 @@ TEST(complexity_doc_lookup_keeps_a_wide_root_cached) {
     PASS();
 }
 
+/* ── Upstream 782c1e9b: the top-level object of a malformed JSON file ────
+ * It parses into one flat ERROR root that holds every token, and the module
+ * description's search for a top-level object walked that root by index. */
+static const char *cx_line_json_open_array(char *out, size_t cap, int i) {
+    (void)i;
+    snprintf(out, cap, "[");
+    return out;
+}
+static const char *cx_line_json_open_array_object(char *out, size_t cap, int i) {
+    (void)i;
+    snprintf(out, cap, "[{\"\":");
+    return out;
+}
+TEST(complexity_json_toplevel_object_lookup_is_linear) {
+    uint64_t arrays_base = 0;
+    uint64_t objects_base = 0;
+    double arrays = cx_extract_ratio(CBM_LANG_JSON, "open_arrays.json", "", cx_line_json_open_array,
+                                     "", &arrays_base);
+    double objects = cx_extract_ratio(CBM_LANG_JSON, "open_objects.json", "",
+                                      cx_line_json_open_array_object, "", &objects_base);
+    /* Non-vacuous: every token of the flat root was stepped over at least once. */
+    ASSERT_GTE(arrays_base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_GTE(objects_base, (uint64_t)CX_BINDING_LINES * 4);
+    ASSERT_TRUE(arrays >= CX_RATIO_LO && arrays <= CX_RATIO_HI);
+    ASSERT_TRUE(objects >= CX_RATIO_LO && objects <= CX_RATIO_HI);
+    PASS();
+}
+
 /* ── Upstream d5ff4229: Go route bindings ───────────────────────────────
  * For every route call the receiver's binding was found by walking back over
  * all earlier statements in the block. A block's bindings are now read once;
@@ -645,6 +673,7 @@ TEST(complexity_php_method_returns_are_linear) {
 SUITE(complexity) {
 #ifdef CBM_ENABLE_TEST_SEAMS
     RUN_TEST(complexity_doc_lookup_keeps_a_wide_root_cached);
+    RUN_TEST(complexity_json_toplevel_object_lookup_is_linear);
     RUN_TEST(complexity_go_route_bindings_are_near_linear);
     RUN_TEST(complexity_name_rows_answer_as_a_scan_does);
     RUN_TEST(complexity_name_rows_fall_back_to_the_scan_without_memory);
