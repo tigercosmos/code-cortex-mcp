@@ -1096,6 +1096,80 @@ TEST(tool_get_code_snippet_missing_qn) {
     PASS();
 }
 
+/* Upstream 322f2f9a: a File node has no line range, and its snippet stopped at
+ * line 51 without a word. The whole file comes back; a cut is always flagged
+ * and end_line is the last line that is there. */
+TEST(tool_get_code_snippet_reads_a_whole_file) {
+    char tmp[256];
+    cbm_mcp_server_t *srv = setup_snippet_server(tmp, sizeof(tmp));
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    const struct {
+        const char *file;
+        int lines;
+        int width; /* bytes per line, newline included */
+        int want_lines;
+        bool clipped;
+    } cases[] = {
+        {"short.txt", 102, 10, 102, false}, {"full.txt", 500, 10, 500, false},
+        {"long.txt", 501, 10, 500, true},   {"wide.txt", 100, 1000, 65, true},
+        {"one.txt", 1, 100001, 1, true},    {"empty.txt", 0, 10, 1, false},
+    };
+    for (const auto &c : cases) {
+        char path[512];
+        snprintf(path, sizeof(path), "%s/project/%s", tmp, c.file);
+        FILE *fp = fopen(path, "wb");
+        ASSERT_NOT_NULL(fp);
+        /* An odd width puts the byte cut inside a two-byte character. */
+        std::string line = c.width % 2 ? "x" : "";
+        while ((int)line.size() + 2 < c.width) {
+            line += "\xC3\xA9";
+        }
+        line.resize((size_t)c.width - 1, 'z');
+        line += "\n";
+        for (int i = 0; i < c.lines; i++) {
+            fputs(line.c_str(), fp);
+        }
+        fclose(fp);
+        std::string qn = std::string("test-project.") + c.file + ".__file__";
+        cbm_node_t n = {.project = "test-project",
+                        .label = "File",
+                        .name = c.file,
+                        .qualified_name = qn.c_str(),
+                        .file_path = c.file};
+        ASSERT_GT(cbm_store_upsert_node(st, &n), 0);
+
+        std::string args =
+            "{\"project\":\"test-project\",\"qualified_name\":\"" + qn + "\"}";
+        char *resp = cbm_mcp_handle_tool(srv, "get_code_snippet", args.c_str());
+        ASSERT_NOT_NULL(resp);
+        char *inner = extract_text_content(resp);
+        free(resp);
+        ASSERT_NOT_NULL(inner);
+        yyjson_doc *doc = yyjson_read(inner, strlen(inner), 0);
+        ASSERT_NOT_NULL(doc);
+        yyjson_val *root = yyjson_doc_get_root(doc);
+        const char *source = yyjson_get_str(yyjson_obj_get(root, "source"));
+        ASSERT_NOT_NULL(source);
+        ASSERT_EQ(yyjson_get_int(yyjson_obj_get(root, "end_line")), c.want_lines);
+        ASSERT_EQ(yyjson_is_true(yyjson_obj_get(root, "source_clipped")), c.clipped);
+        ASSERT_EQ(yyjson_get_int(yyjson_obj_get(root, "clipped_at_lines")),
+                  c.clipped ? c.want_lines : 0);
+        ASSERT_NULL(strstr(source, "\xEF\xBF\xBD")); /* no torn character */
+        if (c.lines > 1) {
+            ASSERT_EQ(std::count(source, source + strlen(source), '\n'), c.want_lines);
+        } else if (c.lines == 1) {
+            ASSERT_GT(strlen(source), 65000);
+            ASSERT_LTE(strlen(source), 65536);
+        }
+        yyjson_doc_free(doc);
+        free(inner);
+    }
+    cbm_mcp_server_free(srv);
+    cleanup_snippet_dir(tmp);
+    PASS();
+}
+
 TEST(tool_get_code_snippet_not_found) {
     cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
 
@@ -10133,6 +10207,7 @@ SUITE(mcp) {
     RUN_TEST(tool_index_repository_missing_path);
     RUN_TEST(tool_get_code_snippet_missing_qn);
     RUN_TEST(tool_get_code_snippet_not_found);
+    RUN_TEST(tool_get_code_snippet_reads_a_whole_file);
     RUN_TEST(tool_search_code_missing_pattern);
     RUN_TEST(tool_search_code_no_project);
     RUN_TEST(search_code_multi_word);

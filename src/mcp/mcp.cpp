@@ -35,6 +35,7 @@ enum {
     MCP_PATH_HASH_TIMEOUT_MS = 200,
     MCP_DEFAULT_IMPACT_LIMIT = 200, /* detect_changes per-symbol rows; rollup stays complete */
     MCP_SNIPPET_MAX_LINES = 500,    /* get_code_snippet line cap (whole-file Module guard) */
+    MCP_SNIPPET_MAX_BYTES = 65536,  /* get_code_snippet source byte cap (long-line files) */
     /* search_code `context`: lines of surrounding source per hit. Clamped at
      * the handler and again where the window is computed, so the arithmetic
      * never overflows. */
@@ -9478,12 +9479,44 @@ static void add_snippet_coverage_note(yyjson_mut_doc *doc, yyjson_mut_val *root_
     cbm_store_free_coverage(rows, count);
 }
 
+/* Cut `source` in place after `max_lines` lines or `max_bytes` bytes, at a line
+ * end; only a first line longer than the byte budget is cut inside, between two
+ * characters. Returns the number of lines kept. */
+static int snippet_fit(char *source, int max_lines, size_t max_bytes, bool *cut) {
+    size_t kept = 0;
+    int lines = 0;
+    while (source[kept] && lines < max_lines) {
+        const char *nl = strchr(source + kept, '\n');
+        size_t next = nl ? (size_t)(nl - source) + 1 : kept + strlen(source + kept);
+        if (next > max_bytes) {
+            if (lines == 0) {
+                kept = max_bytes;
+                while (kept > 0 && utf8_is_cont((unsigned char)source[kept])) {
+                    kept--;
+                }
+                lines = 1;
+            }
+            break;
+        }
+        kept = next;
+        lines++;
+    }
+    if (source[kept]) {
+        source[kept] = '\0';
+        *cut = true;
+    }
+    return lines;
+}
+
 static char *build_snippet_response(cbm_mcp_server_t *srv, cbm_node_t *node,
                                     const char *match_method, bool include_neighbors,
                                     cbm_node_t *alternatives, int alt_count) {
     char *root_path = get_project_root(srv, node->project);
 
     int start = node->start_line > 0 ? node->start_line : SKIP_ONE;
+    /* A File node carries no line range (0/0): it is the whole file. The default
+     * window stopped at line 51 and said nothing (upstream 322f2f9a). */
+    bool whole_file = node->label && strcmp(node->label, "File") == 0 && node->end_line < SKIP_ONE;
     int end = node->end_line > start ? node->end_line : start + SNIPPET_DEFAULT_LINES;
     /* Context-bomb guard: a structural node (Module/File) spans its whole file,
      * so an unclipped read returned the ENTIRE source — a field-eval agent that
@@ -9491,7 +9524,9 @@ static char *build_snippet_response(cbm_mcp_server_t *srv, cbm_node_t *node,
      * (far above any real function) and flag it; the exact range is still in
      * start_line/end_line for a targeted re-read. */
     bool snippet_clipped = false;
-    if (end - start + 1 > MCP_SNIPPET_MAX_LINES) {
+    if (whole_file) {
+        end = start + MCP_SNIPPET_MAX_LINES; /* one line past the cap shows there is more */
+    } else if (end - start + 1 > MCP_SNIPPET_MAX_LINES) {
         end = start + MCP_SNIPPET_MAX_LINES - 1;
         snippet_clipped = true;
     }
@@ -9499,6 +9534,17 @@ static char *build_snippet_response(cbm_mcp_server_t *srv, cbm_node_t *node,
     snippet_source_check_t source_check;
     char *source = resolve_snippet_source(srv->store, node->project, root_path, node->file_path,
                                           start, end, &abs_path, &source_check);
+    int clipped_at = MCP_SNIPPET_MAX_LINES;
+    bool cut = false;
+    int kept_lines =
+        source ? snippet_fit(source, MCP_SNIPPET_MAX_LINES, MCP_SNIPPET_MAX_BYTES, &cut) : 0;
+    if (cut) {
+        snippet_clipped = true;
+        clipped_at = kept_lines;
+    }
+    if (cut || whole_file) {
+        end = kept_lines > 0 ? start + kept_lines - 1 : start;
+    }
 
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root_obj = yyjson_mut_obj(doc);
@@ -9521,7 +9567,7 @@ static char *build_snippet_response(cbm_mcp_server_t *srv, cbm_node_t *node,
     add_snippet_source_check(doc, root_obj, source_check);
     if (snippet_clipped) {
         yyjson_mut_obj_add_bool(doc, root_obj, "source_clipped", true);
-        yyjson_mut_obj_add_int(doc, root_obj, "clipped_at_lines", MCP_SNIPPET_MAX_LINES);
+        yyjson_mut_obj_add_int(doc, root_obj, "clipped_at_lines", clipped_at);
     }
 
     if (source) {
