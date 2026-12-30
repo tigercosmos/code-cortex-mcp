@@ -7485,6 +7485,33 @@ TEST(mcp_index_name_of_another_root_is_refused_issue1578) {
     PASS();
 }
 
+/* CBM_ALLOWED_ROOT with a non-ASCII directory: read through cbm_safe_getenv,
+ * as the narrow environment of Windows mangles it. */
+TEST(mcp_index_repository_honors_non_ascii_allowed_root) {
+    char *made = th_mktempdir("cbm_allowed_root");
+    ASSERT_NOT_NULL(made);
+    std::string base = made;
+    std::string cache = base + "/cache";
+    ASSERT_EQ(th_mkdir_p(cache.c_str()), 0);
+    deletion_cache_env env(cache.c_str());
+    std::string allowed = base + "/caf\xc3\xa9";
+    ASSERT_EQ(th_write_file((allowed + "/in/m.py").c_str(), "def a():\n    return 1\n"), 0);
+    ASSERT_EQ(th_write_file((base + "/out/m.py").c_str(), "def a():\n    return 1\n"), 0);
+    ASSERT_EQ(cbm_setenv("CBM_ALLOWED_ROOT", allowed.c_str(), 1), 0);
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    std::string in =
+        mcp_tool_text(srv, "index_repository", "{\"repo_path\":\"" + allowed + "/in\"}");
+    std::string out =
+        mcp_tool_text(srv, "index_repository", "{\"repo_path\":\"" + base + "/out\"}");
+    cbm_mcp_server_free(srv);
+    cbm_unsetenv("CBM_ALLOWED_ROOT");
+    th_rmtree(base.c_str());
+    ASSERT(in.find("outside the allowed root") == std::string::npos);
+    ASSERT(in.find("indexed") != std::string::npos);
+    ASSERT(out.find("outside the allowed root") != std::string::npos);
+    PASS();
+}
+
 /* A database another process holds locked is reported as busy, not as "not
  * indexed", and is never read around the lock. */
 TEST(mcp_locked_database_is_an_incomplete_lookup) {
@@ -9532,6 +9559,7 @@ SUITE(mcp) {
     RUN_TEST(mcp_delete_busy_preserves_explicit_target);
     RUN_TEST(mcp_corrupt_quarantine_busy_preserves_generation);
     RUN_TEST(mcp_index_name_of_another_root_is_refused_issue1578);
+    RUN_TEST(mcp_index_repository_honors_non_ascii_allowed_root);
     RUN_TEST(mcp_locked_database_is_an_incomplete_lookup);
 
     /* JSON-RPC parsing */

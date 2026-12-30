@@ -8462,9 +8462,11 @@ static char *index_repo_path_arg(const char *args) {
 
 /* The workspace boundary: when CBM_ALLOWED_ROOT is set (agentic /
  * multi-tenant deployments where repo_path may be influenced by an untrusted
- * caller), a path that resolves outside it is not indexed. Unset by default. */
+ * caller), a path that resolves outside it is not indexed. Unset by default.
+ * Read from the wide environment on Windows: UTF-8, not the ANSI code page. */
 static bool index_path_allowed(const char *repo_path) {
-    const char *allowed_root = getenv("CBM_ALLOWED_ROOT");
+    char buf[CBM_SZ_4K];
+    const char *allowed_root = cbm_safe_getenv("CBM_ALLOWED_ROOT", buf, sizeof(buf), NULL);
     return !allowed_root || !allowed_root[0] || cbm_path_within_root(allowed_root, repo_path);
 }
 
