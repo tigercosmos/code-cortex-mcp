@@ -77,15 +77,16 @@ enum {
 #include "foundation/compat_regex.h"
 #include "foundation/str_util.h"
 #include "foundation/hash_table.h"
-#include "helpers.h" /* cbm_is_test_path */
+#include "helpers.h"           /* cbm_is_test_path */
+#include "semantic/semantic.h" /* cbm_sem_tokenize */
 
-#define XXH_INLINE_ALL
-#include "xxhash/xxhash.h"
 #include "yyjson/yyjson.h"
 
 #include <sqlite3.h>
+#include <algorithm>
 #include <atomic>
 #include <ctype.h>
+#include <limits.h>
 #include <string>
 #include <stdio.h>
 #include <stdlib.h>
@@ -8851,54 +8852,169 @@ void cbm_store_free_vector_results(cbm_vector_result_t *results, int count) {
     free(results);
 }
 
-/* Per-keyword scoring: score each keyword independently against each node
- * vector, then combine using min(cosine_k) across keywords.  This ensures
- * ALL keywords must be relevant, not just the average. */
+/* semantic_query ranks callables and types two ways and fuses the ranks
+ * (upstream b4219f02..fcb43bd9):
+ *   vectors: a keyword is split into the index's own words (cbm_sem_tokenize)
+ *     and its vector is the IDF-weighted sum of their stored vectors, as a
+ *     node's vector is (vec_build_worker, pass_semantic_edges.cpp). A node
+ *     scores the minimum cosine over the keywords, so every keyword must fit;
+ *   words: BM25 over nodes_fts on the keywords' identifier words, with
+ *     search_graph's column weights.
+ * Node vectors sit close together, so the vector ranking alone rarely puts a
+ * symbol asked for by name first. The fusion is reciprocal rank, k = 60, equal
+ * weights (Cormack, Clarke & Buettcher 2009). Everything is scored before
+ * anything is cut, so each top-K is a prefix of every larger one. */
 enum {
-    VS_VEC_DIM = 768,
-    VS_SPARSE_NNZE = 8,
-    VS_RI_SEED = 0x52494E44,
+    VS_VEC_DIM = CBM_SEM_DIM,
     VS_MAX_KW = 32,
-    VS_STR_BUF = 16,
+    VS_MAX_TOKENS = 64,  /* index words kept per keyword */
+    VS_MAX_WORDS = 256,  /* distinct index words per query */
+    VS_LEX_INNER = 2000, /* FTS5 rows ranked before the project/label filter */
+    VS_LEX_WINDOW = 50,  /* word-ranking places that enter the fusion */
+    VS_LEX_WORDS = 64,
+    VS_LEX_WORD_MAX = 64,
+    VS_LEX_MATCH_BUF = 4096,
+    VS_SQL_BUF = 2048,
+    VS_NUM_BUF = 16,
 };
+static const double VS_RRF_K = 60.0;
 
-/* Try to look up an enriched int8 vector for `token` in the token_vectors
- * table.  On success, writes the de-quantized float representation to
- * `out` and returns true. */
-static bool vs_load_enriched_vector(cbm_store_t *s, const char *project, const char *token,
-                                    float *out) {
-    sqlite3_stmt *tv_stmt = NULL;
-    const char *tv_sql = "SELECT vector, idf FROM token_vectors"
-                         " WHERE project = ?1 AND token = ?2 LIMIT 1";
-    if (sqlite3_prepare_v2(s->db, tv_sql, SQLITE_AUTO_LEN, &tv_stmt, NULL) != SQLITE_OK) {
-        return false;
-    }
-    bool found = false;
-    sqlite3_bind_text(tv_stmt, SKIP_ONE, project, SQLITE_AUTO_LEN, SQLITE_STATIC);
-    sqlite3_bind_text(tv_stmt, ST_COL_2, token, SQLITE_AUTO_LEN, SQLITE_STATIC);
-    if (sqlite3_step(tv_stmt) == SQLITE_ROW) {
-        const int8_t *vec = (const int8_t *)sqlite3_value_blob(sqlite3_column_value(tv_stmt, 0));
-        int vec_len = sqlite3_column_bytes(tv_stmt, 0);
-        if (vec && vec_len == VS_VEC_DIM) {
-            for (int d = 0; d < VS_VEC_DIM; d++) {
-                out[d] = (float)vec[d] / CBM_STORE_INT8_MAX;
-            }
-            found = true;
+/* English function words nearly every docstring shares; the tokenizer keeps
+ * only ASCII letters and digits, so no other language's words get here. */
+static bool vs_is_stopword(const char *word) {
+    static const char *const words[] = {
+        "a",    "an",  "the",    "of",   "to",  "for",   "in",    "on",    "and",   "or",
+        "so",   "is",  "are",    "be",   "by",  "with",  "from",  "into",  "that",  "this",
+        "it",   "its", "as",     "at",   "how", "what",  "which", "when",  "where", "whether",
+        "only", "can", "cannot", "does", "do",  "using", "use",   "given", "like",
+    };
+    for (const char *w : words) {
+        if (strcmp(word, w) == 0) {
+            return true;
         }
     }
-    sqlite3_finalize(tv_stmt);
-    return found;
+    return false;
 }
 
-/* Sparse-random-index fallback for tokens not present in the enriched table. */
-static void vs_fill_sparse_random(const char *token, float *out) {
-    uint64_t seed = XXH3_64bits(token, strlen(token));
-    for (int i = 0; i < VS_SPARSE_NNZE; i++) {
-        uint64_t h = XXH3_64bits_withSeed(&i, sizeof(i), seed + VS_RI_SEED);
-        int pos = (int)(h % VS_VEC_DIM);
-        float sign = (h & SKIP_ONE) ? CBM_STORE_UNIT_POS_F : -CBM_STORE_UNIT_POS_F;
-        out[pos] += sign;
+/* The distinct index words of a query and what token_vectors holds for them. */
+struct vs_words_t {
+    char *text[VS_MAX_WORDS];
+    bool stop[VS_MAX_WORDS];
+    float idf[VS_MAX_WORDS]; /* 0: the index does not know the word */
+    int count;
+    int8_t *vecs; /* count x VS_VEC_DIM */
+};
+
+/* One keyword as positions in vs_words_t. */
+struct vs_keyword_t {
+    int word[VS_MAX_TOKENS];
+    int count;
+};
+
+static void vs_words_free(vs_words_t *w) {
+    for (int i = 0; i < w->count; i++) {
+        free(w->text[i]);
     }
+    free(w->vecs);
+}
+
+static void vs_split_keyword(const char *keyword, vs_words_t *w, vs_keyword_t *out) {
+    char *tokens[VS_MAX_TOKENS];
+    int n = cbm_sem_tokenize(keyword, tokens, VS_MAX_TOKENS);
+    out->count = 0;
+    for (int t = 0; t < n; t++) {
+        int at = 0;
+        while (tokens[t] && at < w->count && strcmp(w->text[at], tokens[t]) != 0) {
+            at++;
+        }
+        if (!tokens[t] || at == VS_MAX_WORDS) {
+            free(tokens[t]);
+            continue;
+        }
+        if (at == w->count) {
+            w->text[at] = tokens[t];
+            w->stop[at] = vs_is_stopword(tokens[t]);
+            w->idf[at] = 0.0F;
+            w->count++;
+        } else {
+            free(tokens[t]);
+        }
+        out->word[out->count++] = at;
+    }
+}
+
+/* CBM_STORE_OK, CBM_STORE_NOT_FOUND, or CBM_STORE_ERR when the catalog itself
+ * cannot be read. */
+static int vs_probe_table(cbm_store_t *s, const char *name) {
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(s->db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1;",
+                           SQLITE_AUTO_LEN, &stmt, NULL) != SQLITE_OK) {
+        store_set_error_sqlite(s, "vector_search");
+        return CBM_STORE_ERR;
+    }
+    sqlite3_bind_text(stmt, SKIP_ONE, name, SQLITE_AUTO_LEN, SQLITE_STATIC);
+    int rc = sqlite3_step(stmt);
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
+        store_set_error_sqlite(s, "vector_search");
+    }
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_ROW ? CBM_STORE_OK
+                            : (rc == SQLITE_DONE ? CBM_STORE_NOT_FOUND : CBM_STORE_ERR);
+}
+
+/* Fill in the stored vector and IDF of every word in one pass: token_vectors
+ * has no index on `token`, so a lookup per word would be a scan per word. */
+static int vs_load_words(cbm_store_t *s, const char *project, vs_words_t *w) {
+    if (w->count == 0) {
+        return CBM_STORE_OK;
+    }
+    int table = vs_probe_table(s, "token_vectors");
+    if (table != CBM_STORE_OK) {
+        return table == CBM_STORE_NOT_FOUND ? CBM_STORE_OK : CBM_STORE_ERR;
+    }
+    w->vecs = (int8_t *)malloc((size_t)w->count * VS_VEC_DIM);
+    if (!w->vecs) {
+        store_set_error(s, "vector_search: out of memory");
+        return CBM_STORE_ERR;
+    }
+    char sql[VS_SQL_BUF];
+    int pos = snprintf(sql, sizeof(sql),
+                       "SELECT token, vector, idf FROM token_vectors"
+                       " WHERE project = ?1 AND token IN (");
+    for (int i = 0; i < w->count; i++) {
+        pos += snprintf(sql + pos, sizeof(sql) - (size_t)pos, "%s?%d", i ? "," : "", i + ST_COL_2);
+    }
+    snprintf(sql + pos, sizeof(sql) - (size_t)pos, ");");
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(s->db, sql, SQLITE_AUTO_LEN, &stmt, NULL) != SQLITE_OK) {
+        store_set_error_sqlite(s, "vector_search");
+        return CBM_STORE_ERR;
+    }
+    sqlite3_bind_text(stmt, SKIP_ONE, project, SQLITE_AUTO_LEN, SQLITE_STATIC);
+    for (int i = 0; i < w->count; i++) {
+        sqlite3_bind_text(stmt, i + ST_COL_2, w->text[i], SQLITE_AUTO_LEN, SQLITE_STATIC);
+    }
+    int rc;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        const char *token = (const char *)sqlite3_column_text(stmt, 0);
+        const void *vec = sqlite3_column_blob(stmt, SKIP_ONE);
+        if (!token || !vec || sqlite3_column_bytes(stmt, SKIP_ONE) != VS_VEC_DIM) {
+            continue;
+        }
+        for (int i = 0; i < w->count; i++) {
+            if (strcmp(w->text[i], token) == 0) {
+                double idf = sqlite3_column_double(stmt, ST_COL_2);
+                w->idf[i] = idf > 0.0 ? (float)idf : CBM_STORE_UNIT_POS_F;
+                memcpy(w->vecs + ((size_t)i * VS_VEC_DIM), vec, VS_VEC_DIM);
+                break;
+            }
+        }
+    }
+    if (rc != SQLITE_DONE) {
+        store_set_error_sqlite(s, "vector_search");
+    }
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_DONE ? CBM_STORE_OK : CBM_STORE_ERR;
 }
 
 /* Clamp one float into the int8 representable range. */
@@ -8931,187 +9047,446 @@ static bool vs_normalize_and_quantize(const float *src, int8_t *dst) {
     return true;
 }
 
-/* Build int8 query vectors for each keyword.  Returns the number of
- * successfully built vectors (may be less than keyword_count when some
- * keywords produce zero-magnitude vectors). */
-static int vs_build_keyword_vectors(cbm_store_t *s, const char *project, const char **keywords,
-                                    int keyword_count, int8_t (*kw_vecs)[VS_VEC_DIM]) {
-    int actual_kw = 0;
-    for (int k = 0; k < keyword_count && actual_kw < VS_MAX_KW; k++) {
-        if (!keywords[k] || !keywords[k][0]) {
+/* A keyword's query vector. Its stopwords are left out while another known
+ * word of it remains: "the lock" means lock, "for" alone keeps its word. False
+ * when the index knows none of its words. */
+static bool vs_keyword_vector(const vs_words_t *w, const vs_keyword_t *kw, int8_t *dst) {
+    for (int with_stopwords = 0; with_stopwords < ST_COL_2; with_stopwords++) {
+        float sum[VS_VEC_DIM] = {0};
+        bool known = false;
+        for (int t = 0; t < kw->count; t++) {
+            int at = kw->word[t];
+            if (w->idf[at] == 0.0F || (w->stop[at] && !with_stopwords)) {
+                continue;
+            }
+            const int8_t *vec = w->vecs + ((size_t)at * VS_VEC_DIM);
+            for (int d = 0; d < VS_VEC_DIM; d++) {
+                sum[d] += (float)vec[d] * w->idf[at];
+            }
+            known = true;
+        }
+        if (known) {
+            return vs_normalize_and_quantize(sum, dst);
+        }
+    }
+    return false;
+}
+
+static double vs_norm(const int8_t *vec) {
+    int32_t sum = 0;
+    for (int d = 0; d < VS_VEC_DIM; d++) {
+        sum += (int32_t)vec[d] * (int32_t)vec[d];
+    }
+    return sqrt((double)sum);
+}
+
+/* One ranked candidate. `place` is its position in qualified-name order: node
+ * ids follow the order an index run wrote them, which two runs of the same
+ * tree do not share, so equal scores are never ordered by id. */
+struct vs_cand_t {
+    int64_t id;
+    double score;
+    int word_rank; /* 1-based place in the word ranking, INT_MAX when absent */
+    int place;     /* INT_MAX for a word hit without a vector */
+};
+
+/* Highest score first; among equals a word hit first, then by name. */
+static bool vs_cand_before(const vs_cand_t &a, const vs_cand_t &b) {
+    if (a.score != b.score) {
+        return a.score > b.score;
+    }
+    if (a.word_rank != b.word_rank) {
+        return a.word_rank < b.word_rank;
+    }
+    return a.place < b.place;
+}
+
+struct vs_cands_t {
+    vs_cand_t *items;
+    int count;
+    int cap;
+};
+
+static bool vs_push(vs_cands_t *c, const vs_cand_t &cand) {
+    if (c->count == c->cap) {
+        int cap = c->cap ? c->cap * ST_COL_2 : CBM_SZ_1K;
+        vs_cand_t *grown = (vs_cand_t *)realloc(c->items, (size_t)cap * sizeof(vs_cand_t));
+        if (!grown) {
+            return false;
+        }
+        c->items = grown;
+        c->cap = cap;
+    }
+    c->items[c->count++] = cand;
+    return true;
+}
+
+/* Every callable/type vector of the project, best minimum cosine first. */
+static int vs_vector_ranking(cbm_store_t *s, const char *project,
+                             const int8_t (*kw_vecs)[VS_VEC_DIM], int kw_count, vs_cands_t *out) {
+    double kw_norms[VS_MAX_KW];
+    for (int k = 0; k < kw_count; k++) {
+        kw_norms[k] = vs_norm(kw_vecs[k]);
+    }
+    /* UNIQUE(project, qualified_name) drives, so the rows arrive in name order
+     * without a sort. */
+    const char *sql = "SELECT v.node_id, v.vector FROM nodes n"
+                      " CROSS JOIN node_vectors v ON v.node_id = n.id"
+                      " WHERE n.project = ?1"
+                      " AND n.label IN (" CBM_SQL_CALLABLE_OR_TYPE_LABELS ")"
+                      " ORDER BY n.qualified_name;";
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(s->db, sql, SQLITE_AUTO_LEN, &stmt, NULL) != SQLITE_OK) {
+        store_set_error_sqlite(s, "vector_search");
+        return CBM_STORE_ERR;
+    }
+    sqlite3_bind_text(stmt, SKIP_ONE, project, SQLITE_AUTO_LEN, SQLITE_STATIC);
+    int rc;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        const int8_t *vec = (const int8_t *)sqlite3_column_blob(stmt, SKIP_ONE);
+        if (!vec || sqlite3_column_bytes(stmt, SKIP_ONE) != VS_VEC_DIM) {
             continue;
         }
-        float kw_f[VS_VEC_DIM];
-        memset(kw_f, 0, sizeof(kw_f));
-        if (!vs_load_enriched_vector(s, project, keywords[k], kw_f)) {
-            vs_fill_sparse_random(keywords[k], kw_f);
+        double norm = vs_norm(vec);
+        double lowest = CBM_STORE_UNIT_POS_D;
+        for (int k = 0; k < kw_count; k++) {
+            int32_t dot = 0;
+            for (int d = 0; d < VS_VEC_DIM; d++) {
+                dot += (int32_t)kw_vecs[k][d] * (int32_t)vec[d];
+            }
+            double denom = kw_norms[k] * norm;
+            double cosine = denom > CBM_STORE_DENOM_EPS_D ? (double)dot / denom : 0.0;
+            lowest = cosine < lowest ? cosine : lowest;
         }
-        if (vs_normalize_and_quantize(kw_f, kw_vecs[actual_kw])) {
-            actual_kw++;
-        }
-    }
-    return actual_kw;
-}
-
-/* Compute the per-keyword min cosine score between a node's int8 vector and
- * each of the query vectors.  Returns 0.0 if the node vector is unavailable
- * or mis-sized. */
-static double vs_min_cosine_score(const int8_t *node_vec, int node_vec_len,
-                                  const int8_t (*kw_vecs)[VS_VEC_DIM], int actual_kw) {
-    if (!node_vec || node_vec_len != VS_VEC_DIM) {
-        return 0.0;
-    }
-    double min_score = CBM_STORE_UNIT_POS_D;
-    for (int k = 0; k < actual_kw; k++) {
-        int32_t dot = 0;
-        int32_t ma = 0;
-        int32_t mb = 0;
-        for (int d = 0; d < VS_VEC_DIM; d++) {
-            dot += (int32_t)kw_vecs[k][d] * (int32_t)node_vec[d];
-            ma += (int32_t)kw_vecs[k][d] * (int32_t)kw_vecs[k][d];
-            mb += (int32_t)node_vec[d] * (int32_t)node_vec[d];
-        }
-        double denom = sqrt((double)ma) * sqrt((double)mb);
-        double cos_k = denom > CBM_STORE_DENOM_EPS_D ? (double)dot / denom : 0.0;
-        if (cos_k < min_score) {
-            min_score = cos_k;
-        }
-    }
-    return min_score;
-}
-
-/* Append one candidate row read from the scan statement into the result
- * vector.  Grows the results array geometrically on demand.  Returns the
- * (possibly grown) results pointer, or NULL on allocation failure. */
-static cbm_vector_result_t *vs_append_result(cbm_vector_result_t *results, int *count, int *cap,
-                                             sqlite3_stmt *stmt,
-                                             const int8_t (*kw_vecs)[VS_VEC_DIM], int actual_kw) {
-    if (*count >= *cap) {
-        int nc = *cap < CBM_SZ_16 ? CBM_SZ_16 : *cap * ST_COL_2;
-        cbm_vector_result_t *grown =
-            (cbm_vector_result_t *)realloc(results, (size_t)nc * sizeof(cbm_vector_result_t));
-        if (!grown) {
-            return NULL;
-        }
-        results = grown;
-        *cap = nc;
-    }
-    int idx = (*count)++;
-    results[idx].node_id = sqlite3_column_int64(stmt, 0);
-    const char *name = (const char *)sqlite3_column_text(stmt, SKIP_ONE);
-    const char *qn = (const char *)sqlite3_column_text(stmt, ST_COL_2);
-    const char *fp = (const char *)sqlite3_column_text(stmt, ST_COL_3);
-    const char *label = (const char *)sqlite3_column_text(stmt, ST_COL_4);
-    results[idx].name = name ? strdup(name) : strdup("");
-    results[idx].qualified_name = qn ? strdup(qn) : strdup("");
-    results[idx].file_path = fp ? strdup(fp) : strdup("");
-    results[idx].label = label ? strdup(label) : strdup("");
-    const int8_t *node_vec = (const int8_t *)sqlite3_column_blob(stmt, ST_COL_6);
-    int node_vec_len = sqlite3_column_bytes(stmt, ST_COL_6);
-    results[idx].score = vs_min_cosine_score(node_vec, node_vec_len, kw_vecs, actual_kw);
-    return results;
-}
-
-int cbm_store_vector_search(cbm_store_t *s, const char *project, const char **keywords,
-                            int keyword_count, int limit, cbm_vector_result_t **out,
-                            int *out_count) {
-    *out = NULL;
-    *out_count = 0;
-    if (!s || !project || !keywords || keyword_count <= 0) {
-        return CBM_STORE_ERR;
-    }
-
-    int8_t kw_vecs[VS_MAX_KW][VS_VEC_DIM];
-    int actual_kw = vs_build_keyword_vectors(s, project, keywords, keyword_count, kw_vecs);
-    if (actual_kw == 0) {
-        return CBM_STORE_OK;
-    }
-
-    /* Scan all node vectors, compute per-keyword cosine, take min.
-     * We use the FIRST keyword as the SQL sort (for top-K pre-filter),
-     * then re-score with min across all keywords in the append helper. */
-    const char *sql = "SELECT n.id, n.name, n.qualified_name, n.file_path, n.label,"
-                      "       cbm_cosine_i8(v.vector, ?1) as score, v.vector"
-                      " FROM node_vectors v"
-                      " INNER JOIN nodes n ON n.id = v.node_id"
-                      " WHERE v.project = ?2"
-                      " AND n.label IN (" CBM_SQL_CALLABLE_OR_TYPE_LABELS ")"
-                      " ORDER BY score DESC"
-                      " LIMIT ?3";
-
-    sqlite3_stmt *stmt = NULL;
-    int prep_rc = sqlite3_prepare_v2(s->db, sql, SQLITE_AUTO_LEN, &stmt, NULL);
-    if (prep_rc != SQLITE_OK) {
-        (void)fprintf(stderr, "vector_search: %s\n", sqlite3_errmsg(s->db));
-        return CBM_STORE_ERR;
-    }
-
-    /* Use first keyword for SQL pre-filter, fetch more candidates for re-ranking */
-    int fetch_limit = (limit > 0 ? limit : CBM_SZ_16) * ST_COL_5;
-    sqlite3_bind_blob(stmt, SKIP_ONE, kw_vecs[0], VS_VEC_DIM, SQLITE_STATIC);
-    sqlite3_bind_text(stmt, ST_COL_2, project, SQLITE_AUTO_LEN, SQLITE_STATIC);
-    sqlite3_bind_int(stmt, ST_COL_3, fetch_limit);
-
-    {
-        char kw_buf[VS_STR_BUF];
-        char fl_buf[VS_STR_BUF];
-        snprintf(kw_buf, sizeof(kw_buf), "%d", actual_kw);
-        snprintf(fl_buf, sizeof(fl_buf), "%d", fetch_limit);
-        cbm_log_info("vector_search.exec", "kw_count", kw_buf, "fetch_limit", fl_buf, "project",
-                     project);
-    }
-
-    cbm_vector_result_t *results = NULL;
-    int count = 0;
-    int cap = 0;
-    int step_rc = 0;
-    while ((step_rc = sqlite3_step(stmt)) == SQLITE_ROW) {
-        cbm_vector_result_t *grown =
-            vs_append_result(results, &count, &cap, stmt, kw_vecs, actual_kw);
-        if (!grown) {
+        if (!vs_push(out, {sqlite3_column_int64(stmt, 0), lowest, INT_MAX, out->count})) {
+            rc = SQLITE_NOMEM;
             break;
         }
-        results = grown;
     }
-
-    if (step_rc != SQLITE_DONE) {
-        char rc_buf[VS_STR_BUF];
-        snprintf(rc_buf, sizeof(rc_buf), "%d", step_rc);
-        cbm_log_warn("vector_search.step_error", "rc", rc_buf, "msg", sqlite3_errmsg(s->db));
-    }
-    {
-        char cnt_buf[VS_STR_BUF];
-        snprintf(cnt_buf, sizeof(cnt_buf), "%d", count);
-        cbm_log_info("vector_search.done", "candidates", cnt_buf);
+    if (rc == SQLITE_NOMEM) {
+        store_set_error(s, "vector_search: out of memory");
+    } else if (rc != SQLITE_DONE) {
+        store_set_error_sqlite(s, "vector_search");
     }
     sqlite3_finalize(stmt);
+    std::sort(out->items, out->items + out->count, vs_cand_before);
+    return rc == SQLITE_DONE ? CBM_STORE_OK : CBM_STORE_ERR;
+}
 
-    /* Re-sort by min-score (SQL sorted by first keyword only) */
-    for (int i = 0; i < count - SKIP_ONE; i++) {
-        for (int j = i + SKIP_ONE; j < count; j++) {
-            if (results[j].score > results[i].score) {
-                cbm_vector_result_t tmp = results[i];
-                results[i] = results[j];
-                results[j] = tmp;
+struct vs_lex_words_t {
+    char word[VS_LEX_WORDS][VS_LEX_WORD_MAX];
+    int count;
+};
+
+static void vs_lex_add(vs_lex_words_t *w, const char *word) {
+    for (int i = 0; i < w->count; i++) {
+        if (strcmp(w->word[i], word) == 0) {
+            return;
+        }
+    }
+    if (w->count < VS_LEX_WORDS) {
+        snprintf(w->word[w->count++], VS_LEX_WORD_MAX, "%s", word);
+    }
+}
+
+/* A keyword's words for the word ranking: its identifier runs, lowercased so
+ * that no FTS5 operator can be spelled. `_` stays inside a run: FTS5 splits a
+ * bareword itself, so url_for asks for the phrase "url for". Bytes above ASCII
+ * are bareword characters too. Stopwords go while another word remains. */
+static void vs_lex_words(const char *keyword, vs_lex_words_t *out) {
+    vs_lex_words_t runs;
+    runs.count = 0;
+    bool any_content = false;
+    for (const char *p = keyword; *p;) {
+        char run[VS_LEX_WORD_MAX];
+        size_t len = 0;
+        bool word = false;
+        for (; *p; p++) {
+            unsigned char c = (unsigned char)*p;
+            bool alnum = isalnum(c) || c >= 0x80;
+            if (!alnum && c != '_') {
+                break;
+            }
+            word = word || alnum;
+            if (len < sizeof(run)) {
+                run[len] = (char)(c < 0x80 ? tolower(c) : c);
+            }
+            len++;
+        }
+        if (word && len < sizeof(run)) {
+            run[len] = '\0';
+            vs_lex_add(&runs, run);
+            any_content = any_content || !vs_is_stopword(run);
+        }
+        if (*p) {
+            p++;
+        }
+    }
+    for (int i = 0; i < runs.count; i++) {
+        if (!any_content || !vs_is_stopword(runs.word[i])) {
+            vs_lex_add(out, runs.word[i]);
+        }
+    }
+}
+
+/* Callables/types that MATCH any of the words, best BM25 first, equal ranks by
+ * name: id and word_rank go to `out`, which holds 2 x `limit`. With `tests_last`
+ * code and tests are ranked apart, `limit` of each: they never compete in the
+ * answer, and django's tests alone would fill the places for select_related and
+ * leave QuerySet.select_related out. */
+static int vs_word_ranking(cbm_store_t *s, const char *project, const vs_lex_words_t *words,
+                           int limit, bool tests_last, vs_cand_t *out, int *out_count) {
+    *out_count = 0;
+    char match[VS_LEX_MATCH_BUF];
+    size_t pos = 0;
+    for (int i = 0; i < words->count && pos + VS_LEX_WORD_MAX + VS_NUM_BUF < sizeof(match); i++) {
+        pos += (size_t)snprintf(match + pos, sizeof(match) - pos, "%s%s", i ? " OR " : "",
+                                words->word[i]);
+    }
+    if (pos == 0) {
+        return CBM_STORE_OK;
+    }
+    const char *sql = "SELECT n.id, n.file_path, n.properties FROM"
+                      " (SELECT rowid, bm25(nodes_fts, 1.0, 1.0, 1.0, 1.0, 0.3) AS base_rank"
+                      "  FROM nodes_fts WHERE nodes_fts MATCH ?1 ORDER BY base_rank LIMIT ?3) f"
+                      " JOIN nodes n ON n.id = f.rowid"
+                      " WHERE n.project = ?2"
+                      " AND n.label IN (" CBM_SQL_CALLABLE_OR_TYPE_LABELS ")"
+                      " ORDER BY f.base_rank, n.qualified_name;";
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(s->db, sql, SQLITE_AUTO_LEN, &stmt, NULL) != SQLITE_OK) {
+        store_set_error_sqlite(s, "vector_search words");
+        return CBM_STORE_ERR;
+    }
+    sqlite3_bind_text(stmt, SKIP_ONE, match, SQLITE_AUTO_LEN, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, ST_COL_2, project, SQLITE_AUTO_LEN, SQLITE_STATIC);
+    sqlite3_bind_int(stmt, ST_COL_3, VS_LEX_INNER);
+    int ranked[ST_COL_2] = {0, 0}; /* code, tests */
+    int rc = SQLITE_DONE;
+    while (ranked[0] < limit && (rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        bool test =
+            tests_last && cbm_store_is_test_code((const char *)sqlite3_column_text(stmt, SKIP_ONE),
+                                                 (const char *)sqlite3_column_text(stmt, ST_COL_2));
+        if (ranked[test] < limit) {
+            out[(*out_count)++] = {sqlite3_column_int64(stmt, 0), 0.0, ++ranked[test], INT_MAX};
+        }
+    }
+    if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
+        store_set_error_sqlite(s, "vector_search words");
+    }
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_DONE || rc == SQLITE_ROW ? CBM_STORE_OK : CBM_STORE_ERR;
+}
+
+/* Replace the scores by the fused ones. Without a word hit the vector ranking
+ * stands with its cosines. */
+static bool vs_fuse(vs_cands_t *cands, vs_cand_t *hits, int hit_count) {
+    if (hit_count == 0) {
+        return true;
+    }
+    auto by_id = [](const vs_cand_t &a, const vs_cand_t &b) { return a.id < b.id; };
+    std::sort(hits, hits + hit_count, by_id);
+    for (int i = 0; i < cands->count; i++) {
+        vs_cand_t *c = &cands->items[i];
+        c->score = 1.0 / (VS_RRF_K + i + SKIP_ONE);
+        vs_cand_t *hit = std::lower_bound(hits, hits + hit_count, *c, by_id);
+        if (hit < hits + hit_count && hit->id == c->id) {
+            c->word_rank = hit->word_rank;
+            c->score += 1.0 / (VS_RRF_K + hit->word_rank);
+            hit->place = 0; /* taken */
+        }
+    }
+    for (int j = 0; j < hit_count; j++) {
+        if (hits[j].place != 0) {
+            hits[j].score = 1.0 / (VS_RRF_K + hits[j].word_rank);
+            if (!vs_push(cands, hits[j])) {
+                return false;
             }
         }
     }
+    std::sort(cands->items, cands->items + cands->count, vs_cand_before);
+    return true;
+}
 
-    /* Trim to requested limit */
-    int final_limit = limit > 0 ? limit : CBM_SZ_16;
-    if (count > final_limit) {
-        for (int i = final_limit; i < count; i++) {
-            free(results[i].name);
-            free(results[i].qualified_name);
-            free(results[i].file_path);
-            free(results[i].label);
+static void vs_result_free(cbm_vector_result_t *r) {
+    free(r->name);
+    free(r->qualified_name);
+    free(r->file_path);
+    free(r->label);
+}
+
+/* The first `limit` candidates as result rows. With `tests_last` the code
+ * comes first and then the tests, each in rank order; rows are read only until
+ * `limit` of code are found. */
+static int vs_materialize(cbm_store_t *s, const vs_cands_t *cands, int limit, bool tests_last,
+                          cbm_vector_result_t **out, int *out_count) {
+    int want = limit < cands->count ? limit : cands->count;
+    if (want == 0) {
+        return CBM_STORE_OK;
+    }
+    cbm_vector_result_t *rows = (cbm_vector_result_t *)calloc((size_t)want, sizeof(*rows));
+    cbm_vector_result_t *tests = (cbm_vector_result_t *)calloc((size_t)want, sizeof(*tests));
+    sqlite3_stmt *stmt = NULL;
+    int rc = rows && tests ? CBM_STORE_OK : CBM_STORE_ERR;
+    if (rc != CBM_STORE_OK) {
+        store_set_error(s, "vector_search: out of memory");
+    } else if (sqlite3_prepare_v2(s->db,
+                                  "SELECT name, qualified_name, file_path, label, properties"
+                                  " FROM nodes WHERE id = ?1;",
+                                  SQLITE_AUTO_LEN, &stmt, NULL) != SQLITE_OK) {
+        store_set_error_sqlite(s, "vector_search");
+        rc = CBM_STORE_ERR;
+    }
+    int nrows = 0;
+    int ntests = 0;
+    for (int i = 0; rc == CBM_STORE_OK && i < cands->count && nrows < want; i++) {
+        sqlite3_reset(stmt);
+        sqlite3_bind_int64(stmt, SKIP_ONE, cands->items[i].id);
+        if (sqlite3_step(stmt) != SQLITE_ROW) {
+            store_set_error_sqlite(s, "vector_search");
+            rc = CBM_STORE_ERR;
+            break;
         }
-        count = final_limit;
+        const char *col[ST_COL_5];
+        for (int c = 0; c < ST_COL_5; c++) {
+            const char *text = (const char *)sqlite3_column_text(stmt, c);
+            col[c] = text ? text : "";
+        }
+        bool test = tests_last && cbm_store_is_test_code(col[ST_COL_2], col[ST_COL_4]);
+        if (test && ntests == want) {
+            continue;
+        }
+        cbm_vector_result_t *row = test ? &tests[ntests++] : &rows[nrows++];
+        row->node_id = cands->items[i].id;
+        row->score = cands->items[i].score;
+        row->name = heap_strdup(col[0]);
+        row->qualified_name = heap_strdup(col[SKIP_ONE]);
+        row->file_path = heap_strdup(col[ST_COL_2]);
+        row->label = heap_strdup(col[ST_COL_3]);
+        if (!row->name || !row->qualified_name || !row->file_path || !row->label) {
+            store_set_error(s, "vector_search: out of memory");
+            rc = CBM_STORE_ERR;
+        }
+    }
+    sqlite3_finalize(stmt);
+    for (int t = 0; t < ntests; t++) {
+        if (rc == CBM_STORE_OK && nrows < want) {
+            rows[nrows++] = tests[t];
+        } else {
+            vs_result_free(&tests[t]);
+        }
+    }
+    free(tests);
+    if (rc != CBM_STORE_OK) {
+        cbm_store_free_vector_results(rows, nrows);
+        return rc;
+    }
+    *out = rows;
+    *out_count = nrows;
+    return CBM_STORE_OK;
+}
+
+/* A query that names tests wants them ranked among the code. */
+static bool vs_asks_for_tests(const vs_words_t *w) {
+    static const char *const words[] = {"test", "tests", "testing", "unittest", "spec", "specs"};
+    for (int i = 0; i < w->count; i++) {
+        for (const char *word : words) {
+            if (strcmp(w->text[i], word) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+int cbm_store_vector_search(cbm_store_t *s, const char *project, const char **keywords,
+                            int keyword_count, int limit, cbm_vector_result_t **out, int *out_count,
+                            uint32_t *out_unmatched) {
+    *out = NULL;
+    *out_count = 0;
+    *out_unmatched = 0;
+    if (!s || !project || !keywords || keyword_count <= 0) {
+        return CBM_STORE_ERR;
+    }
+    int rc = vs_probe_table(s, "node_vectors");
+    if (rc != CBM_STORE_OK) {
+        return rc;
+    }
+    int fts = vs_probe_table(s, "nodes_fts");
+    if (fts == CBM_STORE_ERR) {
+        return fts;
+    }
+    if (keyword_count > VS_MAX_KW) {
+        keyword_count = VS_MAX_KW;
     }
 
-    *out = results;
-    *out_count = count;
-    return CBM_STORE_OK;
+    vs_words_t words;
+    words.count = 0;
+    words.vecs = NULL;
+    vs_keyword_t split[VS_MAX_KW];
+    vs_lex_words_t lex;
+    lex.count = 0;
+    for (int k = 0; k < keyword_count; k++) {
+        const char *keyword = keywords[k] ? keywords[k] : "";
+        vs_split_keyword(keyword, &words, &split[k]);
+        vs_lex_words(keyword, &lex);
+    }
+    rc = vs_load_words(s, project, &words);
+
+    bool tests_last = !vs_asks_for_tests(&words);
+    vs_cand_t hits[VS_LEX_WINDOW * ST_COL_2];
+    int hit_count = 0;
+    if (rc == CBM_STORE_OK && fts == CBM_STORE_OK) {
+        rc = vs_word_ranking(s, project, &lex, VS_LEX_WINDOW, tests_last, hits, &hit_count);
+    }
+    int8_t kw_vecs[VS_MAX_KW][VS_VEC_DIM];
+    int kw_count = 0;
+    for (int k = 0; rc == CBM_STORE_OK && k < keyword_count; k++) {
+        if (vs_keyword_vector(&words, &split[k], kw_vecs[kw_count])) {
+            kw_count++;
+            continue;
+        }
+        /* Unknown to the vectors: absent, or in nearly every symbol (their
+         * vocabulary drops such words). Only the word index can tell. */
+        vs_lex_words_t own;
+        own.count = 0;
+        vs_lex_words(keywords[k] ? keywords[k] : "", &own);
+        vs_cand_t probe[ST_COL_2];
+        int found = 0;
+        if (hit_count > 0) {
+            rc = vs_word_ranking(s, project, &own, SKIP_ONE, false, probe, &found);
+        }
+        if (found == 0) {
+            *out_unmatched |= (uint32_t)1 << k;
+        }
+    }
+
+    vs_cands_t cands = {NULL, 0, 0};
+    if (rc == CBM_STORE_OK && kw_count > 0) {
+        rc = vs_vector_ranking(s, project, kw_vecs, kw_count, &cands);
+    }
+    if (rc == CBM_STORE_OK && !vs_fuse(&cands, hits, hit_count)) {
+        store_set_error(s, "vector_search: out of memory");
+        rc = CBM_STORE_ERR;
+    }
+    if (rc == CBM_STORE_OK) {
+        rc = vs_materialize(s, &cands, limit > 0 ? limit : CBM_SZ_16, tests_last, out, out_count);
+    }
+    char kw_buf[VS_NUM_BUF];
+    char hit_buf[VS_NUM_BUF];
+    char cand_buf[VS_NUM_BUF];
+    snprintf(kw_buf, sizeof(kw_buf), "%d", kw_count);
+    snprintf(hit_buf, sizeof(hit_buf), "%d", hit_count);
+    snprintf(cand_buf, sizeof(cand_buf), "%d", cands.count);
+    if (rc == CBM_STORE_OK) {
+        cbm_log_info("vector_search.done", "kw_count", kw_buf, "word_hits", hit_buf, "candidates",
+                     cand_buf);
+    } else {
+        cbm_log_warn("vector_search.error", "msg", cbm_store_error(s));
+    }
+    free(cands.items);
+    vs_words_free(&words);
+    return rc;
 }
 
 /* ── Session brief inputs ────────────────────────────────────────

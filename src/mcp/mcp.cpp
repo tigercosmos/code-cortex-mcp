@@ -136,6 +136,7 @@ void cbm_mcp_test_set_trace_hash_limits(size_t per_file_bytes, size_t per_reques
 #endif
 #include <yyjson/yyjson.h>
 #include <limits.h>
+#include <math.h>
 #include <stdint.h> // int64_t
 #include <stdio.h>
 #include <stdlib.h>
@@ -491,9 +492,11 @@ static const tool_def_t TOOLS[] = {
      "small.\"},\"semantic_query\":{"
      "\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"MUST be an ARRAY of "
      "keyword strings (e.g. [\\\"send\\\",\\\"pubsub\\\",\\\"publish\\\"]) — NOT a single string. "
-     "Each keyword is scored independently via per-keyword min-cosine; results reflect functions "
-     "that score well on ALL keywords. Requires moderate/full index mode. Results appear in the "
-     "'semantic_results' field (separate from 'results').\"},\"limit\":{\"type\":"
+     "Identifiers and phrases are split into the index's words. Ranked by meaning (min-cosine, so "
+     "ALL keywords count) fused with name and docstring words; code first, then tests, unless a "
+     "keyword asks for tests. Requires moderate/full index mode. Results appear in "
+     "'semantic_results'; 'semantic_hint' names keywords the index does not "
+     "know.\"},\"limit\":{\"type\":"
      "\"integer\",\"description\":\"Max results per call. Default 200. Response carries "
      "'total' (full match count) and 'has_more' (true if truncated) so callers can "
      "detect the limit and paginate.\"},\"offset\":{\"type\":\"integer\",\"default\":0,"
@@ -3757,59 +3760,88 @@ static void emit_semantic_results(yyjson_mut_doc *doc, yyjson_mut_val *root,
         yyjson_mut_obj_add_strcpy(doc, vitem, "qualified_name", vresults[v].qualified_name);
         yyjson_mut_obj_add_strcpy(doc, vitem, "label", vresults[v].label);
         yyjson_mut_obj_add_strcpy(doc, vitem, "file_path", vresults[v].file_path);
-        yyjson_mut_obj_add_real(doc, vitem, "score", vresults[v].score);
+        yyjson_mut_obj_add_real(doc, vitem, "score", round(vresults[v].score * 1e5) / 1e5);
         yyjson_mut_arr_add_val(sem_results, vitem);
     }
     yyjson_mut_obj_add_val(doc, root, "semantic_results", sem_results);
 }
 
-/* Append the semantic_query vector-search results onto the doc.  Returns
- * true if semantic_query was provided as a non-array (type error — caller
- * should surface to the user). */
-/* Run the semantic query and HAND BACK its results rather than emitting them, so
- * the caller can decide whether the structural search should run at all. Sets
- * *out_present when semantic_query was supplied (even if it matched nothing) —
- * that is what distinguishes "semantic-only request" from "no semantic query".
- * Returns true on a TYPE error (semantic_query present but not an array), which
- * the caller surfaces to the user.
- *
- * Ownership: on success *out_results must be released with
- * cbm_store_free_vector_results. */
-static bool run_semantic_query_core(const char *args, cbm_store_t *store, const char *project,
-                                    int limit, cbm_vector_result_t **out_results, int *out_count,
-                                    bool *out_present) {
-    enum { MAX_KW_SEARCH = 32 };
-    *out_results = NULL;
-    *out_count = 0;
-    if (out_present) {
-        *out_present = false;
+/* What a semantic_query call found, held until the answer is written: whether
+ * the structural search runs at all depends on it. */
+struct semantic_answer_t {
+    bool present;    /* semantic_query was given and not empty */
+    bool type_error; /* it was not an array */
+    bool failed;     /* the store could not answer (cbm_store_error) */
+    cbm_vector_result_t *results;
+    int count;
+    char hint[CBM_SZ_1K]; /* "" when every keyword took part and rows came back */
+};
+
+/* `"a", "b"` for the keywords whose bit is set, cut with "..." when the list
+ * outgrows `size`. A keyword comes from outside, so control characters and
+ * quotes are replaced and the hint stays one line. */
+static void semantic_name_keywords(const char *const *keywords, int count, uint32_t mask, char *buf,
+                                   size_t size) {
+    size_t used = 0;
+    buf[0] = '\0';
+    for (int k = 0; k < count; k++) {
+        if (!(mask & ((uint32_t)1 << k))) {
+            continue;
+        }
+        const char *sep = used ? ", " : "";
+        if (used + strlen(sep) + strlen(keywords[k]) + sizeof("\"\", ...") > size) {
+            snprintf(buf + used, size - used, "%s...", sep);
+            return;
+        }
+        used += (size_t)snprintf(buf + used, size - used, "%s\"", sep);
+        for (const char *c = keywords[k]; *c; c++) {
+            buf[used++] = (unsigned char)*c < 0x20 || *c == 0x7f ? '?' : (*c == '"' ? '\'' : *c);
+        }
+        used += (size_t)snprintf(buf + used, size - used, "\"");
     }
+}
+
+/* Run the semantic query of `args`. ans->results must be released with
+ * cbm_store_free_vector_results. */
+static void run_semantic_query_core(const char *args, cbm_store_t *store, const char *project,
+                                    int limit, semantic_answer_t *ans) {
+    enum { MAX_KW_SEARCH = 32 };
+    memset(ans, 0, sizeof(*ans));
     yyjson_doc *args_doc = yyjson_read(args, strlen(args), 0);
     yyjson_val *args_root = args_doc ? yyjson_doc_get_root(args_doc) : NULL;
     yyjson_val *sq_val = args_root ? yyjson_obj_get(args_root, "semantic_query") : NULL;
-    bool type_error = false;
     if (sq_val && !yyjson_is_arr(sq_val)) {
-        type_error = true;
+        ans->type_error = true;
     } else if (sq_val && yyjson_arr_size(sq_val) > 0) {
-        if (out_present) {
-            *out_present = true;
-        }
+        ans->present = true;
         const char *keywords[MAX_KW_SEARCH];
         int ki = extract_semantic_keywords(sq_val, keywords, MAX_KW_SEARCH);
-        cbm_vector_result_t *vresults = NULL;
-        int vcount = 0;
-        int sem_limit = limit > 0 ? limit : CBM_SZ_16;
-        if (cbm_store_vector_search(store, project, keywords, ki, sem_limit, &vresults, &vcount) ==
-                CBM_STORE_OK &&
-            vcount > 0) {
-            *out_results = vresults;
-            *out_count = vcount;
+        uint32_t unmatched = 0;
+        int rc = ki > 0 ? cbm_store_vector_search(store, project, keywords, ki,
+                                                  limit > 0 ? limit : CBM_SZ_16, &ans->results,
+                                                  &ans->count, &unmatched)
+                        : CBM_STORE_OK;
+        char named[CBM_SZ_512];
+        semantic_name_keywords(keywords, ki, unmatched, named, sizeof(named));
+        if (rc == CBM_STORE_NOT_FOUND) {
+            snprintf(ans->hint, sizeof(ans->hint),
+                     "No semantic matches: this index has no vectors. Index with mode "
+                     "\"moderate\" or \"full\", or use query=... for full-text search.");
+        } else if (rc != CBM_STORE_OK) {
+            ans->failed = true;
+        } else if (ans->count == 0) {
+            snprintf(ans->hint, sizeof(ans->hint),
+                     "No semantic matches: no name, path or docstring in this index has a word "
+                     "of %s.",
+                     named[0] ? named : "semantic_query");
+        } else if (named[0]) {
+            snprintf(ans->hint, sizeof(ans->hint),
+                     "semantic_query ignored keywords found in no name, path or docstring of "
+                     "this index: %s.",
+                     named);
         }
     }
-    if (args_doc) {
-        yyjson_doc_free(args_doc);
-    }
-    return type_error;
+    yyjson_doc_free(args_doc);
 }
 
 static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
@@ -3879,12 +3911,14 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
                                   relationship || exclude_entry_points ||
                                   min_degree != CBM_NOT_FOUND || max_degree != CBM_NOT_FOUND;
 
-    cbm_vector_result_t *vresults = NULL;
-    int vcount = 0;
-    bool sq_present = false;
-    bool sq_type_error =
-        run_semantic_query_core(args, store, project, limit, &vresults, &vcount, &sq_present);
-    if (sq_type_error) {
+    semantic_answer_t semantic;
+    run_semantic_query_core(args, store, project, limit, &semantic);
+    if (semantic.type_error || semantic.failed) {
+        char failure[CBM_SZ_1K];
+        snprintf(failure, sizeof(failure),
+                 "semantic_query failed: the vector or word index could not be read (%s). "
+                 "Re-index the project if this persists.",
+                 cbm_store_error(store));
         free(project);
         free(label);
         free(name_pattern);
@@ -3892,13 +3926,14 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
         free(file_pattern);
         free(relationship);
         return cbm_mcp_text_result(
-            "semantic_query must be an array of keyword strings, e.g. "
-            "[\"send\",\"pubsub\",\"publish\"] — not a single string. Split your query "
-            "into individual keywords; each is scored independently via per-keyword "
-            "min-cosine.",
+            semantic.failed ? failure
+                            : "semantic_query must be an array of keyword strings, e.g. "
+                              "[\"send\",\"pubsub\",\"publish\"] — not a single string. Split "
+                              "your query into individual keywords; each is scored independently "
+                              "via per-keyword min-cosine.",
             true);
     }
-    bool semantic_only = sq_present && !has_structural_filters;
+    bool semantic_only = semantic.present && !has_structural_filters;
 
     cbm_search_params_t params = {
         .project = project,
@@ -3953,11 +3988,11 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
     /* Semantic hits were fetched before the structural search (so the
      * semantic-only case could skip it) and are emitted here, in the same place
      * and order as before. */
-    if (vcount > 0) {
-        emit_semantic_results(doc, root, vresults, vcount);
-        cbm_store_free_vector_results(vresults, vcount);
-        vresults = NULL;
-        vcount = 0;
+    if (semantic.count > 0) {
+        emit_semantic_results(doc, root, semantic.results, semantic.count);
+    }
+    if (semantic.hint[0]) {
+        yyjson_mut_obj_add_str(doc, root, "semantic_hint", semantic.hint);
     }
 
     char *json = yy_doc_to_str(doc);
@@ -3968,6 +4003,7 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
     }
     free(props_docs);
     yyjson_mut_doc_free(doc);
+    cbm_store_free_vector_results(semantic.results, semantic.count);
     cbm_store_search_free(&out);
 
     free(project);

@@ -8109,6 +8109,222 @@ TEST(tool_search_graph_empty_semantic_query_is_ignored) {
     PASS();
 }
 
+/* A table row holding the unit vector of one axis: rows on the same axis have
+ * cosine 1, rows on different axes 0. */
+static bool sem_insert_axis(cbm_store_t *st, const char *sql, const char *token, int64_t node_id,
+                            int axis) {
+    signed char vec[768] = {0};
+    vec[axis] = 127;
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(cbm_store_get_db(st), sql, -1, &stmt, NULL) != SQLITE_OK) {
+        return false;
+    }
+    if (token) {
+        sqlite3_bind_text(stmt, 1, token, -1, SQLITE_TRANSIENT);
+    } else {
+        sqlite3_bind_int64(stmt, 1, node_id);
+    }
+    sqlite3_bind_blob(stmt, 2, vec, sizeof(vec), SQLITE_TRANSIENT);
+    bool ok = sqlite3_step(stmt) == SQLITE_DONE;
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+/* Vectors and words for one small project. `reverse` writes the nodes in the
+ * opposite order, as another index run may. */
+static cbm_mcp_server_t *setup_semantic_server(bool reverse) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    if (!srv) {
+        return NULL;
+    }
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    cbm_mcp_server_set_project(srv, "sem");
+    cbm_store_upsert_project(st, "sem", "/tmp/sem");
+    if (cbm_store_exec(st, "CREATE TABLE node_vectors (node_id INTEGER PRIMARY KEY,"
+                           " project TEXT NOT NULL, vector BLOB NOT NULL);"
+                           "CREATE TABLE token_vectors (id INTEGER PRIMARY KEY,"
+                           " project TEXT NOT NULL, token TEXT NOT NULL, vector BLOB NOT NULL,"
+                           " idf INTEGER NOT NULL);") != CBM_STORE_OK) {
+        cbm_mcp_server_free(srv);
+        return NULL;
+    }
+    const struct {
+        const char *name, *qn, *file;
+        int axis;
+    } rows[] = {
+        {"camera", "sem.a.camera", "a.py", 1},
+        {"url_for", "sem.a.url_for", "a.py", 2},
+        {"GraphBuffer", "sem.g.GraphBuffer", "g.py", 3},
+        {"tie_a", "sem.t.tie_a", "t.py", 5},
+        {"tie_b", "sem.t.tie_b", "t.py", 5},
+        {"tie_c", "sem.t.tie_c", "t.py", 5},
+        {"shutter", "sem.tests.shutter", "tests/s.py", 6},
+        {"close_blades", "sem.z.close_blades", "z.py", 6},
+    };
+    const int n = (int)(sizeof(rows) / sizeof(rows[0]));
+    bool ok = true;
+    for (int i = 0; i < n; i++) {
+        const auto &row = rows[reverse ? n - 1 - i : i];
+        cbm_node_t node = prose_node("sem", "Function", row.name, row.qn, row.file, NULL);
+        int64_t id = cbm_store_upsert_node(st, &node);
+        ok = ok && sem_insert_axis(st, "INSERT INTO node_vectors VALUES (?1, 'sem', ?2);", NULL, id,
+                                   row.axis);
+    }
+    const struct {
+        const char *token;
+        int axis;
+    } tokens[] = {{"camera", 1}, {"url", 2},  {"for", 2},     {"graph", 3},
+                  {"buffer", 3}, {"the", 4},  {"twins", 5},   {"shutter", 6},
+                  {"test", 7}};
+    for (const auto &token : tokens) {
+        ok = ok && sem_insert_axis(st,
+                                   "INSERT INTO token_vectors (project, token, vector, idf)"
+                                   " VALUES ('sem', ?1, ?2, 2000);",
+                                   token.token, 0, token.axis);
+    }
+    cbm_store_fts_rebuild(st);
+    if (!ok) {
+        cbm_mcp_server_free(srv);
+        return NULL;
+    }
+    return srv;
+}
+
+/* "name name ..." of semantic_results in order, then "|hint" when there is one;
+ * "error" for an isError answer. */
+static std::string semantic_answer(cbm_mcp_server_t *srv, const char *keywords, int limit) {
+    char args[1024];
+    snprintf(args, sizeof(args), "{\"project\":\"sem\",\"semantic_query\":%s,\"limit\":%d}",
+             keywords, limit);
+    char *resp = cbm_mcp_handle_tool(srv, "search_graph", args);
+    std::string out = "no answer";
+    yyjson_doc *doc = resp ? yyjson_read(resp, strlen(resp), 0) : NULL;
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    const char *text = yyjson_get_str(
+        yyjson_obj_get(yyjson_arr_get_first(yyjson_obj_get(root, "content")), "text"));
+    yyjson_doc *inner = text ? yyjson_read(text, strlen(text), 0) : NULL;
+    if (yyjson_is_true(yyjson_obj_get(root, "isError"))) {
+        out = "error";
+    } else if (inner) {
+        out = "";
+        size_t idx = 0;
+        size_t max = 0;
+        yyjson_val *row = NULL;
+        yyjson_val *rows = yyjson_obj_get(yyjson_doc_get_root(inner), "semantic_results");
+        yyjson_arr_foreach(rows, idx, max, row) {
+            const char *name = yyjson_get_str(yyjson_obj_get(row, "name"));
+            out += std::string(idx ? " " : "") + (name ? name : "?");
+        }
+        const char *hint =
+            yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(inner), "semantic_hint"));
+        if (hint) {
+            out += std::string("|") + hint;
+        }
+    }
+    yyjson_doc_free(inner);
+    yyjson_doc_free(doc);
+    free(resp);
+    return out;
+}
+
+static bool semantic_is(cbm_mcp_server_t *srv, const char *keywords, int limit, const char *want) {
+    std::string got = semantic_answer(srv, keywords, limit);
+    if (got != want) {
+        printf("%s: got \"%s\", want \"%s\"\n", keywords, got.c_str(), want);
+    }
+    return got == want;
+}
+
+/* Upstream b4219f02..efceb7e8: keywords were hashed whole, so an identifier, a
+ * capital, a phrase or a nonsense word got an arbitrary vector and returned
+ * noise at cosine ~0.1. They are split into the index's words now. */
+TEST(tool_semantic_query_uses_the_words_of_the_index) {
+    cbm_mcp_server_t *srv = setup_semantic_server(false);
+    ASSERT_NOT_NULL(srv);
+    ASSERT_TRUE(semantic_is(srv, "[\"camera\"]", 1, "camera"));
+    ASSERT_TRUE(semantic_is(srv, "[\"Camera\"]", 1, "camera"));
+    ASSERT_TRUE(semantic_is(srv, "[\"GraphBuffer\"]", 1, "GraphBuffer"));
+    ASSERT_TRUE(semantic_is(srv, "[\"graph_buffer\"]", 1, "GraphBuffer"));
+    ASSERT_TRUE(semantic_is(srv, "[\"GRAPH buffer\"]", 1, "GraphBuffer"));
+    /* A function word steps back while another word remains, and counts alone. */
+    ASSERT_TRUE(semantic_is(srv, "[\"the camera\"]", 1, "camera"));
+    ASSERT_TRUE(semantic_is(srv, "[\"for\"]", 1, "url_for"));
+    /* No word is known: no rows, and the answer says so. */
+    std::string none = semantic_answer(srv, "[\"xqzzyblorp\"]", 5);
+    ASSERT_EQ(none[0], '|');
+    ASSERT_NOT_NULL(strstr(none.c_str(), "\"xqzzyblorp\""));
+    /* One of two is known: it is answered, and the other one is named. */
+    std::string half = semantic_answer(srv, "[\"camera\",\"xqzzy\\\"\\nblorp\"]", 1);
+    ASSERT_EQ(half.compare(0, 7, "camera|"), 0);
+    ASSERT_NOT_NULL(strstr(half.c_str(), "\"xqzzy'?blorp\""));
+    /* FTS5 operators and quotes in a keyword are text. */
+    ASSERT_TRUE(semantic_is(srv, "[\"camera NEAR(\\\" OR *\"]", 1, "camera"));
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* Code comes before tests unless a keyword asks for tests, and equal scores
+ * follow the qualified name, whatever order the nodes were written in; every
+ * top-K is the beginning of every larger one. */
+TEST(tool_semantic_query_order_is_stable) {
+    cbm_mcp_server_t *forward = setup_semantic_server(false);
+    cbm_mcp_server_t *reversed = setup_semantic_server(true);
+    ASSERT_NOT_NULL(forward);
+    ASSERT_NOT_NULL(reversed);
+    ASSERT_TRUE(semantic_is(forward, "[\"twins\"]", 3, "tie_a tie_b tie_c"));
+    ASSERT_TRUE(semantic_is(reversed, "[\"twins\"]", 3, "tie_a tie_b tie_c"));
+    ASSERT_TRUE(semantic_is(forward, "[\"shutter\"]", 1, "close_blades"));
+    ASSERT_TRUE(semantic_is(forward, "[\"shutter\", \"test\"]", 1, "shutter"));
+    for (const char *query : {"[\"twins\"]", "[\"shutter\"]", "[\"camera\",\"graph\"]"}) {
+        std::string all = semantic_answer(forward, query, 8);
+        ASSERT_TRUE(semantic_is(reversed, query, 8, all.c_str()));
+        for (int k = 1; k < 8; k++) {
+            std::string top = semantic_answer(forward, query, k);
+            ASSERT_EQ(all.compare(0, top.size() + 1, top + " "), 0);
+        }
+        if (strstr(query, "shutter")) { /* the only test comes last */
+            ASSERT_STR_EQ(all.c_str() + all.rfind(' '), " shutter");
+        }
+    }
+    cbm_mcp_server_free(forward);
+    cbm_mcp_server_free(reversed);
+    PASS();
+}
+
+/* Many matching tests must not take the places of the one matching function. */
+TEST(tool_semantic_query_tests_do_not_crowd_out_code) {
+    cbm_mcp_server_t *srv = setup_semantic_server(false);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    for (int i = 0; i < 80; i++) {
+        char qn[64];
+        snprintf(qn, sizeof(qn), "sem.tests.frobnicate%d", i);
+        cbm_node_t n = prose_node("sem", "Function", "frobnicate", qn, "tests/frobnicate.py", NULL);
+        ASSERT_GT(cbm_store_upsert_node(st, &n), 0);
+    }
+    cbm_node_t n = prose_node("sem", "Function", "run_frobnicate_with_many_options",
+                              "sem.core.run_frobnicate", "core.py", NULL);
+    ASSERT_GT(cbm_store_upsert_node(st, &n), 0);
+    cbm_store_fts_rebuild(st);
+    ASSERT_TRUE(semantic_is(srv, "[\"frobnicate\"]", 1, "run_frobnicate_with_many_options"));
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* No vectors (fast mode) and an unreadable index are not "no matches". */
+TEST(tool_semantic_query_says_when_it_cannot_search) {
+    cbm_mcp_server_t *srv = setup_semantic_server(false);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    ASSERT_EQ(cbm_store_exec(st, "ALTER TABLE token_vectors RENAME COLUMN idf TO other;"),
+              CBM_STORE_OK);
+    ASSERT_TRUE(semantic_is(srv, "[\"camera\"]", 1, "error"));
+    ASSERT_EQ(cbm_store_exec(st, "DROP TABLE node_vectors;"), CBM_STORE_OK);
+    ASSERT_NOT_NULL(strstr(semantic_answer(srv, "[\"camera\"]", 1).c_str(), "has no vectors"));
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
 /* The label filter must apply in query (BM25) mode exactly as in structural
  * mode: `query=Table label=Class` returns the class, and no Method; the
  * reported total describes the filtered rows. */
@@ -10044,6 +10260,10 @@ SUITE(mcp) {
     RUN_TEST(bm25_identifier_match_outranks_prose_only_match_issue518);
     RUN_TEST(bm25_applies_label_filter);
     RUN_TEST(tool_search_graph_empty_semantic_query_is_ignored);
+    RUN_TEST(tool_semantic_query_uses_the_words_of_the_index);
+    RUN_TEST(tool_semantic_query_order_is_stable);
+    RUN_TEST(tool_semantic_query_tests_do_not_crowd_out_code);
+    RUN_TEST(tool_semantic_query_says_when_it_cannot_search);
     RUN_TEST(bm25_serves_unranked_labels_when_named);
     RUN_TEST(bm25_zero_hint_names_the_label);
     RUN_TEST(bm25_ranks_exact_name_first);

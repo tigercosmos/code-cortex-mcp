@@ -998,13 +998,23 @@ typedef struct {
     double score;
 } cbm_vector_result_t;
 
-/* Search for nodes similar to the given query keywords using stored RI vectors.
- * Builds a merged query vector from the keywords, then does cosine scan via
- * the cbm_cosine_i8 SQL function joined with the nodes table.
- * Returns results sorted by score DESC. Caller must free with cbm_store_free_vector_results. */
+/* Search callables and types for the query keywords (at most 32) with two
+ * rankings fused by reciprocal rank: the stored vectors, by the minimum cosine
+ * over the keywords, and BM25 over the keywords' own words. `score` is the
+ * cosine when no word matched, the fused value otherwise; it orders the rows of
+ * one answer and is not comparable between answers. Equal scores have a fixed
+ * order that does not depend on node ids. Unless a keyword asks for tests, all
+ * code comes before all tests.
+ *
+ * Bit k of *out_unmatched: neither ranking knows a word of keyword k, so it did
+ * not take part; when that is every keyword the answer is empty.
+ *
+ * CBM_STORE_NOT_FOUND: the index carries no vectors (fast mode).
+ * CBM_STORE_ERR: a table could not be read (cbm_store_error); never to be shown
+ * as "no matches". Caller frees with cbm_store_free_vector_results. */
 int cbm_store_vector_search(cbm_store_t *s, const char *project, const char **keywords,
-                            int keyword_count, int limit, cbm_vector_result_t **out,
-                            int *out_count);
+                            int keyword_count, int limit, cbm_vector_result_t **out, int *out_count,
+                            uint32_t *out_unmatched);
 
 /* Free vector search results. */
 void cbm_store_free_vector_results(cbm_vector_result_t *results, int count);
