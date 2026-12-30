@@ -21565,6 +21565,165 @@ TEST(pipeline_go_unexported_variable_stays_in_its_package) {
     return go_twins("unexported", go_unexported_files, go_unexported_check);
 }
 
+/* A call through an interface to a method it has from an interface it embeds
+ * goes to the declaration there (upstream e06485d9): embedded from the same
+ * file, from another package, two levels down, along two ways to one interface,
+ * and through a struct that embeds the outer interface. `Own` declares List
+ * itself. No edge where two embedded interfaces declare the method (`Both`,
+ * `Split`), or where only one from outside the project does (`Ext.Close`,
+ * `Fault.Error`); decoy/ declares every name once more. */
+static const GoTwinFile go_iface_embed_files[] = {
+    {"go.mod", go_twin_mod},
+    {"stock/stock.go", "package stock\n\ntype Stock interface {\n\tReserve(id string) error\n}\n"},
+    {"cart/cart.go",
+     "package cart\n\nimport (\n\t\"io\"\n\n\t\"example.com/demo/stock\"\n)\n\n"
+     "type Person struct{ n string }\n\nfunc (p *Person) Label() string { return p.n }\n\n"
+     "type Items interface {\n\tList() []string\n\tOwner() *Person\n}\n\n"
+     "type Service interface {\n\tItems\n\tstock.Stock\n\tClear() error\n}\n\n"
+     "type Shop interface {\n\tService\n}\n\n"
+     "type Left interface{ Items }\n\ntype Right interface{ Items }\n\n"
+     "type Diamond interface {\n\tLeft\n\tRight\n}\n\n"
+     "type Own interface {\n\tItems\n\tList() []string\n}\n\n"
+     "type CountA interface{ Count() int }\n\ntype CountB interface{ Count() int }\n\n"
+     "type Both interface {\n\tCountA\n\tCountB\n}\n\n"
+     "type Holder interface{ Reserve(id string) error }\n\n"
+     "type Split interface {\n\tHolder\n\tstock.Stock\n}\n\n"
+     "type Ext interface {\n\tio.Closer\n\tItems\n}\n\n"
+     "type Fault interface {\n\terror\n\tItems\n}\n\n"
+     "type Handler struct{ Service }\n\n"
+     "func HereFault(f Fault) { f.List() }\n\n"
+     "func HereError(f Fault) string { return f.Error() }\n\n"
+     "func HereSame(s Service) { s.List() }\n\n"
+     "func HereOther(s Service) { s.Reserve(\"1\") }\n\n"
+     "func HereOwn(s Own) { s.List() }\n\n"
+     "func HereBoth(s Both) { s.Count() }\n\n"
+     "func HereSplit(s Split) { s.Reserve(\"1\") }\n\n"
+     "func HereStruct(h Handler) { h.List() }\n\n"
+     "func HereExt(e Ext) { e.List() }\n\n"
+     "func HereClose(e Ext) { e.Close() }\n"},
+    {"decoy/decoy.go", "package decoy\n\ntype Items interface {\n\tList() []string\n}\n\n"
+                       "type Stock interface {\n\tReserve(id string) error\n}\n\n"
+                       "type Counter interface{ Count() int }\n\n"
+                       "type Door interface{ Close() error }\n\n"
+                       "type Bad struct{}\n\nfunc (b *Bad) Error() string { return \"\" }\n\n"
+                       "type Tag struct{}\n\nfunc (t *Tag) Label() string { return \"\" }\n"},
+    {"app/app.go", "package app\n\nimport \"example.com/demo/cart\"\n\n"
+                   "func Same(s cart.Service) { s.List() }\n\n"
+                   "func Direct(s cart.Service) { s.Clear() }\n\n"
+                   "func Other(s cart.Service) { s.Reserve(\"1\") }\n\n"
+                   "func Deep(s cart.Shop) { s.Reserve(\"1\") }\n\n"
+                   "func Twice(s cart.Diamond) { s.List() }\n\n"
+                   "func OwnList(s cart.Own) { s.List() }\n\n"
+                   "func Tied(s cart.Both) { s.Count() }\n\n"
+                   "func SplitTied(s cart.Split) { s.Reserve(\"1\") }\n\n"
+                   "func InStruct(h *cart.Handler) { h.Reserve(\"1\") }\n\n"
+                   "func Close(e cart.Ext) { e.Close() }\n\n"
+                   "func Result(s cart.Shop) string { return s.Owner().Label() }\n"},
+    {nullptr, nullptr}};
+
+typedef struct {
+    const char *from;
+    const char *to; /* the one declaration reached; NULL: none named `leaf` */
+    const char *leaf;
+} GoTwinOnly;
+
+/* A same_module edge is not counted: the extractor makes a second node for an
+ * interface method, a function of the package (`cart.Count`), and the registry
+ * binds a call no engine resolved to it. */
+static int go_twin_only(sqlite3 *db, const char *mode, const GoTwinOnly *want, size_t n) {
+    int wrong = 0;
+    for (size_t i = 0; i < n; i++) {
+        char sql[1024];
+        const char *calls = "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                            "nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND s.name='%s' AND "
+                            "t.qualified_name LIKE '%%.%s' AND "
+                            "json_extract(e.properties,'$.strategy')<>'same_module'";
+        snprintf(sql, sizeof(sql), calls, want[i].from, want[i].leaf);
+        int all = go_twin_count(db, sql);
+        snprintf(sql, sizeof(sql), calls, want[i].from, want[i].to ? want[i].to : want[i].leaf);
+        int hit = go_twin_count(db, sql);
+        if (all != (want[i].to ? 1 : 0) || hit != all) {
+            printf("  go embedded interface (%s): %s -> %s: %d of %d\n", mode, want[i].from,
+                   want[i].to ? want[i].to : "none", hit, all);
+            wrong++;
+        }
+    }
+    return wrong;
+}
+
+static int go_iface_embed_check(sqlite3 *db, const char *mode) {
+    static const GoTwinOnly want[] = {
+        {"HereSame", "cart.Items.List", "List"},
+        {"HereOther", "stock.Stock.Reserve", "Reserve"},
+        {"HereOwn", "cart.Own.List", "List"},
+        {"HereBoth", nullptr, "Count"},
+        {"HereSplit", nullptr, "Reserve"},
+        {"HereStruct", "cart.Items.List", "List"},
+        {"HereExt", "cart.Items.List", "List"},
+        {"HereClose", nullptr, "Close"},
+        {"HereFault", "cart.Items.List", "List"},
+        {"HereError", nullptr, "Error"},
+        {"Same", "cart.Items.List", "List"},
+        {"Direct", "cart.Service.Clear", "Clear"},
+        {"Other", "stock.Stock.Reserve", "Reserve"},
+        {"Deep", "stock.Stock.Reserve", "Reserve"},
+        {"Twice", "cart.Items.List", "List"},
+        {"OwnList", "cart.Own.List", "List"},
+        {"Tied", nullptr, "Count"},
+        {"SplitTied", nullptr, "Reserve"},
+        {"InStruct", "stock.Stock.Reserve", "Reserve"},
+        {"Close", nullptr, "Close"},
+        {"Result", "cart.Person.Label", "Label"},
+    };
+    return go_twin_only(db, mode, want, std::size(want));
+}
+
+TEST(pipeline_go_embedded_interface_methods) {
+    return go_twins("iface_embed", go_iface_embed_files, go_iface_embed_check);
+}
+
+/* `Svc` embeds an interface from outside the project, so what it has is not
+ * fully known: `h.List()` may mean two declarations. Handler's other embedded
+ * type is known: `h.Run()` and `h.Out` are Base's, as the code would not compile
+ * if Svc had them too (upstream c1aa4835). And Shelf has the List that Own
+ * declares, not the one Own embeds. decoy/ declares every method once more. */
+static const GoTwinFile go_iface_beside_files[] = {
+    {"go.mod", "module example.com/shop\n\ngo 1.21\n\nrequire example.com/ext v1.0.0\n"},
+    {"cart/cart.go", "package cart\n\nimport \"example.com/ext\"\n\n"
+                     "type Log struct{}\n\nfunc (l *Log) Print() {}\n\n"
+                     "type Base struct{ Out *Log }\n\nfunc (b *Base) Run() {}\n\n"
+                     "type Items interface{ List() []string }\n\n"
+                     "type Svc interface {\n\text.Door\n\tItems\n}\n\n"
+                     "type Handler struct {\n\tSvc\n\tBase\n}\n\n"
+                     "type Own interface {\n\tItems\n\tList() []string\n}\n\n"
+                     "type Shelf struct{ Own }\n\n"
+                     "func HereOwn(s *Shelf) { s.List() }\n\n"
+                     "func HereRun(h *Handler) { h.Run() }\n\n"
+                     "func HerePrint(h *Handler) { h.Out.Print() }\n\n"
+                     "func HereList(h *Handler) { h.List() }\n"},
+    {"decoy/decoy.go",
+     "package decoy\n\ntype Job struct{}\n\nfunc (j *Job) Run() {}\n\n"
+     "func (j *Job) Print() {}\n\nfunc (j *Job) List() []string { return nil }\n"},
+    {"app/app.go", "package app\n\nimport \"example.com/shop/cart\"\n\n"
+                   "func Run(h *cart.Handler) { h.Run() }\n\n"
+                   "func Print(h *cart.Handler) { h.Out.Print() }\n\n"
+                   "func List(h *cart.Handler) { h.List() }\n\n"
+                   "func Own(s *cart.Shelf) { s.List() }\n"},
+    {nullptr, nullptr}};
+
+static int go_iface_beside_check(sqlite3 *db, const char *mode) {
+    static const GoTwinOnly want[] = {
+        {"HereRun", "cart.Base.Run", "Run"},  {"HerePrint", "cart.Log.Print", "Print"},
+        {"HereList", nullptr, "List"},        {"Run", "cart.Base.Run", "Run"},
+        {"Print", "cart.Log.Print", "Print"}, {"List", nullptr, "List"},
+        {"HereOwn", "cart.Own.List", "List"}, {"Own", "cart.Own.List", "List"}};
+    return go_twin_only(db, mode, want, std::size(want));
+}
+
+TEST(pipeline_go_members_beside_an_unknown_interface) {
+    return go_twins("iface_beside", go_iface_beside_files, go_iface_beside_check);
+}
+
 SUITE(pipeline) {
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound);
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound_parallel);
@@ -22122,6 +22281,8 @@ SUITE(go_pipeline) {
     RUN_TEST(pipeline_go_local_shadows_import);
     RUN_TEST(pipeline_go_nethttp_client_calls);
     RUN_TEST(pipeline_go_unexported_variable_stays_in_its_package);
+    RUN_TEST(pipeline_go_embedded_interface_methods);
+    RUN_TEST(pipeline_go_members_beside_an_unknown_interface);
 }
 
 /* ══════════════════════════════════════════════════════════════════

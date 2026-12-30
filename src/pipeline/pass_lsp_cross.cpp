@@ -1261,7 +1261,8 @@ static void pxc_go_note_identity(CBMArena *arena, const char *text, const char *
 }
 
 static const char *pxc_go_identities(CBMArena *arena, const CBMDefinition *src,
-                                     const char **imp_keys, const char **imp_vals, int imp_count) {
+                                     const CBMImportArray *imports, const char **imp_keys,
+                                     const char **imp_vals, int imp_count) {
     const char *out = NULL;
     if (src->value_type)
         pxc_go_note_identity(arena, src->value_type, imp_keys, imp_vals, imp_count, &out);
@@ -1269,8 +1270,20 @@ static const char *pxc_go_identities(CBMArena *arena, const CBMDefinition *src,
         const char *bar = strchr(p, '|');
         size_t n = bar ? (size_t)(bar - p) : strlen(p);
         char *one = cbm_arena_strndup(arena, p, n);
-        if (one)
+        if (one) {
+            const char *before = out;
             pxc_go_note_identity(arena, one, imp_keys, imp_vals, imp_count, &out);
+            /* Of an interface, one from outside the project too: io.Closer is
+             * in the registry, and any other says that the methods are not all
+             * known (upstream e06485d9). */
+            if (out == before && src->label && strcmp(src->label, "Interface") == 0) {
+                for (int i = 0; i < imports->count; i++) {
+                    const char *key = imports->items[i].local_name;
+                    const char *path = imports->items[i].module_path;
+                    pxc_go_note_identity(arena, one, &key, &path, 1, &out);
+                }
+            }
+        }
         p = bar ? bar + 1 : NULL;
     }
     return out;
@@ -1348,8 +1361,8 @@ CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMFileResult
                         pxc_build_import_map(ctx->gbuf, project_name, files[fi].rel_path, &go_keys,
                                              &go_vals, &go_count);
                     }
-                    defs[idx].go_type_identities =
-                        pxc_go_identities(&cache[fi]->arena, src, go_keys, go_vals, go_count);
+                    defs[idx].go_type_identities = pxc_go_identities(
+                        &cache[fi]->arena, src, &cache[fi]->imports, go_keys, go_vals, go_count);
                 }
                 def_files.push_back(fi);
                 idx++;

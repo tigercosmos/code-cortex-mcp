@@ -255,7 +255,7 @@ typedef struct {
      * and is never written to the graph. NULL for anything else and in every
      * other language (upstream dc81846a). Tail field: zero-init stays valid. */
     const char *value_type;
-    /* Go only: the types a struct embeds, '|'-joined as written
+    /* Go only: the types a struct or an interface embeds, '|'-joined as written
      * ("logging.LogHolder|*Base"). The cross-file LSP promotes their members
      * (go_lsp.cpp, embedded-member promotion); no graph edge is drawn from it.
      * NULL when none and in every other language (upstream 18d5f14e). Tail
