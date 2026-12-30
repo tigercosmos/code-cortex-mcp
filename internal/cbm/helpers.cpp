@@ -1159,10 +1159,31 @@ TSNode cbm_c_macro_wrapped_name_node(TSNode decl) {
     return name;
 }
 
+/* `class MACRO_ Bad : public ns::Base {...}` with a macro the parse does not
+ * know reads as a function of type `class MACRO_` whose declarator, without any
+ * parameter list, is the base class or the word `final`. Neither names the
+ * class, so there is no function to name. (`class MACRO_ Bad {...}` at least
+ * gives the class's own name.) */
+static bool cbm_c_declarator_misreads_base(TSNode func_node, TSNode decl) {
+    TSNode type = ts_node_child_by_field_name(func_node, TS_FIELD("type"));
+    const char *tk = ts_node_is_null(type) ? "" : ts_node_type(type);
+    if ((strcmp(tk, "class_specifier") != 0 && strcmp(tk, "struct_specifier") != 0) ||
+        !ts_node_is_null(ts_node_child_by_field_name(type, TS_FIELD("body")))) {
+        return false;
+    }
+    const char *dk = ts_node_is_null(decl) ? "" : ts_node_type(decl);
+    return strcmp(dk, "qualified_identifier") == 0 ||
+           ((strcmp(dk, "identifier") == 0 || strcmp(dk, "template_function") == 0) &&
+            !ts_node_is_null(cbm_find_child_by_kind(func_node, "ERROR")));
+}
+
 // Resolve function name from C/C++/CUDA/GLSL declarator chain. Shared canonical
 // implementation — see the header for the full rationale (#438).
 TSNode cbm_resolve_c_declarator_name_node(TSNode func_node) {
     TSNode decl = ts_node_child_by_field_name(func_node, TS_FIELD("declarator"));
+    if (cbm_c_declarator_misreads_base(func_node, decl)) {
+        return TSNode{};
+    }
     /* Set once a recovered `RetT::name` qualifier was stepped through: on that
      * path the C++ grammar names the function with a type_identifier. */
     bool recovered = false;
@@ -1184,6 +1205,19 @@ TSNode cbm_resolve_c_declarator_name_node(TSNode func_node) {
                 decl = ts_node_child_by_field_name(decl, TS_FIELD("name"));
                 recovered = true;
                 continue;
+            }
+            /* `ns::Foo::bar`, `API std::string name`: the name is at the end of
+             * the qualifier chain (upstream 3444fca2). */
+            TSNode name = ts_node_child_by_field_name(decl, TS_FIELD("name"));
+            const char *nk = ts_node_is_null(name) ? "" : ts_node_type(name);
+            if (strcmp(nk, "qualified_identifier") == 0 || strcmp(nk, "scoped_identifier") == 0) {
+                decl = name;
+                depth--; /* bounded by the tree, not by the declarator depth */
+                continue;
+            }
+            /* `template <> void Foo::bar<int>(int) {...}` */
+            if (strcmp(nk, "template_function") == 0 || strcmp(nk, "template_method") == 0) {
+                return ts_node_child_by_field_name(name, TS_FIELD("name"));
             }
             return resolve_qualified_name(decl);
         }

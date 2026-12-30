@@ -3679,6 +3679,8 @@ static void cbm_rescue_defs_from_projection(CBMExtractCtx *raw_ctx, const TSLang
             .rel_path = raw_ctx->rel_path,
             .module_qn = result->module_qn,
             .root = ts_tree_root_node(tree),
+            .cpp_namespace_names =
+                raw_ctx->language == CBM_LANG_C ? NULL : cbm_cpp_namespace_names(raw_ctx),
         };
         cbm_rescue_gate_t gate = {held, &regs, raw_ctx->source, raw_ctx->source_len};
         pctx.keep_func_def = cbm_rescue_keep_func_def;
@@ -4818,6 +4820,8 @@ static CBMFileResult *extract_file_impl_body(const char *source, int source_len,
                     const CBMTestSpanMap *pp_spans = pp_test_span_map(
                         &pp_map, &ctx, preprocessed, pp_root, export_cands, export_cand_count);
 
+                    const char *cpp_namespaces =
+                        language == CBM_LANG_C ? NULL : cbm_cpp_namespace_names(&ctx);
                     // Build context for expanded source — extract only calls via unified extractor
                     CBMExtractCtx pp_ctx = {
                         .arena = a,
@@ -4837,6 +4841,7 @@ static CBMFileResult *extract_file_impl_body(const char *source, int source_len,
                          * the larger of the two trees. */
                         .walk_deadline_cpu_ns = ctx.walk_deadline_cpu_ns,
                         .pp_test_spans = pp_spans,
+                        .cpp_namespace_names = cpp_namespaces,
                     };
                     // Re-run unified extraction on expanded source.
                     // This adds macro-expanded calls. Their locations are remapped

@@ -22607,6 +22607,43 @@ TEST(pipeline_cpp_conditional_members) {
     return go_twins("cppcond", cpp_conditional_member_files, cpp_conditional_member_check);
 }
 
+/* Out-of-line definitions of a template and of a nested class belong to them,
+ * across files, and a namespace-qualified function stays one. A call through a
+ * namespace-scope `Iterator` never reaches the nested class of that name. */
+static const GoTwinFile cpp_out_of_line_files[] = {
+    {"iterator.h",
+     "namespace l {\nclass Iterator {\n public:\n  virtual void Next() = 0;\n};\n}\n"},
+    {"skiplist.h", "namespace l {\ntemplate <class K> class SkipList {\n public:\n"
+                   "  void Insert(K k);\n  class Iterator {\n   public:\n    void Next();\n"
+                   "  };\n};\n"
+                   "template <class K> void SkipList<K>::Insert(K k) { grow(); }\n"
+                   "template <class K> void SkipList<K>::Iterator::Next() {}\n}\n"},
+    {"util.h", "namespace l { void grow(); struct Pool { void take(); }; }\n"},
+    {"util.cc", "#include \"util.h\"\nnamespace l {}\nvoid l::grow() {}\n"
+                "void l::Pool::take() { l::grow(); }\n"},
+    {"use.cc", "#include \"iterator.h\"\n#include \"skiplist.h\"\n#include \"util.h\"\n"
+               "namespace l {\nvoid walk(Iterator *it) { it->Next(); }\n"
+               "void fill(SkipList<int> &s) { s.Insert(1); }\n"
+               "void drain(Pool *p) { p->take(); }\n}\n"},
+    {nullptr, nullptr}};
+
+static int cpp_out_of_line_check(sqlite3 *db, const char *mode) {
+    int nodes = cpp_twin_nodes(db, "Method", "skiplist.SkipList.Insert") +
+                cpp_twin_nodes(db, "Method", "skiplist.SkipList.Iterator.Next") +
+                cpp_twin_nodes(db, "Function", "util.grow") +
+                cpp_twin_nodes(db, "Method", "util.Pool.take");
+    int calls = go_twin_calls(db, "fill", "skiplist.SkipList.Insert", false) +
+                go_twin_calls(db, "drain", "util.Pool.take", false) +
+                go_twin_calls(db, "take", "util.grow", false);
+    int wrong = go_twin_calls(db, "walk", "skiplist.SkipList.Iterator.Next", false);
+    printf("  cpp out-of-line (%s): nodes=%d calls=%d wrong=%d\n", mode, nodes, calls, wrong);
+    return !(nodes == 4 && calls == 3 && wrong == 0);
+}
+
+TEST(pipeline_cpp_out_of_line_definitions_belong_to_their_class) {
+    return go_twins("cppool", cpp_out_of_line_files, cpp_out_of_line_check);
+}
+
 SUITE(pipeline) {
     RUN_TEST(pipeline_python_bare_call_skips_method_guess);
     RUN_TEST(pipeline_python_class_body_call_keeps_sibling_method);
@@ -22622,6 +22659,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_python_reexports_survive_incremental_edits);
     /* end of the Python resolution block */
     RUN_TEST(pipeline_cpp_conditional_members);
+    RUN_TEST(pipeline_cpp_out_of_line_definitions_belong_to_their_class);
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound);
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound_parallel);
     RUN_TEST(pipeline_cross_file_method_defines_method_sequential);

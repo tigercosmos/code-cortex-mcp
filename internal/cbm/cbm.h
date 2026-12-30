@@ -849,6 +849,12 @@ typedef struct {
     /* Go: what each block's statements bind (extract_calls.cpp), NULL until a
      * route call asks; allocated in `scratch`. */
     void *go_block_bindings;
+    /* C++/CUDA: the names of the namespaces this file opens or aliases, each
+     * NUL-terminated, the list ended by an empty name. NULL until a qualified
+     * definition asks (cbm_cpp_namespace_names); allocated in `scratch`. The
+     * preprocessed and projected views take the raw view's list, so that every
+     * view names a definition the same way. */
+    const char *cpp_namespace_names;
 } CBMExtractCtx;
 
 // --- Public API ---

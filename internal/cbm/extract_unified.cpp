@@ -818,7 +818,7 @@ static const char *compute_func_qn(CBMExtractCtx *ctx, TSNode node, const CBMLan
      * qualified declarator instead. */
     if ((ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA) &&
         strcmp(ts_node_type(node), "function_definition") == 0) {
-        char *scope_name = cbm_cpp_out_of_line_parent_class(ctx->arena, node, ctx->source);
+        char *scope_name = cbm_cpp_out_of_line_parent_class(ctx, node);
         if (scope_name && scope_name[0]) {
             const char *class_qn =
                 cbm_fqn_compute(ctx->arena, ctx->project, ctx->rel_path, scope_name);

@@ -196,12 +196,23 @@ bool cbm_elixir_def_head_is(TSNode signature, TSNode node);
 // gap #3 (and #438 for the C-declarator case).
 TSNode cbm_resolve_func_name(TSNode node, CBMLanguage lang);
 
-// C++/CUDA out-of-line method definition (`void Foo::bar() {...}`): return the
-// immediate enclosing class name ("Foo") from the qualified declarator, or NULL
-// for a plain free function. Defined in extract_defs.c. Shared so the unified
-// (call-scope) extractor computes the SAME class-qualified enclosing QN as the
-// def extractor — drift dropped the class qualifier from in-body calls (#554/#621).
-char *cbm_cpp_out_of_line_parent_class(CBMArena *a, TSNode node, const char *source);
+// For an out-of-line C++/CUDA method definition (`void Foo::bar() {...}`), the
+// class path ("Foo", "Outer.Inner") from the qualified declarator, or NULL for
+// a free function, one qualified by namespaces only included. Defined in
+// extract_defs.cpp. Shared so the unified (call-scope) extractor computes the
+// SAME class-qualified enclosing QN as the def extractor: drift dropped the
+// class qualifier from in-body calls (#554/#621).
+char *cbm_cpp_out_of_line_parent_class(CBMExtractCtx *ctx, TSNode node);
+
+/* The qualifier a C++/CUDA function definition is declared with, joined by '.'
+ * ("Foo", "ns.Foo"), namespaces included; NULL when the name is unqualified.
+ * Vec<T>::push names the class template Vec; a specialization keeps its
+ * arguments (Vec<int>). */
+char *cbm_cpp_declarator_scope_path(CBMArena *a, TSNode node, const char *source);
+
+/* The namespace names of the file (CBMExtractCtx.cpp_namespace_names),
+ * collected on the first call. NULL on allocation failure. */
+const char *cbm_cpp_namespace_names(CBMExtractCtx *ctx);
 
 /* Go: resolve a method_declaration's receiver parameter_list down to the bare
  * receiver type_identifier (unwrapping pointer_type / generic_type). Shared by

@@ -2819,6 +2819,28 @@ static void c_neg_memo_free(CLSPContext* ctx) {
     ctx->neg_memo_count = 0;
 }
 
+// True when qn is `prefix` followed by a '.' segment boundary.
+static bool c_qn_in_module(const char* qn, const char* prefix) {
+    size_t plen = prefix ? strlen(prefix) : 0;
+    return plen > 0 && strncmp(qn, prefix, plen) == 0 && qn[plen] == '.';
+}
+
+// True when type `qn` is nested in a registered class and `spelled`, the QN a
+// use site made of the name it wrote, does not name that class: `Iterator` is
+// not `SkipList<K>::Iterator`.
+static bool c_nested_in_unnamed_class(CLSPContext* ctx, const char* qn, const char* spelled) {
+    const char* dot = strrchr(qn, '.');
+    const char* outer = dot ? cbm_arena_strndup(ctx->arena, qn, (size_t)(dot - qn)) : NULL;
+    if (!outer || !cbm_registry_lookup_type(ctx->registry, outer)) return false;
+    const char* name = strrchr(outer, '.');
+    name = name ? name + 1 : outer;
+    size_t len = strcspn(name, "<");
+    dot = strrchr(spelled, '.');
+    const char* scope = dot;
+    while (scope && scope > spelled && scope[-1] != '.') scope--;
+    return !scope || strcspn(scope, "<.") != len || strncmp(scope, name, len) != 0;
+}
+
 static const CBMRegisteredFunc* c_lookup_member_depth(CLSPContext* ctx,
     const char* type_qn, const char* member_name, int depth) {
     if (!type_qn || !member_name) return NULL;
@@ -2921,6 +2943,8 @@ static const CBMRegisteredFunc* c_lookup_member_depth(CLSPContext* ctx,
         const char* shortn = dot ? dot + 1 : type_qn;
         size_t slen = strlen(shortn);
         const char* best_qn = NULL;
+        const char* nested_qn = NULL;
+        bool nested_here = false;
         /* Candidates come from the type short-name index (#1677), which this
          * registry keyed on the QN's final segment; the chain plus the
          * post-finalize tail preserve the old scan's ascending order. */
@@ -2940,10 +2964,21 @@ static const CBMRegisteredFunc* c_lookup_member_depth(CLSPContext* ctx,
             if (strcmp(q, type_qn) == 0) {
                 continue;  // already tried as-is above
             }
+            // A class of its own nested elsewhere: never the type that is
+            // registered, and only the last resort for a name that is not.
+            if (c_nested_in_unnamed_class(ctx, q, type_qn)) {
+                bool here = ctx->module_qn && c_qn_in_module(q, ctx->module_qn);
+                if (!rt && (!nested_here || here)) nested_qn = q;
+                nested_here = nested_here || here;
+                continue;
+            }
             best_qn = q;
             if (ctx->module_qn && strncmp(q, ctx->module_qn, strlen(ctx->module_qn)) == 0) {
                 break;  // prefer a match in the current module
             }
+        }
+        if (!best_qn) {
+            best_qn = nested_qn;
         }
         if (best_qn) {
             f = c_lookup_member_depth(ctx, best_qn, member_name, depth + 1);
@@ -3026,12 +3061,6 @@ static const CBMType* c_lookup_field_type(CLSPContext* ctx, const char* type_qn,
         }
     }
     return NULL;
-}
-
-// True when qn is `prefix` followed by a '.' segment boundary.
-static bool c_qn_in_module(const char* qn, const char* prefix) {
-    size_t plen = prefix ? strlen(prefix) : 0;
-    return plen > 0 && strncmp(qn, prefix, plen) == 0 && qn[plen] == '.';
 }
 
 // The registered type a member access is made on: as written, then
@@ -4755,6 +4784,42 @@ static char* c_macro_wrapped_func_name(CLSPContext* ctx, char* func_name, TSNode
     return cbm_arena_sprintf(ctx->arena, "%.*s::%s", (int)(last_sep - func_name), func_name, arg);
 }
 
+// The scope path without its first segment ("ns.Foo" -> "Foo"), "" after the
+// last. A '.' inside template arguments separates nothing.
+static const char* c_scope_path_tail(const char* path) {
+    int angles = 0;
+    for (; *path; path++) {
+        if (*path == '<') angles++;
+        else if (*path == '>') angles--;
+        else if (*path == '.' && angles <= 0) return path + 1;
+    }
+    return path;
+}
+
+// Enter the class an out-of-line definition is qualified with. Class QNs carry
+// no namespace here, so each shorter tail of the path is tried in turn.
+static void c_enter_out_of_line_class(CLSPContext* ctx, const char* path) {
+    for (const char* tail = path; tail[0]; tail = c_scope_path_tail(tail)) {
+        // The source method and its declaring header retain their own graph
+        // identities; only the receiver uses the header.
+        if (const auto* visible = c_visible_type(ctx, tail)) {
+            if (visible->alias_of) ctx->enclosing_class_qn = visible->alias_of;
+            return;
+        }
+        if (cbm_registry_lookup_type(ctx->registry, tail)) {
+            ctx->enclosing_class_qn = tail;
+            return;
+        }
+        if (ctx->module_qn) {
+            const char* fqn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, tail);
+            if (cbm_registry_lookup_type(ctx->registry, fqn)) {
+                ctx->enclosing_class_qn = fqn;
+                return;
+            }
+        }
+    }
+}
+
 static void c_process_function(CLSPContext* ctx, TSNode func_node) {
     if (ctx->eval_failure) return;
     TSNode decl = ts_node_child_by_field_name(func_node, "declarator", 10);
@@ -4765,6 +4830,8 @@ static void c_process_function(CLSPContext* ctx, TSNode func_node) {
     const char* saved_class_qn = ctx->enclosing_class_qn;
     TSNode params_node = (TSNode){0};
     TSNode macro_arg = (TSNode){0};
+    const char* owner_path = NULL;    // "Foo", "ns.Foo" of an out-of-line definition
+    const char* owner_member = NULL;  // the name it qualifies
 
     // Navigate declarator to find name and parameters
     TSNode cur = decl;
@@ -4812,29 +4879,26 @@ static void c_process_function(CLSPContext* ctx, TSNode func_node) {
             continue;
         }
         if (strcmp(dk, "qualified_identifier") == 0 || strcmp(dk, "scoped_identifier") == 0) {
-            func_name = c_node_text(ctx, cur);
-            // Check if this is a method (has Class:: prefix)
-            TSNode scope_node = ts_node_child_by_field_name(cur, "scope", 5);
-            if (!ts_node_is_null(scope_node)) {
-                char* scope_text = c_node_text(ctx, scope_node);
-                if (scope_text) {
-                    const char* scope_qn = c_build_qn(ctx, scope_text);
-                    // The source method and its declaring header retain their
-                    // own graph identities; only the receiver uses the header.
-                    const auto *visible = c_visible_type(ctx, scope_qn);
-                    if (visible && visible->alias_of) {
-                        ctx->enclosing_class_qn = visible->alias_of;
-                    }
-                    // Try as a type for enclosing class
-                    const CBMRegisteredType* rt = visible ? nullptr : cbm_registry_lookup_type(ctx->registry, scope_qn);
-                    if (rt) {
-                        ctx->enclosing_class_qn = scope_qn;
-                    } else if (!visible && ctx->module_qn) {
-                        const char* fqn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, scope_qn);
-                        rt = cbm_registry_lookup_type(ctx->registry, fqn);
-                        if (rt) ctx->enclosing_class_qn = fqn;
-                    }
+            // The qualifier chain and the name at its end, read the way the def
+            // walk reads them (cbm_cpp_out_of_line_parent_class).
+            owner_path = cbm_cpp_declarator_scope_path(ctx->arena, func_node, ctx->source);
+            TSNode member = cbm_resolve_c_declarator_name_node(func_node);
+            if (!owner_path) {
+                // `API std::string name(...)`: the chain spells the return type;
+                // its recovered level, further down, leads to the name.
+                TSNode next = ts_node_child_by_field_name(cur, "name", 4);
+                if (!ts_node_is_null(next) &&
+                    strcmp(ts_node_type(next), "qualified_identifier") == 0) {
+                    cur = next;
+                    continue;
                 }
+                func_name = c_node_text(ctx, cur);
+                break;
+            }
+            owner_member = ts_node_is_null(member) ? NULL : c_node_text(ctx, member);
+            if (owner_member) {
+                func_name = cbm_arena_sprintf(ctx->arena, "%s.%s", owner_path, owner_member);
+                c_enter_out_of_line_class(ctx, owner_path);
             }
             break;
         }
@@ -4853,7 +4917,7 @@ static void c_process_function(CLSPContext* ctx, TSNode func_node) {
         }
         break;
     }
-    if (!ts_node_is_null(macro_arg))
+    if (!ts_node_is_null(macro_arg) && !owner_path)
         func_name = c_macro_wrapped_func_name(ctx, func_name, macro_arg);
 
     // A keyword "name" is an error-recovery artifact (see cbm_c_reserved_func_name):
@@ -4918,11 +4982,20 @@ static void c_process_function(CLSPContext* ctx, TSNode func_node) {
             }
         }
         // Changing the receiver identity must not change the caller graph node.
-        if (ctx->module_qn && strstr(func_name, "::")) {
-            const char *authored = c_build_qn(ctx, func_name);
-            const char *local_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, authored);
-            if (const auto *local = cbm_registry_lookup_func(ctx->registry, local_qn))
+        // FORK: the def walk drops the namespaces of the qualifier, so the node
+        // is the one under the longest tail of it that names a definition; a
+        // qualifier made of namespaces only leaves the plain function name.
+        for (const char *tail = owner_path; tail && owner_member && ctx->module_qn;) {
+            const char *local_qn =
+                tail[0] ? cbm_arena_sprintf(ctx->arena, "%s.%s.%s", ctx->module_qn, tail, owner_member)
+                        : cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, owner_member);
+            // `ns.g` may be registered too, from the declaration in `ns`.
+            const auto *local = cbm_registry_lookup_func(ctx->registry, local_qn);
+            if (local && (local->receiver_type || !tail[0])) {
                 func_qn = local->qualified_name;
+                break;
+            }
+            tail = tail[0] ? c_scope_path_tail(tail) : NULL;
         }
         // Preprocessing can insert whitespace into punctuation operator names
         // (operator+ -> operator +). Prefer the existing registry identity when

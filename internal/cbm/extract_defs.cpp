@@ -566,13 +566,127 @@ static TSNode resolve_func_name_fp(TSNode node, CBMLanguage lang, const char *ki
     return null_node;
 }
 
-// C++/CUDA: out-of-line method definitions name the function with a qualified
-// declarator (`Foo::bar`, or `ns::Foo::bar`). Return the immediate enclosing
-// class name (the scope segment directly left of the function name, e.g. "Foo"),
-// or NULL when the declarator is unqualified (a plain free function). Without
-// this, an out-of-line definition — whose class body lives declaration-only in a
-// header — would be recorded as a free Function with no link to its class.
-char *cbm_cpp_out_of_line_parent_class(CBMArena *a, TSNode node, const char *source) {
+/* True when `list` (NUL-terminated names, ended by an empty one) holds the
+ * `len` bytes at `name`. */
+static bool cpp_namespace_listed(const char *list, const char *name, size_t len) {
+    for (const char *entry = list; entry && *entry; entry += strlen(entry) + SKIP_ONE) {
+        if (strlen(entry) == len && memcmp(entry, name, len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Append every namespace name `ctx`'s file opens or aliases to `out`, each
+ * once; with a NULL `out`, return an upper bound of the room they need. Only
+ * containers that can hold a namespace are entered. */
+static size_t cpp_namespace_names_fill(const CBMExtractCtx *ctx, char *out, size_t cap) {
+    size_t used = 0;
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    bool more = ts_tree_cursor_goto_first_child(&cursor);
+    while (more) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        const char *kind = ts_node_type(node);
+        if (strcmp(kind, "namespace_identifier") == 0) {
+            uint32_t start = ts_node_start_byte(node);
+            size_t len = ts_node_end_byte(node) - start;
+            const char *text = ctx->source + start;
+            if (!out) {
+                used += len + SKIP_ONE;
+            } else if (used + len + SKIP_ONE < cap && !cpp_namespace_listed(out, text, len)) {
+                memcpy(out + used, text, len);
+                used += len;
+                out[used++] = '\0';
+                out[used] = '\0';
+            }
+        }
+        bool container = strcmp(kind, "namespace_definition") == 0 ||
+                         strcmp(kind, "namespace_alias_definition") == 0 ||
+                         strcmp(kind, "nested_namespace_specifier") == 0 ||
+                         strcmp(kind, "declaration_list") == 0 ||
+                         strcmp(kind, "linkage_specification") == 0 ||
+                         cbm_kind_in_set(node, cbm_conditional_block_types(CBM_LANG_CPP));
+        if (container && ts_tree_cursor_goto_first_child(&cursor)) {
+            continue;
+        }
+        while (more && !ts_tree_cursor_goto_next_sibling(&cursor)) {
+            more = ts_tree_cursor_goto_parent(&cursor);
+        }
+    }
+    ts_tree_cursor_delete(&cursor);
+    return used;
+}
+
+const char *cbm_cpp_namespace_names(CBMExtractCtx *ctx) {
+    if (!ctx->cpp_namespace_names && !ts_node_is_null(ctx->root)) {
+        size_t cap = cpp_namespace_names_fill(ctx, NULL, 0) + SKIP_ONE;
+        char *list =
+            static_cast<char *>(cbm_arena_alloc(ctx->scratch ? ctx->scratch : ctx->arena, cap));
+        if (!list) {
+            return NULL;
+        }
+        list[0] = '\0';
+        cpp_namespace_names_fill(ctx, list, cap);
+        ctx->cpp_namespace_names = list;
+    }
+    return ctx->cpp_namespace_names;
+}
+
+/* The scope node that names the class of a templated out-of-line definition:
+ * Vec for `Vec<T>` when the arguments repeat the parameters of the template
+ * line that belongs to the class (the outermost one, since a member template
+ * writes its own under it), else the scope itself -- a partial or explicit
+ * specialization (Box<T *>, Vec<int>) is a class of its own. */
+static TSNode cpp_class_template_scope(TSNode def, TSNode scope, const char *source) {
+    TSNode primary = ts_node_child_by_field_name(scope, TS_FIELD("name"));
+    TSNode args = ts_node_child_by_field_name(scope, TS_FIELD("arguments"));
+    if (strcmp(ts_node_type(scope), "template_type") != 0 || ts_node_is_null(primary) ||
+        ts_node_is_null(args)) {
+        return scope;
+    }
+    TSNode params = {};
+    for (TSNode outer = ts_node_parent(def);
+         !ts_node_is_null(outer) && strcmp(ts_node_type(outer), "template_declaration") == 0;
+         outer = ts_node_parent(outer)) {
+        params = ts_node_child_by_field_name(outer, TS_FIELD("parameters"));
+    }
+    uint32_t count = ts_node_is_null(params) ? 0 : ts_node_named_child_count(params);
+    if (count == 0 || ts_node_named_child_count(args) != count) {
+        return scope;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode param = ts_node_named_child(params, i);
+        TSNode name = ts_node_child_by_field_name(param, TS_FIELD("name"));
+        if (ts_node_is_null(name)) {
+            name = ts_node_child_by_field_name(param, TS_FIELD("declarator"));
+        }
+        if (ts_node_is_null(name)) {
+            name = param;
+        }
+        /* `typename... Ts`, `template <class> class C`, `int N`: the name is
+         * the last leaf. */
+        while (strcmp(ts_node_type(name), "identifier") != 0 &&
+               strcmp(ts_node_type(name), "type_identifier") != 0 &&
+               ts_node_named_child_count(name) > 0) {
+            name = ts_node_named_child(name, ts_node_named_child_count(name) - SKIP_ONE);
+        }
+        TSNode arg = ts_node_named_child(args, i);
+        if (strcmp(ts_node_type(arg), "parameter_pack_expansion") == 0) {
+            arg = ts_node_named_child(arg, 0);
+        }
+        if (ts_node_is_null(arg)) {
+            return scope;
+        }
+        uint32_t len = ts_node_end_byte(name) - ts_node_start_byte(name);
+        if (len == 0 || ts_node_end_byte(arg) - ts_node_start_byte(arg) != len ||
+            memcmp(source + ts_node_start_byte(arg), source + ts_node_start_byte(name), len) != 0) {
+            return scope;
+        }
+    }
+    return primary;
+}
+
+char *cbm_cpp_declarator_scope_path(CBMArena *a, TSNode node, const char *source) {
     // Descend the declarator chain to its qualified_identifier, if any.
     TSNode qid = {0};
     TSNode decl = ts_node_child_by_field_name(node, TS_FIELD("declarator"));
@@ -598,29 +712,104 @@ char *cbm_cpp_out_of_line_parent_class(CBMArena *a, TSNode node, const char *sou
         }
         decl = inner;
     }
-    if (ts_node_is_null(qid)) {
-        return NULL;
-    }
-    // The qualified_identifier's `scope` is the parent. For a nested scope
-    // (`ns::Foo`) descend through its `name` field to the innermost segment so
-    // the direct parent ("Foo") is returned, not the outer namespace.
-    TSNode scope = ts_node_child_by_field_name(qid, TS_FIELD("scope"));
-    if (ts_node_is_null(scope)) {
-        return NULL;
-    }
-    for (int depth = 0; depth < DECLARATOR_DEPTH_LIMIT; depth++) {
-        const char *sk = ts_node_type(scope);
-        if (strcmp(sk, "qualified_identifier") != 0 && strcmp(sk, "scoped_identifier") != 0) {
+    char *path = NULL;
+    while (!ts_node_is_null(qid)) {
+        TSNode name = ts_node_child_by_field_name(qid, TS_FIELD("name"));
+        TSNode scope = ts_node_child_by_field_name(qid, TS_FIELD("scope"));
+        if (cbm_c_qualifier_is_recovered(qid)) {
+            /* `API std::string name(...)`: the qualifier so far spells the
+             * return type (upstream e19c8550). */
+            path = NULL;
+        } else if (TSNode err = cbm_find_child_by_kind(qid, "ERROR"); !ts_node_is_null(err)) {
+            /* `API std::string Foo::name(...)`: so it does here, and the scope
+             * that precedes the "::" was set aside as an error. */
+            uint32_t n = ts_node_named_child_count(err);
+            TSNode real = n > 0 ? ts_node_named_child(err, n - SKIP_ONE) : err;
+            path = n > 0 ? cbm_node_text(a, real, source) : NULL;
+        } else if (!ts_node_is_null(scope)) { /* `::f` has none */
+            char *segment = cbm_node_text(a, cpp_class_template_scope(node, scope, source), source);
+            if (segment && segment[0]) {
+                path = path ? cbm_arena_sprintf(a, "%s.%s", path, segment) : segment;
+            }
+        }
+        const char *nk = ts_node_is_null(name) ? "" : ts_node_type(name);
+        if (strcmp(nk, "qualified_identifier") != 0 && strcmp(nk, "scoped_identifier") != 0) {
             break;
         }
-        TSNode name = ts_node_child_by_field_name(scope, TS_FIELD("name"));
-        if (ts_node_is_null(name)) {
+        qid = name;
+    }
+    return path;
+}
+
+/* True when `node` sits in a block of the namespace named by the `len` bytes
+ * at `name`. */
+static bool cpp_in_namespace_named(TSNode node, const char *source, const char *name, size_t len) {
+    for (TSNode up = ts_node_parent(node); !ts_node_is_null(up); up = ts_node_parent(up)) {
+        if (strcmp(ts_node_type(up), "namespace_definition") != 0) {
+            continue;
+        }
+        TSNode ns = ts_node_child_by_field_name(up, TS_FIELD("name"));
+        if (!ts_node_is_null(ns) && ts_node_end_byte(ns) - ts_node_start_byte(ns) == len &&
+            memcmp(source + ts_node_start_byte(ns), name, len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// C++/CUDA: out-of-line method definitions name the function with a qualified
+// declarator (`Foo::bar`, `Outer::Inner::bar`, `ns::Foo::bar`). Return the class
+// path the definition belongs to ("Foo", "Outer.Inner"), or NULL when it is a
+// free function: an unqualified name, or one qualified by namespaces only
+// (`void ns::g()`). Without this, an out-of-line definition -- whose class body
+// lives declaration-only in a header -- would be recorded as a free Function
+// with no link to its class (upstream 3444fca2, 4d720b23).
+//
+// FORK: this fork's definition QNs carry no C++ namespace, so the segments up to
+// the last one the file opens as a namespace are dropped, where upstream keeps
+// them. A namespace only a header opens is not known here: `ns::g` in such a
+// file still reads as a method of a class `ns`. Revisit both when class QNs get
+// their namespaces.
+char *cbm_cpp_out_of_line_parent_class(CBMExtractCtx *ctx, TSNode node) {
+    char *path = cbm_cpp_declarator_scope_path(ctx->arena, node, ctx->source);
+    if (!path || !path[0]) {
+        return NULL;
+    }
+    const char *namespaces = cbm_cpp_namespace_names(ctx);
+    if (!namespaces || !namespaces[0]) {
+        return path;
+    }
+    char *owner = path;
+    const char *prev = NULL;
+    size_t prev_len = 0;
+    int angles = 0;
+    char *seg = path;
+    for (char *p = path;; p++) {
+        if (*p == '<') {
+            angles++;
+        } else if (*p == '>') {
+            angles--;
+        }
+        if (*p != '\0' && (*p != '.' || angles > 0)) {
+            continue;
+        }
+        size_t len = (size_t)(p - seg);
+        /* A name repeated (`Foo::Foo::f`), or the name of the namespace the
+         * definition is written in, is the class of that name. */
+        bool names_class = (prev && prev_len == len && memcmp(prev, seg, len) == 0) ||
+                           !cpp_namespace_listed(namespaces, seg, len) ||
+                           cpp_in_namespace_named(node, ctx->source, seg, len);
+        if (!names_class) {
+            owner = *p ? p + SKIP_ONE : p;
+        }
+        if (!*p) {
             break;
         }
-        scope = name;
+        prev = seg;
+        prev_len = len;
+        seg = p + SKIP_ONE;
     }
-    char *text = cbm_node_text(a, scope, source);
-    return (text && text[0]) ? text : NULL;
+    return owner[0] ? owner : NULL;
 }
 
 // R: resolve function_definition name from parent binary_operator lhs.
@@ -5492,8 +5681,8 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
     // is scoped to its class and whose parent_class links it back (matching the
     // class node QN computed the same way) so DEFINES_METHOD edges resolve.
     if ((ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA) &&
-        strcmp(ts_node_type(node), "function_definition") == 0) {
-        char *scope_name = cbm_cpp_out_of_line_parent_class(a, node, ctx->source);
+        strcmp(ts_node_type(func_node), "function_definition") == 0) {
+        char *scope_name = cbm_cpp_out_of_line_parent_class(ctx, func_node);
         if (scope_name && scope_name[0]) {
             const char *class_qn = cbm_fqn_compute(a, ctx->project, ctx->rel_path, scope_name);
             def.qualified_name = cbm_arena_sprintf(a, "%s.%s", class_qn, name);
