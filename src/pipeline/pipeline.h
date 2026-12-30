@@ -699,6 +699,14 @@ bool cbm_suppress_weak_call(CBMLanguage lang, const CBMCall *call, const char *s
 /* Get the label of a qualified name, or NULL if not found. */
 const char *cbm_registry_label_of(const cbm_registry_t *r, const char *qn);
 
+/* cbm_registry_resolve_lang for a base class: a C++ base clause names a type,
+ * so constructors (`core.formatter.formatter`) and other members of that name
+ * do not compete with it. */
+cbm_resolution_t cbm_registry_resolve_base_lang(const cbm_registry_t *r, const char *base_name,
+                                                const char *module_qn, const char **import_map_keys,
+                                                const char **import_map_vals, int import_map_count,
+                                                CBMLanguage lang);
+
 /* Python: the bare base `base` of the class `class_qn` nested in a class body
  * binds the sibling class of that body (`<enclosing class>.<base>`) when the
  * sibling is defined earlier in the same file (Python evaluates the bases in

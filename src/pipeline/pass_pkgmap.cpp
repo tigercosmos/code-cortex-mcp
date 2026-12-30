@@ -2201,21 +2201,6 @@ static bool node_in_php_file(const cbm_gbuf_node_t *n) {
     return n && n->file_path && cbm_language_for_filename(path_leaf(n->file_path)) == CBM_LANG_PHP;
 }
 
-static bool is_header_include(const char *path) {
-    if (!path || !path[0]) {
-        return false;
-    }
-    static const char *header_exts[] = {".h", ".hh", ".hpp", ".hxx", ".inc", ".inl", ".ipp", NULL};
-    for (const char **ext = header_exts; *ext; ext++) {
-        size_t path_len = strlen(path);
-        size_t ext_len = strlen(*ext);
-        if (path_len > ext_len && strcmp(path + path_len - ext_len, *ext) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
 static bool is_c_family_source(const char *source_rel) {
     if (!source_rel || !source_rel[0]) {
         return false;
@@ -2337,7 +2322,9 @@ static const cbm_gbuf_node_t *resolve_header_include(const cbm_pipeline_ctx_t *c
                                                      const char *source_rel,
                                                      const char *source_file_qn,
                                                      const char *module_path) {
-    if (!is_c_family_source(source_rel) || !is_header_include(module_path)) {
+    /* Whatever its extension: `#include "lapi.c"` and a unity build's .cpp name
+     * a file as a header does (upstream e19c8550). */
+    if (!is_c_family_source(source_rel)) {
         return NULL;
     }
 
@@ -2353,6 +2340,26 @@ static const cbm_gbuf_node_t *resolve_header_include(const cbm_pipeline_ctx_t *c
         free(local);
         if (local_hit) {
             return local_hit;
+        }
+    }
+
+    /* The file of that spelling beside the includer comes first, as for a
+     * compiler: hiredis' `#include "dict.c"` is its own dict.c, not the less
+     * nested src/dict.c the suffix match below prefers. */
+    char spelled[PKGMAP_PATH_BUF];
+    int spelled_len = snprintf(spelled, sizeof(spelled), "./%s", module_path);
+    if (module_path[0] != '.' && spelled_len > 0 && (size_t)spelled_len < sizeof(spelled)) {
+        char *local = cbm_pipeline_normalize_relative_path(source_rel, spelled);
+        char *local_qn =
+            local ? cbm_pipeline_fqn_compute(ctx->project_name, local, "__file__") : NULL;
+        const cbm_gbuf_node_t *beside = local_qn ? cbm_gbuf_find_by_qn(ctx->gbuf, local_qn) : NULL;
+        const bool same_path = beside && beside->label && strcmp(beside->label, "File") == 0 &&
+                               beside->file_path && strcmp(beside->file_path, local) == 0 &&
+                               (!source_file_qn || strcmp(local_qn, source_file_qn) != 0);
+        free(local_qn);
+        free(local);
+        if (same_path) {
+            return beside;
         }
     }
 
@@ -3461,12 +3468,20 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
         return NULL;
     }
 
-    /* Prefer exact header-file nodes for C/C++ includes so same-stem source or
-     * module nodes do not steal the edge target. */
+    /* Prefer exact file nodes for C/C++ includes so same-stem source or module
+     * nodes do not steal the edge target. */
     const cbm_gbuf_node_t *header_target =
         resolve_header_include(ctx, source_rel, source_file_qn, imp->module_path);
     if (header_target) {
         return header_target;
+    }
+    if (is_c_family_source(source_rel)) {
+        /* An #include names a file, never a symbol: <iterator> bound a nested
+         * iterator class and <string.h> a class named string, and the call
+         * fallback then took that class for an included one (upstream 0ca1826e). */
+        const cbm_gbuf_node_t *t =
+            resolve_import_strategies(ctx, source_rel, source_file_qn, imp, namespace_map, false);
+        return t && t->label && strcmp(t->label, "File") == 0 ? t : NULL;
     }
 
     const php_use_shape_t php_use = php_use_shape(source_rel, imp);

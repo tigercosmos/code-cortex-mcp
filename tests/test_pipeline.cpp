@@ -22664,6 +22664,94 @@ TEST(pipeline_cpp_member_call_never_binds_a_free_function) {
     return go_twins("cppmember", cpp_member_call_files, cpp_member_call_check);
 }
 
+/* An #include names a file: <iterator> never binds a class named iterator, and
+ * `#include "x.c"` targets the File, not its Module (upstream 0ca1826e,
+ * e19c8550). */
+static const GoTwinFile cpp_include_files[] = {
+    {"src/kids.hpp", "class Children {\npublic:\n  class iterator { public: int x; };\n};\n"},
+    {"src/lapi.c", "int lua_api(void) { return 1; }\n"},
+    {"src/thing.hpp", "struct Thing;\nThing &get_thing();\n"},
+    {"src/use.cpp", "#include <iterator>\n#include \"thing.hpp\"\n#include \"lapi.c\"\n"
+                    "int use() { return lua_api(); }\n"},
+    {"lib/strings.py", "class iterator:\n    pass\n"},
+    {nullptr, nullptr}};
+
+static int cpp_include_check(sqlite3 *db, const char *mode) {
+    sqlite3_stmt *stmt = nullptr;
+    if (sqlite3_prepare_v2(db,
+                           "SELECT t.label, t.name FROM edges e JOIN nodes s ON s.id=e.source_id "
+                           "JOIN nodes t ON t.id=e.target_id "
+                           "WHERE e.type='IMPORTS' AND s.file_path='src/use.cpp'",
+                           -1, &stmt, nullptr) != SQLITE_OK) {
+        return 1;
+    }
+    int files = 0;
+    int other = 0;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        std::string label = reinterpret_cast<const char *>(sqlite3_column_text(stmt, 0));
+        std::string name = reinterpret_cast<const char *>(sqlite3_column_text(stmt, 1));
+        bool wanted = label == "File" && (name == "thing.hpp" || name == "lapi.c");
+        (wanted ? files : other)++;
+    }
+    sqlite3_finalize(stmt);
+    int call = go_twin_calls(db, "use", "lapi.lua_api", false);
+    printf("  cpp includes (%s): files=%d other=%d call=%d\n", mode, files, other, call);
+    return !(files == 2 && other == 0 && call == 1);
+}
+
+TEST(pipeline_cpp_include_targets_only_the_named_file) {
+    return go_twins("cppinc", cpp_include_files, cpp_include_check);
+}
+
+/* A header reached through another header declares the name as well as a direct
+ * include does: neither a nearer file the caller never includes nor a false
+ * `#include <locale>` target decides. */
+static const GoTwinFile cpp_transitive_files[] = {
+    {"lib/core.h", "struct fmtr { fmtr() {} int x; };\nint emit(int v);\n"
+                   "inline int emit(int v) { return v; }\nstruct list { int n; };\n"},
+    /* `struct list` above does not vouch for the builtin `list.append`. */
+    {"tool.py", "def f():\n    xs = []\n    xs.append(1)\n    return xs\n"},
+    {"app/other.c", "struct move { int append; };\n"},
+    {"core.h", "inline int unrelated() { return 0; }\n"},
+    /* The stray brace makes everything after the guard one ERROR node. */
+    {"lib/mid.h", "#ifndef MID_H\n#define MID_H\n#include \"core.h\"\n"
+                  "int broken( { ;\n}}}\nclass {{{\n#endif\n"},
+    {"app/near.h", "struct fmtr { int y; };\ninline int emit(char v) { return v; }\n"},
+    {"app/use.cc", "#include <locale>\n#include \"../lib/mid.h\"\n"
+                   "struct mine : public fmtr { int z; };\n"
+                   "template <class T> int go(T t) { return emit(t.x); }\n"
+                   "int grow(int n) {\n  int append = n;\n  append = append + 1;\n"
+                   "  return append;\n}\n"},
+    {nullptr, nullptr}};
+
+static int cpp_transitive_check(sqlite3 *db, const char *mode) {
+    int right = go_twin_calls(db, "go", "lib.core.emit", false);
+    int wrong = go_twin_calls(db, "go", "app.near.emit", false);
+    auto count = [db](const char *sql) {
+        int n = -1;
+        sqlite3_stmt *stmt = nullptr;
+        if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) == SQLITE_OK &&
+            sqlite3_step(stmt) == SQLITE_ROW) {
+            n = sqlite3_column_int(stmt, 0);
+        }
+        sqlite3_finalize(stmt);
+        return n;
+    };
+    int base = count("SELECT COUNT(*) FROM edges e JOIN nodes s ON s.id=e.source_id "
+                     "JOIN nodes t ON t.id=e.target_id WHERE e.type='INHERITS' "
+                     "AND s.name='mine' AND t.qualified_name LIKE '%.lib.core.fmtr'");
+    int builtin = count("SELECT COUNT(*) FROM edges e JOIN nodes s ON s.id=e.source_id "
+                        "JOIN nodes t ON t.id=e.target_id WHERE s.name='grow' "
+                        "AND t.qualified_name='builtins.list.append'");
+    printf("  cpp transitive include (%s): right=%d wrong=%d base=%d builtin=%d\n", mode, right,
+           wrong, base, builtin);
+    return !(right == 1 && wrong == 0 && base == 1 && builtin == 0);
+}
+
+TEST(pipeline_cpp_transitive_include_decides_between_candidates) {
+    return go_twins("cpptrans", cpp_transitive_files, cpp_transitive_check);
+}
+
 SUITE(pipeline) {
     RUN_TEST(pipeline_python_bare_call_skips_method_guess);
     RUN_TEST(pipeline_python_class_body_call_keeps_sibling_method);
@@ -22680,6 +22768,8 @@ SUITE(pipeline) {
     /* end of the Python resolution block */
     RUN_TEST(pipeline_cpp_conditional_members);
     RUN_TEST(pipeline_cpp_member_call_never_binds_a_free_function);
+    RUN_TEST(pipeline_cpp_include_targets_only_the_named_file);
+    RUN_TEST(pipeline_cpp_transitive_include_decides_between_candidates);
     RUN_TEST(pipeline_cpp_out_of_line_definitions_belong_to_their_class);
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound);
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound_parallel);

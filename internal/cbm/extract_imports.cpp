@@ -995,7 +995,10 @@ static bool is_c_include_container(const char *kind) {
     return strcmp(kind, "preproc_if") == 0 || strcmp(kind, "preproc_ifdef") == 0 ||
            strcmp(kind, "preproc_else") == 0 || strcmp(kind, "preproc_elif") == 0 ||
            strcmp(kind, "preproc_elifdef") == 0 || strcmp(kind, "linkage_specification") == 0 ||
-           strcmp(kind, "declaration_list") == 0;
+           strcmp(kind, "declaration_list") == 0 ||
+           /* A header the grammar cannot parse is one ERROR from its include guard
+            * to its end (fmt's format.h); its directives are whole all the same. */
+           strcmp(kind, "ERROR") == 0;
 }
 
 /* Collect the includes among `parent`'s children, descending into

@@ -507,6 +507,14 @@ int cbm_pipeline_pass_usages(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *fil
         build_import_map(ctx, rel, result, &imp_keys, &imp_vals, &imp_count);
 
         cbm_registry_index_file_begin(ctx->gbuf, rel);
+        /* C/C++: include evidence, as in pass_calls.cpp; pass_parallel.cpp's
+         * scope covers every kind of reference. */
+        if (files[i].language == CBM_LANG_C || files[i].language == CBM_LANG_CPP) {
+            char *file_qn = cbm_pipeline_fqn_compute(ctx->project_name, rel, "__file__");
+            cbm_registry_include_scope_begin(ctx->gbuf, cbm_gbuf_find_by_qn(ctx->gbuf, file_qn));
+            free(file_qn);
+        }
+
         char *module_qn = cbm_pipeline_fqn_module_dir(ctx->project_name, rel,
                                                       pu_module_is_dir(files[i].language));
 
@@ -521,6 +529,7 @@ int cbm_pipeline_pass_usages(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *fil
 
         cbm_registry_index_file_end();
         free(module_qn);
+        cbm_registry_include_scope_end();
         free_import_map(imp_keys, imp_vals, imp_count);
         if (result_owned) {
             cbm_free_result(result);

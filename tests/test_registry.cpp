@@ -423,6 +423,22 @@ TEST(registry_cpp_member_call_never_binds_a_free_function) {
     PASS();
 }
 
+/* `operator std::string` was filed under `string`, so every std::string(x) call
+ * bound it (upstream 0ca1826e). */
+TEST(registry_cpp_type_name_call_never_binds_a_conversion_operator) {
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add(r, "operator std::string", "proj.box.Box.operator std::string", "Method",
+                     false);
+    const char *const callees[] = {"string", "std::string"};
+    for (const char *callee : callees) {
+        cbm_resolution_t res = cbm_registry_resolve_call_lang(r, callee, "proj.app", NULL, NULL, 0,
+                                                              CBM_LANG_CPP);
+        ASSERT_NULL(res.qualified_name);
+    }
+    cbm_registry_free(r);
+    PASS();
+}
+
 TEST(registry_label_of) {
     cbm_registry_t *r = cbm_registry_new();
     cbm_registry_add(r, "Foo", "proj.pkg.Foo", "Class");
@@ -2986,6 +3002,7 @@ SUITE(registry) {
     RUN_TEST(registry_test_caller_keeps_penalty_outside_its_scope);
     RUN_TEST(registry_cpp_namespace_qualifier_restricts_candidates);
     RUN_TEST(registry_cpp_member_call_never_binds_a_free_function);
+    RUN_TEST(registry_cpp_type_name_call_never_binds_a_conversion_operator);
     RUN_TEST(registry_test_caller_ranks_its_own_language);
     RUN_TEST(registry_label_of);
     RUN_TEST(registry_find_by_name);

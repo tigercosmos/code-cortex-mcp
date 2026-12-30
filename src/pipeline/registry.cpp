@@ -122,6 +122,12 @@ struct cbm_registry {
 static const char *simple_name(const char *qn) {
     const char *dot = strrchr(qn, '.');
     const char *seg = dot ? dot + SKIP_ONE : qn;
+    /* A C++ conversion operator keeps its whole name: `operator std::string`
+     * is no `string` that a `std::string(x)` call could mean. */
+    const char *op = strstr(seg, "operator ");
+    if (op && (op == seg || (op - seg >= 2 && op[-1] == ':' && op[-2] == ':'))) {
+        return op;
+    }
     /* Find the last "::" and, if it sits after the last '.', use the
      * segment following it. */
     const char *colons = NULL;
@@ -1994,6 +2000,9 @@ static cbm_resolution_t resolve_index_file_name(const cbm_registry_t *r, const c
     return (cbm_resolution_t){qn, "same_module", CONF_SAME_MODULE, REG_RESOLVED};
 }
 
+static int filter_include_closure(const cbm_registry_t *r, const qn_array_t *arr, const char **out,
+                                  int max_out);
+
 /* Strategy 4: multiple candidates with import filtering. */
 static cbm_resolution_t resolve_multi_with_imports(const cbm_registry_t *r, const qn_array_t *arr,
                                                    const char *module_qn, const char **import_vals,
@@ -2005,6 +2014,11 @@ static cbm_resolution_t resolve_multi_with_imports(const cbm_registry_t *r, cons
         if (is_import_reachable(arr->items[i], import_vals, import_count)) {
             filtered[fcount++] = arr->items[i];
         }
+    }
+    if (fcount == 0) {
+        /* C and C++: the import map holds the direct includes only; a header
+         * they include declares the name for the caller just as well. */
+        fcount = filter_include_closure(r, arr, filtered, CBM_SZ_256);
     }
     if (fcount == SKIP_ONE) {
         double conf = candidate_count_penalty(CONF_SUFFIX_MATCH, arr->count);
@@ -2703,7 +2717,9 @@ static bool include_closure_reaches(const cbm_registry_t *r, const char *chosen)
     if (_inc_unbounded) {
         return true;
     }
-    if (!_inc_closure) {
+    /* A Python builtin is no C name, though a header may declare a `list` that
+     * the owner lookup below would take for `builtins.list`. */
+    if (!_inc_closure || strncmp(chosen, "builtins.", strlen("builtins.")) == 0) {
         return false;
     }
     if (include_closure_defines(chosen)) {
@@ -2732,6 +2748,23 @@ static bool include_closure_reaches(const cbm_registry_t *r, const char *chosen)
         }
     }
     return false;
+}
+
+/* The candidates the caller's include closure declares (at most `max_out`), 0
+ * without an include scope or with a closure that could not be finished. */
+static int filter_include_closure(const cbm_registry_t *r, const qn_array_t *arr, const char **out,
+                                  int max_out) {
+    int n = 0;
+    for (int i = 0; _inc_gbuf && i < arr->count && n < max_out; i++) {
+        bool reached = include_closure_reaches(r, arr->items[i]);
+        if (_inc_unbounded) {
+            return 0;
+        }
+        if (reached) {
+            out[n++] = arr->items[i];
+        }
+    }
+    return n;
 }
 
 static bool value_receiver_blind(const cbm_registry_t *r, const qn_array_t *arr,
@@ -3039,8 +3072,14 @@ static cbm_resolution_t resolve_name_candidates(const cbm_registry_t *r, const q
         }
         return res;
     }
+    /* C and C++: no include maps to a module, but the headers still decide. */
+    const char *reached[REG_MAX_CANDIDATES];
+    const int reached_count = filter_include_closure(r, arr, reached, REG_MAX_CANDIDATES);
     const char *best =
-        best_by_import_distance(r, (const char **)arr->items, arr->count, module_qn, caller_test);
+        reached_count > 0
+            ? best_by_import_distance(r, reached, reached_count, module_qn, caller_test)
+            : best_by_import_distance(r, (const char **)arr->items, arr->count, module_qn,
+                                      caller_test);
     if (best) {
         if (!receiver_chain_admits(callee_name, best, lang) ||
             (gate != GATE_OFF &&
@@ -3357,6 +3396,17 @@ static uint8_t python_bare_rule(const cbm_registry_t *r, const char *name, const
         rule |= NAME_RULE_PY_WRITE;
     }
     return rule;
+}
+
+cbm_resolution_t cbm_registry_resolve_base_lang(const cbm_registry_t *r, const char *base_name,
+                                                const char *module_qn, const char **import_map_keys,
+                                                const char **import_map_vals, int import_map_count,
+                                                CBMLanguage lang) {
+    bool cpp = lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA;
+    return registry_resolve_scoped(r, base_name, module_qn, import_map_keys, import_map_vals,
+                                   import_map_count, lang_scope_len(module_qn, lang),
+                                   (uint8_t)(cpp ? NAME_RULE_C_CALL : NAME_RULE_ANY),
+                                   CBM_LANG_COUNT, NULL);
 }
 
 cbm_resolution_t cbm_registry_resolve_ref(const cbm_registry_t *r, const char *ref_name,
