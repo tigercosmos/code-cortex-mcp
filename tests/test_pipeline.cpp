@@ -19705,6 +19705,102 @@ TEST(pipeline_cpp_call_through_base_in_another_file) {
     PASS();
 }
 
+/* A bare C++ call reaches a class's member only from inside that class, a class
+ * nested in it, or one derived from it. `free(p)` in a free function bound
+ * QueueTraits.free by name alone. The edge is dropped only where nothing about
+ * the caller or the class is in doubt; the kept shapes are the calls a stricter
+ * rule loses. Sequential and parallel resolver. */
+static void write_cpp_foreign_member_fixture(const char *tmp) {
+    write_temp_file(tmp, "q/traits.h",
+                    "#pragma once\n"
+                    "typedef int (*Handler)(int);\n"
+                    "struct QueueTraits { static void free(void* p) {} void solo() {}\n"
+                    "  Handler hook; };\n");
+    write_temp_file(tmp, "app/plain.cpp",
+                    "#include <cstdlib>\n"
+                    "void plain(void* p) { free(p); }\n"
+                    "struct Reader { void done(void* p) { free(p); } };\n"
+                    "struct Outer { struct Inner { void in(void* p) { free(p); } }; };\n"
+                    "void moved(int x) { elsewhere::hook(x); }\n"
+                    "struct Other { void go() { hook(1); } };\n");
+    /* A class with a base may inherit the member: this base is not indexed. */
+    write_temp_file(tmp, "keep/derived.cpp",
+                    "struct Derived : vendor::Unknown { void go() { solo(); hook(1); } };\n");
+    /* The member's own class, a nested class, a qualified Field. */
+    write_temp_file(tmp, "keep/own.cpp",
+                    "struct Own { static Handler cb; int run() { return cb(1); }\n"
+                    "  struct In { int run2() { return cb(2); } }; };\n"
+                    "int outside() { return Own::cb(3); }\n");
+    /* run() calls a virtual a derived class defines. */
+    write_temp_file(tmp, "keep/task.h",
+                    "struct Flow { void run() { stage(); } virtual void stage() = 0; };\n"
+                    "struct Impl : Flow { void stage() override {} };\n");
+    /* A test body is a member of a class derived from its fixture. */
+    write_temp_file(tmp, "t/fix_test.cc",
+                    "#include <gtest/gtest.h>\n"
+                    "#include \"../q/traits.h\"\n"
+                    "class Fix : public testing::Test { public: void arrange() {} };\n"
+                    "class Fix2 : public Fix {};\n"
+                    "TEST_F(Fix, Own) { arrange(); }\n"
+                    "TEST_F(Fix2, Inherited) { arrange(); }\n"
+                    "TEST_F(Fix, Foreign) { solo(); }\n"
+                    "TEST(Plain, Foreign) { solo(); }\n");
+}
+
+static int check_cpp_foreign_member(cbm_store_t *s, const char *project, bool parallel) {
+    static const CppCallRow rows[] = {
+        {".app.plain.plain", ".q.traits.QueueTraits.free", NULL, 0},
+        {".app.plain.Reader.done", ".q.traits.QueueTraits.free", NULL, 0},
+        {".app.plain.Outer.Inner.in", ".q.traits.QueueTraits.free", NULL, 0},
+        {".app.plain.moved", ".q.traits.QueueTraits.hook", NULL, 0},
+        {".app.plain.Other.go", ".q.traits.QueueTraits.hook", NULL, 0},
+        {".t.fix_test.TEST_F_Fix_Foreign", ".q.traits.QueueTraits.solo", NULL, 0},
+        {".t.fix_test.TEST_Plain_Foreign", ".q.traits.QueueTraits.solo", NULL, 0},
+        {".keep.derived.Derived.go", ".q.traits.QueueTraits.solo", NULL, 1},
+        {".keep.derived.Derived.go", ".q.traits.QueueTraits.hook", NULL, 1},
+        {".keep.own.Own.run", ".keep.own.Own.cb", NULL, 1},
+        {".keep.own.Own.In.run2", ".keep.own.Own.cb", NULL, 1},
+        {".keep.own.outside", ".keep.own.Own.cb", NULL, 1},
+        {".keep.task.Flow.run", ".keep.task.Impl.stage", NULL, 1},
+        {".t.fix_test.TEST_F_Fix_Own", ".t.fix_test.Fix.arrange", NULL, 1},
+        {".t.fix_test.TEST_F_Fix2_Inherited", ".t.fix_test.Fix.arrange", NULL, 1},
+    };
+    return check_cpp_call_rows(s, project, parallel, rows, sizeof(rows) / sizeof(rows[0]));
+}
+
+TEST(pipeline_cpp_bare_call_never_binds_a_foreign_member) {
+    ASSERT_EQ(gt_run_fixture("/tmp/cbm_cpp_foreign_XXXXXX", write_cpp_foreign_member_fixture, false,
+                             check_cpp_foreign_member),
+              0);
+    ASSERT_EQ(gt_run_fixture("/tmp/cbm_cpp_foreignp_XXXXXX", write_cpp_foreign_member_fixture, true,
+                             check_cpp_foreign_member),
+              0);
+    PASS();
+}
+
+/* A definition a parse error may have distorted refuses nothing. */
+TEST(cpp_definitions_near_a_parse_error_are_uncertain) {
+    static const char src[] = "struct Clean { void ok() {} };\n"
+                              "struct Odd : decltype(make()) { void odd() {} };\n";
+    CBMFileResult *r = cbm_extract_file(src, (int)strlen(src), CBM_LANG_CPP, "p", "a.cpp", 0,
+                                        NULL, NULL);
+    ASSERT_NOT_NULL(r);
+    int clean = 0;
+    int uncertain = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (strcmp(d->name, "Clean") == 0 || strcmp(d->name, "ok") == 0) {
+            clean += d->uncertain == NULL;
+        } else if (strcmp(d->name, "Odd") == 0 || strcmp(d->name, "odd") == 0) {
+            uncertain += d->uncertain && strcmp(d->uncertain, "parse") == 0;
+        }
+    }
+    cbm_free_result(r);
+    ASSERT_EQ(clean, 2);
+    ASSERT_EQ(uncertain, 2); /* the class whose base is unread, and its method */
+    PASS();
+}
+
 /* The preprocessed view of a C file reads a function whose name a macro
  * rewrites (`#define luaI_openlib luaL_openlib`, redis's lauxlib.c; xxhash's
  * XXH_NAME2 renames) under the expanded name, which no node carries: every
@@ -22534,6 +22630,8 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_cpp_variable_constructed_from_variables_is_typed);
     RUN_TEST(pipeline_cpp_member_template_call_never_binds_by_name);
     RUN_TEST(pipeline_cpp_call_through_base_in_another_file);
+    RUN_TEST(pipeline_cpp_bare_call_never_binds_a_foreign_member);
+    RUN_TEST(cpp_definitions_near_a_parse_error_are_uncertain);
     RUN_TEST(pipeline_c_macro_renamed_function_has_one_caller);
     RUN_TEST(pipeline_cpp_crlf_string_splice_both_drivers_issue1546);
     RUN_TEST(pipeline_c_include_lookup_uses_repo_root);

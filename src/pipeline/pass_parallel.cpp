@@ -545,6 +545,7 @@ static void build_def_props(char *buf, size_t bufsize, const CBMDefinition *def)
     /* A generated member's mark (cbm.h CBM_PROP_GENERATED). Early, so it can
      * never be squeezed out: the incremental registry seed reads it back. */
     append_json_string(buf, bufsize, &pos, CBM_PROP_GENERATED, def->generated);
+    append_json_string(buf, bufsize, &pos, CBM_PROP_UNCERTAIN, def->uncertain);
     /* A Retrofit client request (upstream a031122a); the route pass turns it
      * into an HTTP_CALLS edge. Early for the same reason. */
     append_json_string(buf, bufsize, &pos, "client_route_path", def->client_route_path);
@@ -830,6 +831,7 @@ static char *pp_props_buf(const CBMDefinition *def, char *stack, size_t *size) {
         need += strlen("variants") + strlen(def->variants) + PP_JSON_FIELD_OVERHEAD;
     }
     need += pp_str_field_len(CBM_PROP_GENERATED, def->generated) +
+            pp_str_field_len(CBM_PROP_UNCERTAIN, def->uncertain) +
             pp_str_field_len("client_route_path", def->client_route_path) +
             pp_str_field_len(CBM_PROP_GRPC_SERVICE, def->grpc_service);
     need += pp_str_field_len("signature", def->signature) +
@@ -3247,6 +3249,13 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
              * definition of a _test.go file. */
             emit_xlang_refused_route(ws->local_edge_buf, source_node, call, module_qn, rc->registry,
                                      rc->main_gbuf, imp_keys, imp_vals, imp_count, lang);
+            continue;
+        }
+        /* Same guard as pass_calls.cpp: a C++ call whose name alone found a
+         * member of a class the caller is provably no part of. */
+        if (target_node && target_node != lsp_target && source_node->id != target_node->id &&
+            cbm_cpp_suppress_foreign_member_call(rc->main_gbuf, lang, module_qn, call->callee_name,
+                                                 source_node, target_node, res.strategy)) {
             continue;
         }
         /* A textual resolution that landed on a struct Field: refused across

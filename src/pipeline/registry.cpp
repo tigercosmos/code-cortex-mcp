@@ -37,6 +37,9 @@ enum { REG_MAX_CANDIDATES = 256 };
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <string>
+#include <string_view>
+#include <vector>
 
 /* Confidence score → human-readable band label. */
 #define CONF_BAND_HIGH 0.7
@@ -3437,6 +3440,232 @@ cbm_field_call_policy_t cbm_call_onto_field_policy(CBMLanguage caller_lang, cons
         return CBM_FIELD_CALL_BY_OWNER;
     }
     return caller_lang == CBM_LANG_C ? CBM_FIELD_CALL_DROP : CBM_FIELD_CALL_KEEP;
+}
+
+/* ── C++ calls bound by name onto a class member ─────────────────── */
+
+static bool node_has_prop(const cbm_gbuf_node_t *node, const char *quoted_key) {
+    return node->properties_json && strstr(node->properties_json, quoted_key);
+}
+
+/* Read without doubt: no parse trouble, and one definition behind the QN. A
+ * typedef ("Type") names another class. */
+static bool cpp_node_is_certain(const cbm_gbuf_node_t *node) {
+    return !node_has_prop(node, "\"" CBM_PROP_UNCERTAIN "\":") &&
+           !node_has_prop(node, "\"variants\":") && strcmp(node->label, "Type") != 0;
+}
+
+/* The node at `qn` without its last segment (split outside template brackets,
+ * at '.' or "::"); *parent_len is the length left. NULL when nothing is there. */
+static const cbm_gbuf_node_t *cpp_enclosing_node(const cbm_gbuf_t *gbuf, std::string_view qn,
+                                                 size_t *parent_len) {
+    int depth = 0;
+    size_t cut = 0;
+    for (size_t i = 0; i < qn.size(); i++) {
+        if (qn[i] == '<') {
+            depth++;
+        } else if (qn[i] == '>' && depth > 0) {
+            depth--;
+        } else if (depth == 0 && (qn[i] == '.' || qn.substr(i, 2) == "::")) {
+            cut = i;
+            i += qn[i] == ':';
+        }
+    }
+    *parent_len = depth == 0 ? cut : 0;
+    return *parent_len ? cbm_gbuf_find_by_qn(gbuf, std::string(qn.substr(0, cut)).c_str()) : NULL;
+}
+
+/* The one class named `name`; NULL for none or several (*count tells). */
+static const cbm_gbuf_node_t *cpp_only_type_named(const cbm_gbuf_t *gbuf, std::string_view name,
+                                                  int *count) {
+    const cbm_gbuf_node_t **nodes = NULL;
+    int n = 0;
+    const cbm_gbuf_node_t *type = NULL;
+    *count = 0;
+    if (cbm_gbuf_find_by_name(gbuf, std::string(name).c_str(), &nodes, &n) == 0) {
+        for (int i = 0; i < n; i++) {
+            if (nodes[i] && cbm_label_is_type_like(nodes[i]->label)) {
+                type = nodes[i];
+                ++*count;
+            }
+        }
+    }
+    return *count == 1 ? type : NULL;
+}
+
+/* The class name without template arguments: a specialization is taken for its
+ * primary template. */
+static std::string_view cpp_class_name(const cbm_gbuf_node_t *type) {
+    std::string_view name = type->name ? type->name : "";
+    return name.substr(0, name.find('<'));
+}
+
+/* The bases in the class's `base_classes`, as written. */
+static std::vector<std::string_view> cpp_bases(const cbm_gbuf_node_t *type) {
+    static const char key[] = "\"base_classes\":[";
+    std::vector<std::string_view> bases;
+    const char *p = type->properties_json ? strstr(type->properties_json, key) : NULL;
+    for (p = p ? p + sizeof(key) - 1 : ""; *p == '"';) {
+        const char *end = strchr(++p, '"');
+        if (!end) {
+            break;
+        }
+        bases.emplace_back(p, (size_t)(end - p));
+        p = end + 1;
+        p += *p == ',';
+    }
+    return bases;
+}
+
+/* Every base of the class is GoogleTest's own. */
+static bool cpp_only_gtest_bases(const cbm_gbuf_node_t *type) {
+    for (std::string_view base : cpp_bases(type)) {
+        if (base.starts_with("::")) {
+            base.remove_prefix(2);
+        }
+        if (base != "testing::Test" && base != "testing::TestWithParam" &&
+            base != "testing::WithParamInterface") {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* `type` derives from a class named `name`, by the names of its bases. */
+static bool cpp_derives_from(const cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *type,
+                             std::string_view name, int depth) {
+    enum { MAX_DEPTH = 6 };
+    for (std::string_view base : cpp_bases(type)) {
+        size_t colons = base.rfind("::");
+        base.remove_prefix(colons == std::string_view::npos ? 0 : colons + 2);
+        if (base == name) {
+            return true;
+        }
+        int count = 0;
+        const cbm_gbuf_node_t *next = cpp_only_type_named(gbuf, base, &count);
+        if (count > 1 ||
+            (next && depth < MAX_DEPTH && cpp_derives_from(gbuf, next, name, depth + 1))) {
+            return true; /* several classes of that name: not ruled out */
+        }
+    }
+    return false;
+}
+
+/* `caller` is a function outside every class. True when it is no GoogleTest
+ * body, or one whose fixture is one clean class unrelated to `owner`. The node
+ * is named `<macro>_<fixture>_<test>`; the fixture is the only prefix of the
+ * rest that names a class. */
+static bool cpp_function_is_foreign(const cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *caller,
+                                    const cbm_gbuf_node_t *owner) {
+    std::string_view name = caller->name ? caller->name : "";
+    if (!name.starts_with("TEST_") && !name.starts_with("TYPED_TEST_")) {
+        return true;
+    }
+    /* Every body derives from testing::Test, whose members a repository that
+     * holds GoogleTest defines. */
+    if (strcmp(owner->name, "Test") == 0 || strcmp(owner->name, "TestWithParam") == 0 ||
+        strcmp(owner->name, "WithParamInterface") == 0) {
+        return false;
+    }
+    bool has_fixture = false;
+    for (std::string_view macro : {"TYPED_TEST_P_", "TYPED_TEST_", "TEST_F_", "TEST_P_"}) {
+        if (name.starts_with(macro)) {
+            name.remove_prefix(macro.size());
+            has_fixture = true;
+            break;
+        }
+    }
+    if (!has_fixture) {
+        return true; /* TEST names a suite, not a class */
+    }
+    const cbm_gbuf_node_t *fixture = NULL;
+    for (size_t cut = name.find('_'); cut != std::string_view::npos;
+         cut = name.find('_', cut + 1)) {
+        int count = 0;
+        const cbm_gbuf_node_t *type = cpp_only_type_named(gbuf, name.substr(0, cut), &count);
+        if (count > 1 || (type && fixture)) {
+            return false;
+        }
+        fixture = type ? type : fixture;
+    }
+    return fixture && fixture != owner && cpp_node_is_certain(fixture) &&
+           cpp_only_gtest_bases(fixture);
+}
+
+bool cbm_cpp_suppress_foreign_member_call(const cbm_gbuf_t *gbuf, CBMLanguage caller_lang,
+                                          const char *module_qn, const char *callee_text,
+                                          const cbm_gbuf_node_t *caller,
+                                          const cbm_gbuf_node_t *target, const char *strategy) {
+    if ((caller_lang != CBM_LANG_CPP && caller_lang != CBM_LANG_CUDA) || !gbuf || !module_qn ||
+        !callee_text || !strategy || !caller || !caller->label || !caller->qualified_name ||
+        !target || !target->label || !target->qualified_name || strchr(callee_text, '.') ||
+        strstr(callee_text, "->")) {
+        return false;
+    }
+    bool field = strcmp(target->label, "Field") == 0;
+    if (!field &&
+        ((strcmp(target->label, "Method") != 0 && strcmp(target->label, "OverloadSet") != 0) ||
+         (strcmp(strategy, "unique_name") != 0 && strcmp(strategy, "suffix_match") != 0))) {
+        return false;
+    }
+    /* The class at the target's scope; a namespace function stored as Method
+     * has none. */
+    size_t owner_len = 0;
+    const cbm_gbuf_node_t *owner = cpp_enclosing_node(gbuf, target->qualified_name, &owner_len);
+    if (!owner || !owner->name || !cbm_label_is_type_like(owner->label) ||
+        !cpp_node_is_certain(owner) ||
+        (!field && (node_has_prop(target, "\"" CBM_PROP_UNCERTAIN "\":") ||
+                    (target->name && cpp_class_name(owner) == target->name)))) {
+        return false; /* unclear, or a constructor call */
+    }
+    std::string_view callee = callee_text;
+    if (size_t colons = callee.rfind("::"); colons != std::string_view::npos) {
+        if (!field) {
+            return false;
+        }
+        std::string_view scope = callee.substr(0, colons);
+        scope = scope.substr(0, scope.find('<'));
+        size_t inner = scope.rfind("::");
+        scope.remove_prefix(inner == std::string_view::npos ? 0 : inner + 2);
+        int count = 0;
+        const cbm_gbuf_node_t *named = cpp_only_type_named(gbuf, scope, &count);
+        return scope != cpp_class_name(owner) &&
+               (count == 0 || (named && cpp_node_is_certain(named) &&
+                               !node_has_prop(named, "\"base_classes\":")));
+    }
+    if ((strcmp(caller->label, "Function") != 0 && strcmp(caller->label, "Method") != 0) ||
+        node_has_prop(caller, "\"" CBM_PROP_UNCERTAIN "\":")) {
+        return false;
+    }
+    std::string_view qn = caller->qualified_name;
+    size_t module_len = strlen(module_qn);
+    if (!qn.starts_with(module_qn) || qn.size() <= module_len || qn[module_len] != '.') {
+        return false;
+    }
+    int classes = 0;
+    for (;;) {
+        size_t len = 0;
+        const cbm_gbuf_node_t *scope = cpp_enclosing_node(gbuf, qn, &len);
+        if (len <= module_len) {
+            break;
+        }
+        qn = qn.substr(0, len);
+        if (scope && cbm_label_is_type_like(scope->label)) {
+            /* The owner itself, a class with bases, or one the owner derives
+             * from (`run()` calls a virtual hook() a derived class defines). */
+            if (cpp_class_name(scope) == cpp_class_name(owner) || !cpp_node_is_certain(scope) ||
+                node_has_prop(scope, "\"base_classes\":") ||
+                (!field && cpp_derives_from(gbuf, owner, cpp_class_name(scope), 0))) {
+                return false;
+            }
+            classes++;
+        }
+    }
+    if (classes > 0) {
+        return true;
+    }
+    /* A Method whose class is not at its scope could be a member of anything. */
+    return strcmp(caller->label, "Function") == 0 && cpp_function_is_foreign(gbuf, caller, owner);
 }
 
 bool cbm_c_member_binds_by_owner(bool is_c, bool is_member_access) {

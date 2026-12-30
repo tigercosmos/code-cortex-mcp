@@ -931,6 +931,12 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
     if (!target_node || source_node->id == target_node->id) {
         return 0;
     }
+    /* A C++ call whose name alone found a member of a class the caller is
+     * provably no part of. MUST match pass_parallel.cpp exactly. */
+    if (cbm_cpp_suppress_foreign_member_call(ctx->gbuf, lang, module_qn, call->callee_name,
+                                             source_node, target_node, res.strategy)) {
+        return 0;
+    }
     /* A call that resolved onto a struct Field: refused across languages and
      * for a bare C call; a C/C++ member call takes the Field its object's type
      * names instead of the one the member name happened to find, and with an

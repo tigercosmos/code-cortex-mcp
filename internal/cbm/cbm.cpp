@@ -3798,6 +3798,7 @@ static void reloc_definition(CBMArena *dst, const CBMArena *scratch, CBMDefiniti
     d->go_embedded = reloc_str(dst, scratch, d->go_embedded);
     d->go_type_params = reloc_str(dst, scratch, d->go_type_params);
     d->grpc_service = reloc_str(dst, scratch, d->grpc_service);
+    d->uncertain = reloc_str(dst, scratch, d->uncertain);
     d->decorators = reloc_str_array(dst, scratch, d->decorators);
     d->base_classes = reloc_str_array(dst, scratch, d->base_classes);
     d->param_names = reloc_str_array(dst, scratch, d->param_names);
@@ -4354,6 +4355,71 @@ static TSTree *groovy_retry_doc_parse(CBMArena *a, TSParser *parser, TSTree *tre
         ts_tree_delete(retry);
     }
     return tree;
+}
+
+/* Mark the C++ definitions a parse error may have distorted (cbm.h
+ * CBMDefinition.uncertain): each whose lines overlap an ERROR or MISSING region
+ * of the raw parse, and everything inside a type marked so, by line or by
+ * qualified name. With more regions than are recorded, all of them. */
+static void cbm_mark_uncertain_defs(CBMFileResult *result, TSNode root, const char *source,
+                                    int source_len) {
+    if (result->defs.count <= 0 || !ts_node_has_error(root)) {
+        return;
+    }
+    static const char parse[] = "parse";
+    cbm_error_regions_t regs = {};
+    if (strcmp(ts_node_type(root), "ERROR") == 0) {
+        cbm_error_regions_push(&regs, root);
+    } else {
+        cbm_collect_error_regions(root, &regs, source, source_len);
+    }
+    std::vector<const CBMDefinition *> types;
+    std::unordered_set<std::string_view> type_names;
+    for (int i = 0; i < result->defs.count; i++) {
+        CBMDefinition *d = &result->defs.items[i];
+        bool hit = regs.dropped > 0;
+        for (int r = 0; r < regs.count && !hit; r++) {
+            hit = d->start_line <= regs.ends[r] && d->end_line >= regs.starts[r];
+        }
+        if (!hit) {
+            continue;
+        }
+        d->uncertain = parse;
+        if (d->qualified_name && cbm_label_is_type_like(d->label)) {
+            types.push_back(d);
+            type_names.insert(d->qualified_name);
+        }
+    }
+    if (types.empty()) {
+        return;
+    }
+    /* Disjoint line ranges of the marked types, for one lookup a definition. */
+    std::ranges::sort(types, {}, &CBMDefinition::start_line);
+    std::vector<std::pair<uint32_t, uint32_t>> spans;
+    for (const CBMDefinition *t : types) {
+        if (!spans.empty() && t->start_line <= spans.back().second) {
+            spans.back().second = std::max(spans.back().second, (uint32_t)t->end_line);
+        } else {
+            spans.emplace_back(t->start_line, t->end_line);
+        }
+    }
+    for (int i = 0; i < result->defs.count; i++) {
+        CBMDefinition *d = &result->defs.items[i];
+        if (d->uncertain) {
+            continue;
+        }
+        auto after = std::ranges::upper_bound(spans, (uint32_t)d->start_line, {},
+                                              &std::pair<uint32_t, uint32_t>::first);
+        bool inside = after != spans.begin() && std::prev(after)->second >= d->start_line;
+        std::string_view qn = d->qualified_name ? d->qualified_name : "";
+        for (size_t dot = qn.rfind('.'); !inside && dot != std::string_view::npos && dot > 0;
+             dot = qn.rfind('.', dot - 1)) {
+            inside = type_names.count(qn.substr(0, dot)) != 0;
+        }
+        if (inside) {
+            d->uncertain = parse;
+        }
+    }
 }
 
 static CBMFileResult *extract_file_impl_body(const char *source, int source_len,
@@ -5290,6 +5356,9 @@ static CBMFileResult *extract_file_impl_body(const char *source, int source_len,
     /* The def list is final here (raw walk, preprocessed and projection rescues). */
     if (cbm_is_c_preprocessor_lang(language)) {
         cbm_mark_def_variants(result);
+    }
+    if (language == CBM_LANG_CPP || language == CBM_LANG_CUDA) {
+        cbm_mark_uncertain_defs(result, root, source, source_len);
     }
 
     result->imports_count = result->imports.count;

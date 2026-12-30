@@ -278,7 +278,18 @@ typedef struct {
      * upstream 6e2b5395, where it is an extra_props pair this fork does not
      * have). Tail field: zero-init stays valid. */
     const char *grpc_service;
+    /* C++ and CUDA: "parse" when the definition's lines overlap a parse error,
+     * or it is inside a type whose lines do; else NULL. Its name, label, scope
+     * or bases may then be misread. The node carries it as the `uncertain`
+     * property, and a rule that REFUSES an edge on what a definition says or
+     * lacks must leave such a one alone (pipeline.h
+     * cbm_cpp_suppress_foreign_member_call). Tail field: zero-init stays
+     * valid. */
+    const char *uncertain;
 } CBMDefinition;
+
+/* Node-properties key of CBMDefinition.uncertain. */
+#define CBM_PROP_UNCERTAIN "uncertain"
 
 /* Node-properties key of CBMDefinition.generated. */
 #define CBM_PROP_GENERATED "generated"

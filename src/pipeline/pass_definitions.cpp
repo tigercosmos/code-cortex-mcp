@@ -311,6 +311,7 @@ static void build_def_props(char *buf, size_t bufsize, const CBMDefinition *def)
     /* A generated member's mark (cbm.h CBM_PROP_GENERATED). Early, so it can
      * never be squeezed out: the incremental registry seed reads it back. */
     append_json_string(buf, bufsize, &pos, CBM_PROP_GENERATED, def->generated);
+    append_json_string(buf, bufsize, &pos, CBM_PROP_UNCERTAIN, def->uncertain);
     /* A Retrofit client request (upstream a031122a); the route pass turns it
      * into an HTTP_CALLS edge. Early for the same reason. */
     append_json_string(buf, bufsize, &pos, "client_route_path", def->client_route_path);
@@ -424,6 +425,7 @@ static char *pd_props_buf(const CBMDefinition *def, char *stack, size_t *size) {
         need += strlen("variants") + strlen(def->variants) + PD_JSON_FIELD_OVERHEAD;
     }
     need += pd_str_field_len(CBM_PROP_GENERATED, def->generated) +
+            pd_str_field_len(CBM_PROP_UNCERTAIN, def->uncertain) +
             pd_str_field_len("client_route_path", def->client_route_path) +
             pd_str_field_len(CBM_PROP_GRPC_SERVICE, def->grpc_service);
     need += pd_str_field_len("signature", def->signature) +

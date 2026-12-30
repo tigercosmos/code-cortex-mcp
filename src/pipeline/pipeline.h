@@ -394,6 +394,27 @@ cbm_field_call_policy_t cbm_call_onto_field_policy(CBMLanguage caller_lang, cons
                                                    const char *target_label,
                                                    const char *target_file_path);
 
+/* True (drop the edge) for a C++/CUDA call that found `target`, a Method or a
+ * Field, by its name alone, where `caller` provably cannot name that member. In
+ * C++ a bare `free(p)` reaches a class's member only from inside the class, a
+ * class nested in it, or a class derived from it; a GoogleTest body is a member
+ * of a class derived from its fixture. A qualified call that found a Field
+ * (`std::move(x)`) must name the Field's class.
+ *
+ * Only clean facts refuse an edge: the caller, the target's class and every
+ * enclosing class of the caller were read without doubt
+ * (CBMDefinition.uncertain, `variants`), and those enclosing classes have no
+ * base. Everything else keeps its edge, as do constructors, LSP results and
+ * member calls. Shared by pass_calls.cpp and pass_parallel.cpp, which MUST
+ * call it identically.
+ *
+ * REVISIT when C++ names carry namespaces: a class's QN then tells `a::Reader`
+ * from `b::Reader`, and the GoogleTest classes need their `testing` scope. */
+bool cbm_cpp_suppress_foreign_member_call(const cbm_gbuf_t *gbuf, CBMLanguage caller_lang,
+                                          const char *module_qn, const char *callee_text,
+                                          const cbm_gbuf_node_t *caller,
+                                          const cbm_gbuf_node_t *target, const char *strategy);
+
 /* True when a reference is the member half of a C `a.b` / `a->b`. Such a
  * reference binds through the C LSP's field-owner rows (the type of `a`); with
  * no typed owner it binds only cbm_registry_unique_field_qn(). C only. Pure;
