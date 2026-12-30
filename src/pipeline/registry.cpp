@@ -1061,6 +1061,28 @@ bool cbm_suppress_external_import_shadow(const char *callee_name, const char *st
     return external_binding;
 }
 
+const char *cbm_go_external_import_path(const char *package, const CBMImportArray *file_imports,
+                                        const char **import_map_keys, int import_map_count,
+                                        const CBMHashTable *indexed_packages) {
+    if (!package || !package[0] || !indexed_packages) {
+        return NULL;
+    }
+    const char *path = package;
+    for (int i = 0; file_imports && i < file_imports->count; i++) {
+        const CBMImport *imp = &file_imports->items[i];
+        if (!imp->local_name || !imp->module_path ||
+            (strcmp(imp->local_name, package) != 0 && strcmp(imp->module_path, package) != 0)) {
+            continue;
+        }
+        if (import_map_binds(import_map_keys, import_map_count, imp->local_name)) {
+            return NULL;
+        }
+        path = imp->module_path;
+        break;
+    }
+    return specifier_names_indexed_package(indexed_packages, path) ? NULL : path;
+}
+
 /* ── Python builtin-type members ─────────────────────────────────────────
  * Methods of Python's builtin types (str, bytes, list, dict, set, file objects)
  * plus the builtin functions that appear as attribute calls. Like PERL_BUILTINS

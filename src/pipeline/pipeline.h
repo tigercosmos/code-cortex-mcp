@@ -550,6 +550,14 @@ bool cbm_suppress_weak_member_match(bool enabled, bool is_method, const char *st
 bool cbm_go_suppress_weak_method_match(bool is_go, bool is_method, const char *strategy,
                                        double confidence);
 
+/* Go: the import path of `package` (a path, or the name the file imports it by)
+ * when no manifest of the project declares it and the import map binds no
+ * package of the project to it. NULL otherwise, and in a tree without
+ * manifests, where a path does not tell. */
+const char *cbm_go_external_import_path(const char *package, const CBMImportArray *file_imports,
+                                        const char **import_map_keys, int import_map_count,
+                                        const CBMHashTable *indexed_packages);
+
 /* A bare Go `init` (a call or reference that is not the member half of a
  * selector) is always a local name: Go forbids referring to a package init
  * function, and a method or field needs a selector. True when such a name

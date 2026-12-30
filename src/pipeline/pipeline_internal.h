@@ -369,6 +369,29 @@ bool cbm_suppress_external_import_call(CBMLanguage lang, const char *callee_name
                                        const char *strategy, const CBMImportArray *file_imports,
                                        const char **import_map_keys, int import_map_count);
 
+/* A Go file's LSP rows by call site, built on the first question about one: a
+ * scan of every row per call is quadratic in a large generated file. Zero it
+ * before use, free it after the file. */
+typedef struct {
+    uint64_t *keys; /* sorted: call-site byte << 32 | row number */
+    int count;
+    bool built;
+} cbm_pipeline_go_sites_t;
+void cbm_pipeline_go_sites_free(cbm_pipeline_go_sites_t *sites);
+
+/* Go: a selector call bound by name alone (unique_name, same_module) whose
+ * receiver type or package the LSP rows of this call place outside the project:
+ * `ctx.Done()` on a context.Context is not this project's Done, and
+ * `time.Now()` not a Now of the caller's own package (upstream 87826359). False
+ * when the type is unknown or any row names a project package. Both resolvers
+ * call it, joined to drop_plain_call. */
+bool cbm_pipeline_go_name_guess_foreign(cbm_pipeline_go_sites_t *sites,
+                                        const CBMResolvedCallArray *rows, const CBMCall *call,
+                                        const char *strategy, const CBMImportArray *imports,
+                                        const char **imp_keys, int imp_count,
+                                        const cbm_registry_t *registry, const cbm_gbuf_t *gbuf,
+                                        const char *project_name);
+
 /* Base-class twin: true when a Python base spelling (`unittest.TestCase`,
  * `TestCase` under `from unittest import TestCase`, `ut.TestCase` under
  * `import unittest as ut`) is bound by an EXTERNAL import whose chain

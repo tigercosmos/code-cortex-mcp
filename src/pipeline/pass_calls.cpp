@@ -696,7 +696,7 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
                                const CBMResolvedCallArray *lsp_calls, const CBMHashTable *lsp_idx,
                                const char *rel, const char *module_qn, const char **imp_keys,
                                const char **imp_vals, int imp_count, CBMLanguage lang,
-                               const CBMImportArray *imports) {
+                               const CBMImportArray *imports, cbm_pipeline_go_sites_t *go_sites) {
     const cbm_gbuf_node_t *source_node = calls_find_source(ctx, rel, call->enclosing_func_qn);
     if (!source_node) {
         return 0;
@@ -869,6 +869,11 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
          * pass_parallel.cpp exactly. */
         cbm_go_suppress_weak_method_match(lang == CBM_LANG_GO, call->is_method, res.strategy,
                                           res.confidence) ||
+        /* A Go call on a type or package the LSP places outside the project is
+         * no namesake of this project's. MUST match pass_parallel.cpp. */
+        (lang == CBM_LANG_GO && cbm_pipeline_go_name_guess_foreign(
+                                    go_sites, lsp_calls, call, res.strategy, imports, imp_keys,
+                                    imp_count, ctx->registry, ctx->gbuf, ctx->project_name)) ||
         /* Import-binding suppression (#2127): an external `from m import f`
          * binds `f` for the whole module, so a weak short-name match onto a
          * project `X.f` outside m is fabricated. Python-only (the import
@@ -1066,6 +1071,7 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
         /* Resolve each call */
         cbm_gbuf_set_edge_writer(ctx->gbuf, NULL, rel);
         CBMHashTable *lsp_idx = seq_lsp_idx_build(result);
+        cbm_pipeline_go_sites_t go_sites = {};
         for (int c = 0; c < result->calls.count; c++) {
             CBMCall *call = &result->calls.items[c];
             if (!call->callee_name) {
@@ -1074,7 +1080,7 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
             total_calls++;
             if (resolve_single_call(ctx, call, result, &result->resolved_calls, lsp_idx, rel,
                                     module_qn, imp_keys, imp_vals, imp_count, files[i].language,
-                                    &result->imports)) {
+                                    &result->imports, &go_sites)) {
                 resolved++;
             } else {
                 unresolved++;
@@ -1082,6 +1088,7 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
         }
         seq_lsp_idx_free(lsp_idx);
         cbm_gbuf_set_edge_writer(ctx->gbuf, NULL, NULL);
+        cbm_pipeline_go_sites_free(&go_sites);
         cbm_registry_include_scope_end();
 
         free(module_qn);

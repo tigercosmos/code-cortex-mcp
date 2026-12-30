@@ -21220,6 +21220,84 @@ TEST(pipeline_go_same_named_calls_keep_their_call_sites) {
     return go_twins("samename", go_same_name_files, go_same_name_check);
 }
 
+/* ── Go calls out of the project (upstream 2026-12 Go series) ── */
+
+/* {caller, callee tail, CALLS edges} rows, ended by a NULL caller. */
+struct GoTwinWant {
+    const char *caller;
+    const char *callee;
+    int edges;
+};
+
+static int go_twin_expect(sqlite3 *db, const char *mode, const GoTwinWant *want) {
+    int wrong = 0;
+    for (; want->caller; want++) {
+        int got = go_twin_calls(db, want->caller, want->callee, false);
+        if (got != want->edges) {
+            printf("  %s: %s -> %s: got=%d want=%d\n", mode, want->caller, want->callee, got,
+                   want->edges);
+            wrong++;
+        }
+    }
+    return wrong;
+}
+
+/* A selector call on a type or package of another module is not a call of the
+ * one project definition with that name (upstream 87826359). The guess stays
+ * where the LSP does not know the type or cannot rule the project out. */
+static GoTwinFile go_foreign_files[] = {
+    {nullptr, nullptr}, /* the manifest */
+    {"lib/refs/refs.go",
+     "package refs\n\ntype Ref[T any] struct{ v T }\n\nfunc (r *Ref[T]) Release() {}\n\n"
+     "func OpenRefs() int { return 1 }\n"},
+    {"svc/handler.go", "package svc\n\nimport \"example.com/cart-client/gen/cartpb\"\n\n"
+                       "type Handler struct{ carts cartpb.CartClient }\n\n"
+                       "func (h *Handler) GetCart(id string) string { return id }\n\n"
+                       "func TakeCart() {}\n\n"
+                       "func (h *Handler) FieldCall() { h.carts.GetCart(\"1\") }\n"},
+    {"svc/calls.go", "package svc\n\nimport \"example.com/cart-client/gen/cartpb\"\n\n"
+                     "func (h *Handler) OtherFileField() { h.carts.GetCart(\"1\") }\n\n"
+                     "func ParamCall(c cartpb.CartClient) { c.GetCart(\"1\") }\n\n"
+                     "func PackageCall() { cartpb.TakeCart() }\n\n"
+                     "func OwnCall(h *Handler) { h.GetCart(\"1\") }\n\n"
+                     "func UnknownCall() {\n\tc := cartpb.NewCartClient()\n"
+                     "\tc.GetCart(\"1\")\n}\n"},
+    {"svc/refs.go", "package svc\n\nimport (\n\t\"example.com/cart-client/gen/cartpb\"\n"
+                    "\t\"example.com/shop/lib/refs\"\n)\n\n"
+                    "type holder struct{ ref *refs.Ref[cartpb.Cart] }\n\n"
+                    "func (h *holder) GenericField() { h.ref.Release() }\n\n"
+                    "func ProjectPackage() { refs.OpenRefs() }\n"},
+    {"svc/std.go", "package svc\n\nimport \"time\"\n\ntype mockClock struct{}\n\n"
+                   "func (m *mockClock) Now() int { return 1 }\n\n"
+                   "func Clock() { time.Now() }\n"},
+    {nullptr, nullptr}};
+
+static int go_foreign_check(sqlite3 *db, const char *mode) {
+    static const GoTwinWant want[] = {{"FieldCall", "Handler.GetCart", 0},
+                                      {"OtherFileField", "Handler.GetCart", 0},
+                                      {"ParamCall", "Handler.GetCart", 0},
+                                      {"PackageCall", "svc.TakeCart", 0},
+                                      {"Clock", "mockClock.Now", 0},
+                                      {"OwnCall", "Handler.GetCart", 1},
+                                      {"UnknownCall", "Handler.GetCart", 1},
+                                      {"GenericField", "Ref.Release", 1},
+                                      {"ProjectPackage", "refs.OpenRefs", 1},
+                                      {nullptr, nullptr, 0}};
+    return go_twin_expect(db, mode, want);
+}
+
+TEST(pipeline_go_foreign_receiver_not_bound_by_name) {
+    go_foreign_files[0] = {"go.mod", "module example.com/shop\n\ngo 1.22\n"};
+    return go_twins("foreign", go_foreign_files, go_foreign_check);
+}
+
+TEST(pipeline_go_foreign_receiver_without_go_mod) {
+    /* Only a package.json says which packages are the project's. */
+    go_foreign_files[0] = {"web/package.json", "{\"name\":\"web\",\"version\":\"1.0.0\"}\n"};
+    return go_twins("foreign_nomod", go_foreign_files, go_foreign_check);
+}
+
+
 SUITE(pipeline) {
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound);
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound_parallel);
@@ -21770,6 +21848,8 @@ SUITE(go_pipeline) {
     RUN_TEST(pipeline_go_local_never_falls_through_to_package_var);
     RUN_TEST(pipeline_go_assigned_closure_keeps_the_cross_pass);
     RUN_TEST(pipeline_go_same_named_calls_keep_their_call_sites);
+    RUN_TEST(pipeline_go_foreign_receiver_not_bound_by_name);
+    RUN_TEST(pipeline_go_foreign_receiver_without_go_mod);
 }
 
 /* ══════════════════════════════════════════════════════════════════

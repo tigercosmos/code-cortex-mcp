@@ -2719,6 +2719,147 @@ struct pp_field_index_t {
     }
 };
 
+/* ── Go: calls on a type or package outside the project (upstream 87826359) ── */
+
+enum { GO_SITE_SHIFT = 32 };
+
+void cbm_pipeline_go_sites_free(cbm_pipeline_go_sites_t *sites) {
+    free(sites->keys);
+    *sites = {};
+}
+
+/* Without memory for it the index stays empty: no row speaks, every guess stays. */
+static void go_sites_build(cbm_pipeline_go_sites_t *sites, const CBMResolvedCallArray *rows) {
+    sites->built = true;
+    if (rows->count <= 0) {
+        return;
+    }
+    sites->keys = (uint64_t *)malloc((size_t)rows->count * sizeof(uint64_t));
+    if (!sites->keys) {
+        return;
+    }
+    for (int i = 0; i < rows->count; i++) {
+        const CBMResolvedCall *row = &rows->items[i];
+        if (row->source_byte && row->caller_qn && row->callee_qn && row->strategy) {
+            sites->keys[sites->count++] =
+                ((uint64_t)row->source_byte << GO_SITE_SHIFT) | (uint32_t)i;
+        }
+    }
+    std::sort(sites->keys, sites->keys + sites->count);
+}
+
+/* Splits the package off the QN an LSP row gives the call: the callee without
+ * its name, and for a method without the receiver type, left in `type`. False
+ * for a row that names no package: an unknown receiver, or a type kept as
+ * source text ("cache.Ref[T]", "func(a A) (*b.B"). */
+static bool go_row_package(const CBMResolvedCall *row, char *package, size_t size,
+                           const char **type) {
+    bool unresolved = strcmp(row->strategy, "lsp_unresolved") == 0;
+    const char *how = unresolved ? row->reason : row->strategy;
+    if (!how) {
+        return false;
+    }
+    /* An interface's method is as much an answer about the receiver's type as a
+     * concrete one. */
+    bool method = unresolved ? strcmp(how, "method_not_found") == 0
+                             : strcmp(how, "lsp_type_dispatch") == 0 ||
+                                   cbm_str_starts_with(how, "lsp_interface_");
+    if ((!method && strcmp(how, unresolved ? "symbol_not_in_registry" : "lsp_direct") != 0) ||
+        strlen(row->callee_qn) >= size || strpbrk(row->callee_qn, "[](){}* ")) {
+        return false;
+    }
+    snprintf(package, size, "%s", row->callee_qn);
+    *type = NULL;
+    for (int cut = method ? PAIR_LEN : SKIP_ONE; cut > 0; cut--) {
+        char *dot = strrchr(package, '.');
+        if (!dot || strchr(dot, '/')) {
+            return false;
+        }
+        *dot = '\0';
+        *type = dot + SKIP_ONE;
+    }
+    return true;
+}
+
+/* Whether an import path ends in a directory of the project: without a go.mod
+ * nothing else tells that "example.com/shop/lib/store" is its lib/store. */
+static bool go_path_ends_in_project_dir(const char *path, const cbm_gbuf_t *gbuf,
+                                        const char *project_name) {
+    for (const char *slash = strchr(path, '/'); slash; slash = strchr(slash + SKIP_ONE, '/')) {
+        char buf[CBM_SZ_1K];
+        const char *qn =
+            cbm_stem_marks_folder_qn(NULL, project_name, slash + SKIP_ONE, buf, sizeof(buf));
+        if (qn && cbm_gbuf_find_by_qn(gbuf, qn)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Whether the package one row names is outside the project. */
+static bool go_row_foreign(const CBMResolvedCall *row, const char *package, const char *type,
+                           const CBMImportArray *imports, const char **imp_keys, int imp_count,
+                           const cbm_registry_t *registry, const cbm_gbuf_t *gbuf,
+                           const char *project_name) {
+    size_t project_len = strlen(project_name);
+    if (strncmp(package, project_name, project_len) == 0 &&
+        (package[project_len] == '.' || package[project_len] == '\0')) {
+        /* A type of this project, or one another file of it names through an
+         * import, spelled "<that file's package>.<alias>.<Type>": the alias may
+         * lead to a project package, so the type's name decides. */
+        return !cbm_gbuf_find_by_qn(gbuf, package) && !cbm_registry_has_type_named(registry, type);
+    }
+    const char *path = cbm_go_external_import_path(package, imports, imp_keys, imp_count,
+                                                   cbm_pipeline_get_pkgmap());
+    if (path && !go_path_ends_in_project_dir(path, gbuf, project_name)) {
+        return true;
+    }
+    /* Where the path does not tell, a method is still foreign when the project
+     * has no type named like its receiver. */
+    bool method = row->callee_qn[strlen(package) + SKIP_ONE + strlen(type)] == '.';
+    return method && !cbm_registry_has_type_named(registry, type);
+}
+
+bool cbm_pipeline_go_name_guess_foreign(cbm_pipeline_go_sites_t *sites,
+                                        const CBMResolvedCallArray *rows, const CBMCall *call,
+                                        const char *strategy, const CBMImportArray *imports,
+                                        const char **imp_keys, int imp_count,
+                                        const cbm_registry_t *registry, const cbm_gbuf_t *gbuf,
+                                        const char *project_name) {
+    if (!strategy ||
+        (strcmp(strategy, "unique_name") != 0 && strcmp(strategy, "same_module") != 0) ||
+        !call->is_method || !call->enclosing_func_qn || !call->source_byte) {
+        return false;
+    }
+    const char *leaf = cbm_pipeline_call_callee_leaf(call->callee_name);
+    if (!leaf) {
+        return false;
+    }
+    if (!sites->built) {
+        go_sites_build(sites, rows);
+    }
+    uint64_t site = (uint64_t)call->source_byte << GO_SITE_SHIFT;
+    const uint64_t *end = sites->keys + sites->count;
+    bool foreign = false;
+    for (const uint64_t *key = std::lower_bound((const uint64_t *)sites->keys, end, site);
+         key != end && (*key >> GO_SITE_SHIFT) == call->source_byte; key++) {
+        const CBMResolvedCall *row = &rows->items[(uint32_t)*key];
+        char package[CBM_SZ_1K];
+        const char *type = NULL;
+        if (strcmp(row->caller_qn, call->enclosing_func_qn) != 0 ||
+            strcmp(cbm_lsp_bare_segment(row->callee_qn), leaf) != 0 ||
+            !go_row_package(row, package, sizeof(package), &type)) {
+            continue;
+        }
+        if (!go_row_foreign(row, package, type, imports, imp_keys, imp_count, registry, gbuf,
+                            project_name)) {
+            return false;
+        }
+        foreign = true;
+    }
+    return foreign;
+}
+
 /* Resolve calls for one file and emit CALLS/HTTP_CALLS/ASYNC_CALLS edges. */
 static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CBMFileResult *result,
                                const char *rel, const char *module_qn, const char **imp_keys,
@@ -2771,6 +2912,7 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
         }
     }
 
+    cbm_pipeline_go_sites_t go_sites = {};
     for (int c = 0; c < result->calls.count; c++) {
         CBMCall *call = &result->calls.items[c];
         if (!call->callee_name) {
@@ -2928,6 +3070,12 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
             /* Go selector guard (#1906) -- see pass_calls.cpp. */
             cbm_go_suppress_weak_method_match(lang == CBM_LANG_GO, call->is_method, res.strategy,
                                               res.confidence) ||
+            /* Go call on a foreign type or package -- MUST match
+             * pass_calls.cpp exactly. */
+            (lang == CBM_LANG_GO &&
+             cbm_pipeline_go_name_guess_foreign(&go_sites, &result->resolved_calls, call,
+                                                res.strategy, &result->imports, imp_keys, imp_count,
+                                                rc->registry, rc->main_gbuf, rc->project_name)) ||
             /* Import-binding suppression (#2127) -- see pass_calls.cpp; this
              * gate MUST stay identical to the one there. */
             (lang == CBM_LANG_PYTHON &&
@@ -3114,6 +3262,7 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                                   memory_order_relaxed);
         ws->calls_resolved++;
     }
+    cbm_pipeline_go_sites_free(&go_sites);
     if (lsp_idx) {
         cbm_ht_foreach(lsp_idx, lsp_idx_free_key, NULL);
         cbm_ht_free(lsp_idx);
