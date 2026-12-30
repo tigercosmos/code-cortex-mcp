@@ -7276,6 +7276,15 @@ static void extract_class_methods(CBMExtractCtx *ctx, TSNode class_node, const c
             method_node = def;
         }
 
+        /* C++ member template defined in the class body: `template <class T>
+         * void put(T v) {...}` (upstream 16b700f4). A declared-only one gets a
+         * Declaration node, like any other declared-only member. */
+        bool is_template = (ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA) &&
+                           strcmp(ts_node_type(child), "template_declaration") == 0;
+        if (is_template) {
+            method_node = unwrap_template_inner(child, ctx->language);
+        }
+
         if (!cbm_kind_in_set(method_node, spec->function_node_types)) {
             continue;
         }
@@ -7285,7 +7294,16 @@ static void extract_class_methods(CBMExtractCtx *ctx, TSNode class_node, const c
             continue;
         }
 
+        int defs_before = ctx->result->defs.count;
         push_method_def(ctx, method_node, class_node, class_qn, spec, name_node);
+        /* A member template's node covers its `template <...>` line, and its
+         * comment stands before that line, as for a free function template. */
+        if (is_template && ctx->result->defs.count > defs_before) {
+            CBMDefinition *def = &ctx->result->defs.items[defs_before];
+            def->start_line = ts_node_start_point(child).row + TS_LINE_OFFSET;
+            def->lines = (int)(def->end_line - def->start_line + TS_LINE_OFFSET);
+            def->docstring = extract_docstring(ctx, child, def->name);
+        }
     }
     cbm_member_iter_done(&it);
 }

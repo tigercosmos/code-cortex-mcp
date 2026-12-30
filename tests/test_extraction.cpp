@@ -14375,6 +14375,38 @@ TEST(extract_conditional_member_calls_and_nested_classes) {
     PASS();
 }
 
+/* A member template defined in the class body is a Method whose node covers its
+ * `template <...>` line; a declared-only one stays a Declaration (upstream
+ * 16b700f4). */
+TEST(cpp_member_template_in_class_body_is_a_method) {
+    CBMFileResult *r = extract("struct S {\n  int plain() { return 1; }\n"
+                               "  // Stores a value.\n  template <class T>\n"
+                               "  void put(T v) { plain(); }\n"
+                               "  template <class U> void only(U v);\n"
+                               "  template <class U> struct N { int in() { return 2; } };\n};\n",
+                               CBM_LANG_CPP, "t", "m.cpp");
+    ASSERT_NOT_NULL(r);
+    const CBMDefinition *put = def_at_qn(r, "Method", "t.m.S.put");
+    ASSERT_NOT_NULL(put);
+    ASSERT_STR_EQ(put->parent_class, "t.m.S");
+    ASSERT_EQ(put->start_line, 4);
+    ASSERT_EQ(put->end_line, 5);
+    ASSERT_NOT_NULL(put->docstring);
+    ASSERT_NOT_NULL(strstr(put->docstring, "Stores a value"));
+    ASSERT_NOT_NULL(def_at_qn(r, "Method", "t.m.S.N.in"));
+    ASSERT_EQ(count_defs_named(r, "Method", "only"), 0);
+    ASSERT_EQ(count_defs_named(r, "Declaration", "only"), 1);
+    bool scoped = false;
+    for (int i = 0; i < r->calls.count; i++) {
+        const CBMCall *c = &r->calls.items[i];
+        scoped = scoped || (strcmp(c->callee_name, "plain") == 0 && c->enclosing_func_qn &&
+                            strcmp(c->enclosing_func_qn, "t.m.S.put") == 0);
+    }
+    ASSERT_TRUE(scoped);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* An OverloadSet anchor carries its members' test verdict: in a test file
  * the zeroed anchor stored is_test:false while every overload was test code
  * (leveldb db_test.cc). */
@@ -14968,6 +15000,7 @@ SUITE(extraction) {
     RUN_TEST(extract_c_variants_lists_same_file_duplicates_c1);
     RUN_TEST(extract_class_members_inside_conditional_blocks);
     RUN_TEST(extract_conditional_member_calls_and_nested_classes);
+    RUN_TEST(cpp_member_template_in_class_body_is_a_method);
     RUN_TEST(extract_variants_only_in_c_preprocessor_languages_c1);
     RUN_TEST(extract_cpp_template_specialization_preprocessed_qn_single_spelling);
     RUN_TEST(extract_c_misnested_raw_struct_replaced_by_flat_copy);
