@@ -1221,6 +1221,80 @@ TEST(search_code_ampersand_accepted_issue272) {
     PASS();
 }
 
+/* A tab between the words is whitespace like a space: "a\t\tb" -> a.*b. */
+TEST(search_code_tab_separated_words) {
+    char tmp[512];
+    cbm_mcp_server_t *srv = setup_snippet_server(tmp, sizeof(tmp));
+    ASSERT_NOT_NULL(srv);
+    char *resp = cbm_mcp_handle_tool(
+        srv, "search_code",
+        "{\"pattern\":\"HandleRequest\\t\\terror\",\"project\":\"test-project\"}");
+    ASSERT_NOT_NULL(resp);
+    ASSERT_NOT_NULL(strstr(resp, "main.go"));
+    ASSERT_NULL(strstr(resp, "\"isError\":true"));
+    free(resp);
+    cleanup_snippet_dir(tmp);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* Upstream #3151: index_repository accepts any directory name, but search_code
+ * refused every search of a project whose root holds a shell metacharacter.
+ * Both POSIX scans must find the match -- the in-process one of an indexed
+ * project and the recursive grep of one without File nodes -- and the grep
+ * command must hand the root to the shell as one literal word: the name below
+ * would otherwise create files. */
+TEST(search_code_root_path_is_shell_literal_issue3151) {
+#ifdef _WIN32
+    SKIP_PLATFORM("Windows keeps the metacharacter check on the project root");
+#else
+    char *made = th_mktempdir("cbm_search_root");
+    ASSERT_NOT_NULL(made);
+    std::string base = made;
+    std::string marker = base + "/injected";
+    /* '$', a quote that closes the shell word, ';', backticks, '|' and '"'. */
+    std::string tmp = base + "/repo$cash';touch injected;'`touch injected`$(touch injected)|\"x";
+    std::string source = tmp + "/main.c";
+    ASSERT_EQ(th_write_file(source.c_str(), "int DOLLAR_ROOT_NEEDLE = 1;\n"), 0);
+    char cwd[CBM_SZ_4K];
+    ASSERT_NOT_NULL(getcwd(cwd, sizeof(cwd)));
+    ASSERT_EQ(chdir(base.c_str()), 0);
+
+    static const char *const projects[] = {"dollar-unscoped", "dollar-scoped"};
+    bool found[2] = {false, false};
+    for (int i = 0; i < 2; i++) {
+        cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+        cbm_store_t *store = cbm_mcp_server_store(srv);
+        cbm_mcp_server_set_project(srv, projects[i]);
+        bool ready = cbm_store_upsert_project(store, projects[i], tmp.c_str()) == CBM_STORE_OK;
+        if (i == 1) {
+            cbm_node_t file = {};
+            file.project = projects[i];
+            file.label = "File";
+            file.name = "main.c";
+            file.qualified_name = "dollar-scoped.main.c";
+            file.file_path = "main.c";
+            ready = ready && cbm_store_upsert_node(store, &file) > 0;
+        }
+        std::string req = std::string("{\"pattern\":\"DOLLAR_ROOT_NEEDLE\",\"project\":\"") +
+                          projects[i] + "\"}";
+        char *response = cbm_mcp_handle_tool(srv, "search_code", req.c_str());
+        found[i] = ready && response && !strstr(response, "\"isError\":true") &&
+                   strstr(response, "main.c");
+        free(response);
+        cbm_mcp_server_free(srv);
+    }
+    bool injected = cbm_file_exists(marker.c_str());
+    int back = chdir(cwd);
+    th_rmtree(base.c_str());
+    ASSERT_EQ(back, 0);
+    ASSERT_FALSE(injected);
+    ASSERT_TRUE(found[0]);
+    ASSERT_TRUE(found[1]);
+    PASS();
+#endif
+}
+
 TEST(tool_detect_changes_no_project) {
     cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
 
@@ -9752,6 +9826,8 @@ SUITE(mcp) {
     RUN_TEST(search_code_multi_word);
     RUN_TEST(search_code_literal_pipe_warns_issue282);
     RUN_TEST(search_code_ampersand_accepted_issue272);
+    RUN_TEST(search_code_tab_separated_words);
+    RUN_TEST(search_code_root_path_is_shell_literal_issue3151);
     RUN_TEST(detect_changes_does_not_rewrite_git_index_issue3466);
     RUN_TEST(tool_detect_changes_no_project);
     RUN_TEST(detect_changes_node_in_hunks_overlap_issue1363);

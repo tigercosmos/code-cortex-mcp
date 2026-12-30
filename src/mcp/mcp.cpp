@@ -9781,6 +9781,35 @@ bool cbm_search_code_file_pattern_can_prefilter(const char *file_pattern) {
  * BOM-less UTF-8 via .NET StreamReader defaults. */
 #define CBM_PS_UTF8_PRELUDE "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
 
+#ifndef _WIN32
+/* `s` as one single-quoted POSIX shell word: every byte is literal between the
+ * quotes, and a quote itself is closed, escaped and reopened. False when it
+ * does not fit. */
+static bool shell_single_quote(const char *s, char *out, size_t out_sz) {
+    static const char ESCAPED[] = "'\\''";
+    size_t pos = 0;
+    if (out_sz < 3) {
+        return false;
+    }
+    out[pos++] = '\'';
+    for (; *s; s++) {
+        size_t need = *s == '\'' ? sizeof(ESCAPED) - 1 : 1;
+        if (pos + need + 2 > out_sz) { /* the closing quote and the NUL */
+            return false;
+        }
+        if (*s == '\'') {
+            memcpy(out + pos, ESCAPED, need);
+        } else {
+            out[pos] = *s;
+        }
+        pos += need;
+    }
+    out[pos++] = '\'';
+    out[pos] = '\0';
+    return true;
+}
+#endif
+
 /* Build the grep/search command string based on scoped vs recursive mode.
  * On Windows, uses PowerShell Select-String with tab-delimited output.
  * On POSIX, uses grep with colon-delimited output. */
@@ -9868,12 +9897,16 @@ bool cbm_search_code_build_grep_cmd(char *cmd, size_t cmd_sz, bool use_regex, bo
                          flag, tmpfile, filelist);
         }
     } else {
+        char root_word[CBM_SZ_4K];
+        if (!shell_single_quote(root_path, root_word, sizeof(root_word))) {
+            return false;
+        }
         if (file_pattern) {
-            n = snprintf(cmd, cmd_sz, "grep -rn %s --include='%s' -f '%s' '%s' 2>/dev/null", flag,
-                         file_pattern, tmpfile, root_path);
+            n = snprintf(cmd, cmd_sz, "grep -rn %s --include='%s' -f '%s' -- %s 2>/dev/null", flag,
+                         file_pattern, tmpfile, root_word);
         } else {
-            n = snprintf(cmd, cmd_sz, "grep -rn %s -f '%s' '%s' 2>/dev/null", flag, tmpfile,
-                         root_path);
+            n = snprintf(cmd, cmd_sz, "grep -rn %s -f '%s' -- %s 2>/dev/null", flag, tmpfile,
+                         root_word);
         }
     }
 #endif
@@ -10587,14 +10620,18 @@ static bool validate_search_path_arg(const char *s) {
     return true;
 }
 
-static bool validate_search_args(const char *root_path, const char *file_pattern) {
-    if (!validate_search_path_arg(root_path)) {
-        return false;
-    }
-    if (file_pattern && !validate_search_path_arg(file_pattern)) {
-        return false;
-    }
-    return true;
+/* The project root, which index_repository accepts with any character. On
+ * POSIX an indexed project is scanned in process and only the recursive
+ * fallback names the root in a shell command, where
+ * cbm_search_code_build_grep_cmd quotes it (every byte but NUL is literal), so
+ * only line breaks are refused: grep's output is read line by line. Windows
+ * splices it into a PowerShell command and keeps the full check. */
+static bool validate_search_root(const char *root_path) {
+#ifdef _WIN32
+    return validate_search_path_arg(root_path);
+#else
+    return root_path && !strpbrk(root_path, "\r\n");
+#endif
 }
 
 /* Write pattern to a temp file for grep -f. Returns true on success. */
@@ -11395,7 +11432,7 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
     free(mode_str);
 
     cbm_regex_t path_regex;
-    int path_filter_rc = CBM_REG_OK; /* reported after validate_search_args below */
+    int path_filter_rc = CBM_REG_OK; /* reported after the argument checks below */
     bool has_path_filter = compile_path_filter(path_filter, &path_regex, &path_filter_rc);
     free(path_filter);
     path_filter = NULL;
@@ -11436,7 +11473,8 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
         return _res;
     }
 
-    if (!validate_search_args(root_path, file_pattern)) {
+    bool root_ok = validate_search_root(root_path);
+    if (!root_ok || (file_pattern && !validate_search_path_arg(file_pattern))) {
         if (has_path_filter) {
             cbm_regfree(&path_regex);
         }
@@ -11444,7 +11482,10 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
         free(pattern);
         free(project);
         free(file_pattern);
-        return cbm_mcp_text_result("path or file_pattern contains invalid characters", true);
+        return cbm_mcp_text_result(root_ok ? "path or file_pattern contains invalid characters"
+                                           : "project root_path contains characters search_code "
+                                             "cannot pass to the scan command",
+                                   true);
     }
 
     /* NOTE (fork deviation from upstream #283): upstream validates the user's
@@ -11485,7 +11526,7 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
     /* If pattern contains whitespace and is not already a regex, convert to a
      * regex that matches all words in order: "foo bar baz" → "foo.*bar.*baz".
      * This avoids requiring the exact phrase as a contiguous substring. */
-    if (!use_regex && strchr(pattern, ' ')) {
+    if (!use_regex && strpbrk(pattern, " \t")) {
         size_t plen = strlen(pattern);
         /* Worst case: every char is a space → ".*" between each char */
         char *regex_pat = (char *)malloc(plen * 3 + 1);
