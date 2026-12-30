@@ -261,7 +261,10 @@ typedef struct {
      * NULL when none and in every other language (upstream 18d5f14e). Tail
      * field: zero-init stays valid. */
     const char *go_embedded;
-    /* Go only: the type parameters a declaration introduces, '|'-joined
+    /* Go and C++. C++: the parameters of the innermost template_declaration
+     * around a function, by position ("T||U", empty for a parameter with no
+     * usable name), so the C++ LSP can bind explicit template arguments.
+     * Go: the type parameters a declaration introduces, '|'-joined
      * ("K|V"): a generic function's own, a generic receiver's
      * (`func (b Box[T]) Get() T`), a generic type's (`type Box[T any]`). The
      * pipeline spells them `any` in the texts it hands the cross-file LSP, so
@@ -319,7 +322,7 @@ typedef struct {
     int branch_depth;               // enclosing branch nesting at the call site
     int start_line;                 // 1-based source line of the call (for def range-match)
     uint32_t source_byte;           // Source byte offset plus one, or zero when unavailable.
-    bool requires_typed_resolution; // Implicit operator candidates must not use name-only fallback.
+    bool requires_typed_resolution; // Implicit operators and C++ `x.f<T>()`: no name-only fallback.
     bool is_method;                 // method/member call with an UNRESOLVED receiver. Perl:
                                     // arrow/method call ($obj->m). TS/JS/TSX: member call
                                     // x.foo() whose receiver is not this/super. Python:

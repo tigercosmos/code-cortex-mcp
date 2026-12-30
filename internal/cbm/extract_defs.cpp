@@ -210,6 +210,7 @@ enum { RT_PAIR_SIZE = 2 };
 // Forward declarations
 static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec);
 static const char *go_type_param_names(CBMArena *a, TSNode node, const char *source);
+static const char *cpp_template_param_names(CBMArena *a, TSNode func, const char *source);
 static void extract_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec);
 static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                            const char *kind, char *name);
@@ -5549,6 +5550,8 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
 
     if (ctx->language == CBM_LANG_GO) {
         def.go_type_params = go_type_param_names(a, node, ctx->source);
+    } else if (ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA) {
+        def.go_type_params = cpp_template_param_names(a, func_node, ctx->source);
     }
 
     cbm_defs_push(&ctx->result->defs, a, def);
@@ -6540,6 +6543,43 @@ static const char *go_type_param_names(CBMArena *a, TSNode node, const char *sou
     return out;
 }
 
+/* The parameter names of the template_declaration directly around a C++
+ * function, '|'-joined by position, or NULL. A pack, a template template
+ * parameter and an unnamed parameter (`class = Foo`) keep an empty slot, so an
+ * explicit argument never binds to a neighbour's name. */
+static const char *cpp_template_param_names(CBMArena *a, TSNode func, const char *source) {
+    TSNode decl = ts_node_parent(func);
+    if (ts_node_is_null(decl) || strcmp(ts_node_type(decl), "template_declaration") != 0) {
+        return NULL;
+    }
+    TSNode params = ts_node_child_by_field_name(decl, TS_FIELD("parameters"));
+    const char *out = NULL;
+    uint32_t n = ts_node_is_null(params) ? 0 : ts_node_named_child_count(params);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode param = ts_node_named_child(params, i);
+        const char *kind = ts_node_type(param);
+        if (strcmp(kind, "comment") == 0) {
+            continue;
+        }
+        TSNode name = {};
+        if (strcmp(kind, "type_parameter_declaration") == 0) {
+            name = ts_node_named_child_count(param) > 0 ? ts_node_named_child(param, 0) : name;
+        } else if (strcmp(kind, "optional_type_parameter_declaration") == 0) {
+            name = ts_node_child_by_field_name(param, TS_FIELD("name"));
+        } else if (strcmp(kind, "parameter_declaration") == 0 ||
+                   strcmp(kind, "optional_parameter_declaration") == 0) {
+            name = ts_node_child_by_field_name(param, TS_FIELD("declarator"));
+        }
+        bool named =
+            !ts_node_is_null(name) && (strcmp(ts_node_type(name), "type_identifier") == 0 ||
+                                       strcmp(ts_node_type(name), "identifier") == 0);
+        const char *text = named ? cbm_node_text(a, name, source) : "";
+        out = out ? cbm_arena_sprintf(a, "%s|%s", out, text ? text : "")
+                  : cbm_arena_strdup(a, text ? text : "");
+    }
+    return out;
+}
+
 static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                            const char *kind, char *name) {
     CBMArena *a = ctx->arena;
@@ -7054,6 +7094,9 @@ static void push_method_def(CBMExtractCtx *ctx, TSNode child, TSNode class_node,
     if (def.return_type && strcmp(def.return_type, "auto") == 0 &&
         (ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA)) {
         resolve_cpp_trailing_return(a, child, ctx->source, &def);
+    }
+    if (ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA) {
+        def.go_type_params = cpp_template_param_names(a, child, ctx->source);
     }
 
     def.decorators = extract_decorators(a, child, ctx->source, ctx->language, spec);

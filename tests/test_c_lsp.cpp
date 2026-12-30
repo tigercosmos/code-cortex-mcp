@@ -7276,6 +7276,187 @@ TEST(clsp_call_edge_base_class_method_via_using) {
     PASS();
 }
 
+TEST(clsp_unnamed_defaulted_template_param_keeps_declared_type) {
+    CBMFileResult *r = extract_cpp("struct Foo {\n"
+                                   "    void run() {}\n"
+                                   "};\n"
+                                   "struct Bar {\n"
+                                   "    void run() {}\n"
+                                   "};\n"
+                                   "template <class = Foo>\n"
+                                   "Foo *make() { return nullptr; }\n"
+                                   "template <class = Foo>\n"
+                                   "struct Box {\n"
+                                   "    Foo *get() { return nullptr; }\n"
+                                   "};\n"
+                                   "void UseMake() {\n"
+                                   "    make<Bar>()->run();\n"
+                                   "}\n"
+                                   "void UseBox() {\n"
+                                   "    Box<Bar> box;\n"
+                                   "    box.get()->run();\n"
+                                   "}\n");
+    ASSERT_NOT_NULL(r);
+    static const char *const callers[] = {"UseMake", "UseBox"};
+    for (size_t i = 0; i < sizeof(callers) / sizeof(callers[0]); i++) {
+        ASSERT_GTE(find_resolved(r, callers[i], "Foo.run"), 0);
+        ASSERT_LT(find_resolved(r, callers[i], "Bar.run"), 0);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Member templates, in the shape the cross-file registry gets them. The defs are
+ * written by hand because an in-class member template, and an out-of-line one,
+ * have no Method definition yet (extraction, separate change). */
+static CBMResolvedCallArray run_member_template_client(CBMArena *arena, const char *source) {
+    static const struct {
+        const char *cls, *name, *returns, *params;
+    } methods[] = {
+        {"Foo", "run", "void", NULL},       {"Bar", "run", "void", NULL},
+        {"Op", "Cast", "TARGET &", "TARGET"}, {"Op", "At", "R *", "N||R"},
+        {"Box", "as", "U", "U"},            {"Box", "emplace", "T &", ""},
+    };
+    static const char *const classes[] = {"Foo", "Bar", "Op", "Box"};
+    CBMLSPDef defs[10] = {};
+    int n = 0;
+    for (const char *cls : classes) {
+        defs[n].qualified_name = cbm_arena_sprintf(arena, "test.lib.%s", cls);
+        defs[n].short_name = cls;
+        defs[n++].label = "Class";
+    }
+    for (const auto &m : methods) {
+        defs[n].qualified_name = cbm_arena_sprintf(arena, "test.lib.%s.%s", m.cls, m.name);
+        defs[n].short_name = m.name;
+        defs[n].label = "Method";
+        defs[n].receiver_type = cbm_arena_sprintf(arena, "test.lib.%s", m.cls);
+        defs[n].return_types = m.returns;
+        defs[n++].type_params = m.params;
+    }
+    for (auto &def : defs) {
+        def.lang = CBM_LANG_CPP;
+        def.def_module_qn = "test.lib";
+    }
+    CBMResolvedCallArray out = {};
+    CBMTypeRegistry *reg = cbm_c_build_cross_registry(arena, defs, n);
+    cbm_run_c_lsp_cross_with_registry(arena, source, (int)strlen(source), "test.lib", true, reg,
+                                      NULL, NULL, 0, NULL, &out);
+    return out;
+}
+
+static bool has_resolved(const CBMResolvedCallArray *out, const char *caller, const char *callee) {
+    for (int i = 0; i < out->count; i++) {
+        if (strstr(out->items[i].caller_qn, caller) && strstr(out->items[i].callee_qn, callee) &&
+            out->items[i].confidence > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* `auto &x = op->Cast<T>()` has the type the explicit argument names, and
+ * arguments bind by position: a value parameter and an unnamed one keep their
+ * slot. */
+TEST(clsp_auto_from_member_template_explicit_args_is_typed) {
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMResolvedCallArray out =
+        run_member_template_client(&arena, "void ByType(Op *op) {\n"
+                                           "    Foo &x = op->Cast<Foo>();\n"
+                                           "    x.run();\n"
+                                           "}\n"
+                                           "void ByAuto(Op *op) {\n"
+                                           "    auto &x = op->Cast<Foo>();\n"
+                                           "    x.run();\n"
+                                           "}\n"
+                                           "void Chained(Op *op) { op->Cast<Foo>().run(); }\n"
+                                           "void Position(Op &op) { op.At<3, Bar, Foo>()->run(); }\n");
+    static const char *const callers[] = {"ByType", "ByAuto", "Chained", "Position"};
+    for (const char *caller : callers) {
+        ASSERT_TRUE(has_resolved(&out, caller, "Foo.run"));
+        ASSERT_FALSE(has_resolved(&out, caller, "Bar.run"));
+        ASSERT_TRUE(has_resolved(&out, caller, strcmp(caller, "Position") ? "Op.Cast" : "Op.At"));
+    }
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
+/* A receiver's template arguments are its class's. A member template's own
+ * parameter (`template <class U> U as(U)`) is not the class's T: Box<Bar>
+ * binds T, so b.as(foo) is no Bar and x.run() no Bar.run call. A member
+ * template that returns the class's T (`template <class... A> T &emplace`)
+ * keeps it. Known limit: a member template's own return parameter (U) stays
+ * untyped without explicit arguments, so x.run() binds nothing. */
+TEST(clsp_member_template_receiver_binds_class_params) {
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMResolvedCallArray out = run_member_template_client(
+        &arena, "void UseAs(Box<Bar> &b, Foo foo) { auto x = b.as(foo); x.run(); }\n"
+                "void UseAsExplicit(Box<Bar> &b, Foo foo) { b.as<Foo>(foo).run(); }\n"
+                "void UseEmplace(Box<Bar> &b) { b.emplace(1, 2).run(); }\n");
+    ASSERT_FALSE(has_resolved(&out, "UseAs", "Bar.run"));
+    ASSERT_TRUE(has_resolved(&out, "UseAsExplicit", "Foo.run"));
+    ASSERT_TRUE(has_resolved(&out, "UseEmplace", "Bar.run"));
+    ASSERT_FALSE(has_resolved(&out, "UseEmplace", "Foo.run"));
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
+/* The definition carries its template's parameter names by position, and the
+ * call site is named without its `<T>`, so it joins the resolved row. */
+TEST(clsp_member_template_names_reach_the_join) {
+    CBMFileResult *r = extract_cpp("template <int N, class, class R, class... A>\n"
+                                   "R *at(A &&...args) { return nullptr; }\n"
+                                   "template <typename T = int>\n"
+                                   "T one() { return T(); }\n"
+                                   "void plain(Op *op) { op->Cast<ns::Foo>(); }\n");
+    ASSERT_NOT_NULL(r);
+    const char *at = NULL;
+    const char *one = NULL;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (strcmp(d->name, "at") == 0) at = d->go_type_params;
+        if (strcmp(d->name, "one") == 0) one = d->go_type_params;
+        if (strcmp(d->name, "plain") == 0) ASSERT_NULL(d->go_type_params);
+    }
+    ASSERT_NOT_NULL(at);
+    ASSERT_STR_EQ(at, "N||R|");
+    ASSERT_NOT_NULL(one);
+    ASSERT_STR_EQ(one, "T");
+    ASSERT_EQ(r->calls.count, 2); /* T() and Cast */
+    ASSERT_STR_EQ(r->calls.items[1].callee_name, "op->Cast");
+    ASSERT_TRUE(r->calls.items[1].requires_typed_resolution); /* never by name alone */
+    ASSERT_FALSE(r->calls.items[0].requires_typed_resolution);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A member call's explicit template arguments are its own template's: with no
+ * parameter names registered for the member, they bind nothing, never the
+ * class's T by position. Box<Bar>'s with<Foo>(1) is the class's T, a Bar &, so
+ * .run() is Bar.run and never Foo.run. */
+TEST(clsp_member_explicit_args_never_bind_class_params) {
+    CBMFileResult *r = extract_cpp("struct Foo {\n"
+                                   "    void run() {}\n"
+                                   "};\n"
+                                   "struct Bar {\n"
+                                   "    void run() {}\n"
+                                   "};\n"
+                                   "template <class T>\n"
+                                   "struct Box {\n"
+                                   "    T &with(int x);\n"
+                                   "};\n"
+                                   "void UseWith() {\n"
+                                   "    Box<Bar> b;\n"
+                                   "    b.with<Foo>(1).run();\n"
+                                   "}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_LT(find_resolved(r, "UseWith", "Foo.run"), 0);
+    ASSERT_GTE(find_resolved(r, "UseWith", "Bar.run"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(clsp_call_edge_template_method_explicit_args) {
     CBMFileResult *r = extract_cpp("\n"
                                    "struct Converter {\n"
@@ -16857,6 +17038,11 @@ SUITE(c_lsp) {
     RUN_TEST(clsp_call_edge_method_call_on_this);
     RUN_TEST(clsp_call_edge_base_class_method_via_using);
     RUN_TEST(clsp_call_edge_template_method_explicit_args);
+    RUN_TEST(clsp_auto_from_member_template_explicit_args_is_typed);
+    RUN_TEST(clsp_member_template_receiver_binds_class_params);
+    RUN_TEST(clsp_member_template_names_reach_the_join);
+    RUN_TEST(clsp_unnamed_defaulted_template_param_keeps_declared_type);
+    RUN_TEST(clsp_member_explicit_args_never_bind_class_params);
     RUN_TEST(clsp_call_edge_recursive_mutual_call);
     RUN_TEST(clsp_call_edge_overloaded_func_diff_arg_count);
     RUN_TEST(clsp_call_edge_global_func_from_method);

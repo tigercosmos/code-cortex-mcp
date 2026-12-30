@@ -268,6 +268,19 @@ static TSNode unwrap_await_callee(TSNode node) {
     return ts_node_named_child(node, 0);
 }
 
+/* The method name in the callee of a C++ `obj->f<T>()`, else a null node. */
+static TSNode cpp_template_method_name(TSNode func_node) {
+    TSNode none = {};
+    if (ts_node_is_null(func_node) || strcmp(ts_node_type(func_node), "field_expression") != 0) {
+        return none;
+    }
+    TSNode member = ts_node_child_by_field_name(func_node, TS_FIELD("field"));
+    if (ts_node_is_null(member) || strcmp(ts_node_type(member), "template_method") != 0) {
+        return none;
+    }
+    return ts_node_child_by_field_name(member, TS_FIELD("name"));
+}
+
 // Try common field-based callee resolution (function, name, method fields).
 static char *extract_callee_from_fields(CBMArena *a, TSNode node, const char *source) {
     // Try "function" field
@@ -276,6 +289,13 @@ static char *extract_callee_from_fields(CBMArena *a, TSNode node, const char *so
         const char *fk = ts_node_type(func_node);
         if (strcmp(fk, "selector_expression") == 0) {
             return resolve_chained_selector(a, func_node, source);
+        }
+        // C++ `obj->f<T>(args)`: the field is a template_method. Drop the
+        // `<T>`, so the call joins the LSP's row for the method f.
+        TSNode mname = cpp_template_method_name(func_node);
+        if (!ts_node_is_null(mname)) {
+            uint32_t start = ts_node_start_byte(func_node);
+            return cbm_arena_strndup(a, source + start, ts_node_end_byte(mname) - start);
         }
         if (strcmp(fk, "identifier") == 0 || strcmp(fk, "simple_identifier") == 0 ||
             strcmp(fk, "attribute") == 0 || strcmp(fk, "member_expression") == 0 ||
@@ -2774,6 +2794,14 @@ void handle_calls(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Walk
             call.branch_depth = state->branch_depth; // enclosing branch nesting at this call
             call.start_line = (int)ts_node_start_point(node).row + TS_LINE_OFFSET;
             call.source_byte = ts_node_start_byte(node) + 1;
+            // C++ `obj->f<T>()` names a member template, which its bare name does
+            // not tell apart from every other `f` of the project (`loc.get<T>()`
+            // and any `get`). Only the type-aware resolver may bind it.
+            if ((ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA) &&
+                !ts_node_is_null(cpp_template_method_name(
+                    ts_node_child_by_field_name(node, TS_FIELD("function"))))) {
+                call.requires_typed_resolution = true;
+            }
             // Perl-only: flag arrow/method calls ($obj->m / Class->m). The
             // generic short-name resolver cannot place a method without a known
             // receiver type, so the call-resolution pass suppresses those edges.

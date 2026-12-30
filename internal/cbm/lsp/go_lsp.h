@@ -129,6 +129,9 @@ typedef struct {
      * spelling is the declaring package's own type and is never listed; a
      * spelling not listed has no identity. NULL when none. */
     const char *go_type_identities;
+    /* C++/CUDA only: CBMDefinition.go_type_params of a function template, for
+     * explicit arguments (`op->Cast<T>()`). NULL when none. */
+    const char *type_params;
 } CBMLSPDef;
 
 // Parse source, build registry from defs + stdlib, run LSP.

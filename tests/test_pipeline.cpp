@@ -19591,6 +19591,35 @@ TEST(pipeline_cpp_variable_constructed_from_variables_is_typed) {
     PASS();
 }
 
+/* `loc.get<T>()` names a member template. Its bare name now joins the engine's
+ * row, but never a namesake by name alone: `get` is any class's. Sequential and
+ * parallel resolver. */
+static void write_cpp_member_template_call_fixture(const char *tmp) {
+    write_temp_file(tmp, "lib/args.h", "struct Args { int get(int i) { return i; } };\n");
+    write_temp_file(tmp, "lib/use.cpp",
+                    "#include \"args.h\"\n"
+                    "void untyped(Locale &loc) { loc.get<int>(); }\n"
+                    "void typed(Args &a) { a.get(1); }\n");
+}
+
+static int check_cpp_member_template_call(cbm_store_t *s, const char *project, bool parallel) {
+    static const CppCallRow rows[] = {
+        {".lib.use.untyped", ".lib.args.Args.get", NULL, 0},
+        {".lib.use.typed", ".lib.args.Args.get", "\"strategy\":\"lsp_", 1},
+    };
+    return check_cpp_call_rows(s, project, parallel, rows, sizeof(rows) / sizeof(rows[0]));
+}
+
+TEST(pipeline_cpp_member_template_call_never_binds_by_name) {
+    ASSERT_EQ(gt_run_fixture("/tmp/cbm_cpp_mtpl_XXXXXX", write_cpp_member_template_call_fixture,
+                             false, check_cpp_member_template_call),
+              0);
+    ASSERT_EQ(gt_run_fixture("/tmp/cbm_cpp_mtplp_XXXXXX", write_cpp_member_template_call_fixture,
+                             true, check_cpp_member_template_call),
+              0);
+    PASS();
+}
+
 /* The preprocessed view of a C file reads a function whose name a macro
  * rewrites (`#define luaI_openlib luaL_openlib`, redis's lauxlib.c; xxhash's
  * XXH_NAME2 renames) under the expanded name, which no node carries: every
@@ -22418,6 +22447,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_cpp_gtest_view_guard_shared_line_macro_head);
     RUN_TEST(pipeline_cpp_namespace_callers_join_the_engine);
     RUN_TEST(pipeline_cpp_variable_constructed_from_variables_is_typed);
+    RUN_TEST(pipeline_cpp_member_template_call_never_binds_by_name);
     RUN_TEST(pipeline_c_macro_renamed_function_has_one_caller);
     RUN_TEST(pipeline_cpp_crlf_string_splice_both_drivers_issue1546);
     RUN_TEST(pipeline_c_include_lookup_uses_repo_root);
