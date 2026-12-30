@@ -136,8 +136,20 @@ int cbm_gbuf_duplicate_edge_ids(const cbm_gbuf_t *gb);
 int cbm_gbuf_delete_by_label(cbm_gbuf_t *gb, const char *label);
 
 /* Delete all nodes for a given file path. Cascade-deletes referencing edges.
- * Used by incremental indexing to remove stale nodes before re-extraction. */
+ * Used by incremental indexing to remove stale nodes before re-extraction.
+ * Returns the number of nodes deleted. */
 int cbm_gbuf_delete_by_file(cbm_gbuf_t *gb, const char *file_path);
+
+/* Delete every node `drop` returns true for and the edges that touch one, in
+ * one pass over each. Returns the number of nodes deleted. */
+typedef bool (*cbm_gbuf_node_pred_fn)(const cbm_gbuf_node_t *node, void *userdata);
+int cbm_gbuf_delete_nodes_if(cbm_gbuf_t *gb, cbm_gbuf_node_pred_fn drop, void *userdata);
+
+/* cbm_gbuf_delete_by_file for `count` paths in one pass over the nodes and one
+ * over the edges, whatever the number of paths (upstream b750cd12). NULL paths
+ * are ignored. Returns the number of nodes deleted, -1 on error (nothing
+ * deleted). */
+int cbm_gbuf_delete_by_files(cbm_gbuf_t *gb, const char *const *file_paths, int count);
 
 /* Bulk-load all nodes and edges for a project from an existing SQLite DB
  * into this graph buffer. Returns 0 on success. */
@@ -218,6 +230,11 @@ int cbm_gbuf_edge_count_by_type(const cbm_gbuf_t *gb, const char *type);
 
 /* Delete all edges of a type. */
 int cbm_gbuf_delete_edges_by_type(cbm_gbuf_t *gb, const char *type);
+
+/* Delete every edge `drop` returns true for, in one pass. The visitor must
+ * not change the buffer. Returns the number of edges deleted. */
+typedef bool (*cbm_gbuf_edge_pred_fn)(cbm_gbuf_edge_t *edge, void *userdata);
+int cbm_gbuf_delete_edges_if(cbm_gbuf_t *gb, cbm_gbuf_edge_pred_fn drop, void *userdata);
 
 /* ── Vector storage (for semantic embeddings) ───────────────────── */
 

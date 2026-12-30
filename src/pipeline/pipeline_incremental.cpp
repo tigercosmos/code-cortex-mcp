@@ -75,24 +75,6 @@ static const char *itoa_buf(int v) {
     return buf[idx];
 }
 
-/* Upstream #1300: the purge of stale per-file nodes can run for a long time on
- * a large persisted graph, and it logged nothing until it finished — a stall
- * there and a clean worker exit left no trace of where the run was. Progress
- * is counts only: a ceiling stride keeps it to at most
- * INCR_PURGE_PROGRESS_STEPS lines plus the final one, never one per file. */
-enum { INCR_PURGE_PROGRESS_STEPS = 20 };
-
-static void incr_purge_progress(int done, int total, struct timespec start) {
-    int stride = (total + INCR_PURGE_PROGRESS_STEPS - SKIP_ONE) / INCR_PURGE_PROGRESS_STEPS;
-    if (stride < SKIP_ONE) {
-        stride = SKIP_ONE;
-    }
-    if (done % stride == 0 || done == total) {
-        cbm_log_info("incremental.purge.progress", "files_done", itoa_buf(done), "files_total",
-                     itoa_buf(total), "elapsed_ms", itoa_buf((int)elapsed_ms(start)));
-    }
-}
-
 /* ── Platform-portable mtime_ns ──────────────────────────────────── */
 
 static int64_t stat_mtime_ns(const struct stat *st) {
@@ -1094,22 +1076,27 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     cbm_log_info("incremental.edge_snapshot", "captured", itoa_buf(edge_cap.count), "elapsed_ms",
                  itoa_buf((int)elapsed_ms(t)));
 
-    /* Step 2: Purge stale nodes */
+    /* Step 2: Purge stale nodes, all files in one pass. Upstream #1300: say
+     * what is about to run, so that a stall here leaves a trace. */
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-    int purge_total = ci + deleted_count;
     cbm_log_info("incremental.purge.start", "changed", itoa_buf(ci), "deleted",
                  itoa_buf(deleted_count));
+    std::vector<const char *> stale;
     for (int i = 0; i < ci; i++) {
-        cbm_gbuf_delete_by_file(existing, changed_files[i].rel_path);
-        incr_purge_progress(i + SKIP_ONE, purge_total, t);
+        stale.push_back(changed_files[i].rel_path);
     }
     for (int i = 0; i < deleted_count; i++) {
-        cbm_gbuf_delete_by_file(existing, deleted[i]);
+        stale.push_back(deleted[i]);
+    }
+    int purged = cbm_gbuf_delete_by_files(existing, stale.data(), (int)stale.size());
+    cbm_log_info("incremental.purge.progress", "files_done", itoa_buf((int)stale.size()),
+                 "files_total", itoa_buf((int)stale.size()));
+    cbm_log_info("incremental.purge", "elapsed_ms", itoa_buf((int)elapsed_ms(t)), "nodes",
+                 itoa_buf(purged));
+    for (int i = 0; i < deleted_count; i++) {
         free(deleted[i]);
-        incr_purge_progress(ci + i + SKIP_ONE, purge_total, t);
     }
     free(deleted);
-    cbm_log_info("incremental.purge", "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
 
     /* Step 3-5: Registry + extract + resolve */
     cbm_registry_t *registry = cbm_registry_new();

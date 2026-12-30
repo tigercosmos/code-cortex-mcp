@@ -15,6 +15,7 @@
 
 #include <string>
 #include <algorithm>
+#include <vector>
 
 /* ── Node operations ───────────────────────────────────────────── */
 
@@ -1344,6 +1345,64 @@ TEST(gbuf_secondary_indexes_grow_delete_and_reinsert) {
     PASS();
 }
 
+/* cbm_gbuf_delete_by_files must leave the buffer the per-file deletion leaves,
+ * indexes and their order included, however the paths are given. */
+TEST(gbuf_delete_by_files_matches_one_by_one) {
+    std::vector<std::string> seen[2];
+    for (int batch = 0; batch < 2; batch++) {
+        cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
+        int64_t ids[24];
+        for (int i = 0; i < 24; i++) {
+            std::string qn = "p.n" + std::to_string(i);
+            std::string file = "f" + std::to_string(i % 6) + ".c";
+            ids[i] = cbm_gbuf_upsert_node(gb, i % 2 ? "Function" : "Class", "n", qn.c_str(),
+                                          file.c_str(), 1, 2, "{}");
+        }
+        for (int i = 0; i < 24; i++) {
+            cbm_gbuf_insert_edge(gb, ids[i], ids[(i + 1) % 24], "CALLS", "{}");
+            cbm_gbuf_insert_edge(gb, ids[i], ids[(i * 7 + 3) % 24], "USAGE", "{}");
+        }
+        const char *paths[] = {"f1.c", NULL, "f4.c", "absent.c", "f1.c"};
+        int deleted = 0;
+        if (batch) {
+            deleted = cbm_gbuf_delete_by_files(gb, paths, 5);
+        } else {
+            for (const char *path : paths) {
+                int n = cbm_gbuf_delete_by_file(gb, path);
+                deleted += n > 0 ? n : 0;
+            }
+        }
+        ASSERT_EQ(deleted, 8);
+        ASSERT_EQ(cbm_gbuf_node_count(gb), 16);
+        const cbm_gbuf_node_t **nodes = NULL;
+        const cbm_gbuf_edge_t **edges = NULL;
+        int count = 0;
+        for (const char *label : {"Function", "Class"}) {
+            cbm_gbuf_find_by_label(gb, label, &nodes, &count);
+            for (int i = 0; i < count; i++) {
+                seen[batch].push_back(nodes[i]->qualified_name);
+            }
+        }
+        for (const char *type : {"CALLS", "USAGE"}) {
+            cbm_gbuf_find_edges_by_type(gb, type, &edges, &count);
+            for (int i = 0; i < count; i++) {
+                const cbm_gbuf_node_t *a = cbm_gbuf_find_by_id(gb, edges[i]->source_id);
+                const cbm_gbuf_node_t *b = cbm_gbuf_find_by_id(gb, edges[i]->target_id);
+                ASSERT_NOT_NULL(a);
+                ASSERT_NOT_NULL(b);
+                seen[batch].push_back(std::string(type) + a->qualified_name + b->qualified_name);
+            }
+        }
+        /* A deleted name can come back. */
+        ASSERT_GT(cbm_gbuf_upsert_node(gb, "Function", "n", "p.n1", "f1.c", 1, 2, "{}"), 0);
+        ASSERT_EQ(cbm_gbuf_node_count(gb), 17);
+        cbm_gbuf_free(gb);
+    }
+    ASSERT_GT(seen[0].size(), 16u);
+    ASSERT_TRUE(seen[0] == seen[1]);
+    PASS();
+}
+
 /* ── Publish failure reporting ───────────────────────────────── */
 
 static char g_log_capture[4096];
@@ -1619,6 +1678,7 @@ SUITE(graph_buffer) {
     RUN_TEST(gbuf_edge_dedup_index_survives_growth_and_deletion);
     RUN_TEST(gbuf_worker_buffer_keeps_no_by_id_array);
     RUN_TEST(gbuf_secondary_indexes_grow_delete_and_reinsert);
+    RUN_TEST(gbuf_delete_by_files_matches_one_by_one);
     /* Original tests */
     RUN_TEST(gbuf_create_free);
     RUN_TEST(gbuf_free_null);
