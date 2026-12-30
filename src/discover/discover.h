@@ -162,8 +162,16 @@ typedef struct {
  * Override per run with the CBM_MAX_FILE_SIZE env var. */
 #define CBM_DEFAULT_MAX_FILE_SIZE (2 * 1024 * 1024)
 
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* The walk delivers its files in the order `seed` gives, as another file
+ * system could; 0 restores the order of this one. */
+void cbm_discover_set_shuffle_for_testing(uint32_t seed);
+#endif
+
 /* Walk a repository directory tree and discover all source files.
  * Applies hardcoded filters, gitignore patterns, and language detection.
+ * The files come sorted by the bytes of their relative path, so the same tree
+ * gives the same list on every machine.
  * Returns 0 on success, -1 on error.
  * Caller must call cbm_discover_free() on the results. */
 int cbm_discover(const char *repo_path, const cbm_discover_opts_t *opts, cbm_file_info_t **out,

@@ -19164,6 +19164,106 @@ static uint64_t inc_root_graph_digest(const char *db_path, int *rows) {
     return h;
 }
 
+/* The digest of a full index whose directory walk delivers the files in the
+ * order `seed` gives; *rows is 0 when the index failed. */
+static uint64_t listing_order_digest(const char *root, const char *db, uint32_t seed, int *rows) {
+    cbm_discover_set_shuffle_for_testing(seed);
+    int rc = inc_root_index_from(root, db, root);
+    cbm_discover_set_shuffle_for_testing(0);
+    *rows = 0;
+    return rc == 0 ? inc_root_graph_digest(db, rows) : 0;
+}
+
+/* One tree, whose choices all have several equal candidates: a method five
+ * unrelated types have, called on a value of an unknown type (Rust, Java, C#),
+ * and an import of a package that several files declare (Java, Kotlin). */
+static bool listing_order_same_graph(const char *workers) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_listorder_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmp)) {
+        return false;
+    }
+    char root[512];
+    snprintf(root, sizeof(root), "%s/repo", tmp);
+    write_temp_file(root, "Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n");
+    for (int i = 0; i < 5; i++) {
+        char name[64];
+        char body[256];
+        snprintf(name, sizeof(name), "src/m%d.rs", i);
+        write_temp_file(root, name,
+                        "pub struct Target;\nimpl Target {\n    pub fn kind(&self) {}\n}\n");
+        snprintf(name, sizeof(name), "java/com/demo/dto/Dto%d.java", i);
+        snprintf(body, sizeof(body),
+                 "package com.demo.dto;\n\npublic class Dto%d {\n    public long getId() {\n"
+                 "        return %d;\n    }\n}\n",
+                 i, i);
+        write_temp_file(root, name, body);
+        snprintf(name, sizeof(name), "cs/Part%d.cs", i);
+        snprintf(body, sizeof(body),
+                 "namespace Demo.P%d {\n    public class Store {\n        public void Put() {}\n"
+                 "    }\n}\n",
+                 i);
+        write_temp_file(root, name, body);
+        snprintf(name, sizeof(name), "kt/util%d.kt", i);
+        snprintf(body, sizeof(body), "package com.demo.util\n\nfun helper%d(): Int = %d\n", i, i);
+        write_temp_file(root, name, body);
+    }
+    write_temp_file(root, "src/run.rs",
+                    "pub fn run(target: &Unknown) {\n    target.kind();\n}\n");
+    write_temp_file(root, "java/com/demo/app/Caller.java",
+                    "package com.demo.app;\n\nimport com.demo.dto.Missing;\n\n"
+                    "public class Caller {\n    public long run(Missing m) {\n"
+                    "        return m.getId();\n    }\n}\n");
+    write_temp_file(root, "cs/Use.cs",
+                    "namespace Demo.Use {\n    public class Keep {\n        private Store store;\n"
+                    "        public void Run() {\n            store.Put();\n        }\n    }\n}\n");
+    write_temp_file(root, "kt/main.kt",
+                    "package com.demo.app\n\nimport com.demo.util.*\n\nfun main() {\n"
+                    "    helper3()\n}\n");
+    for (int i = 0; i < 40; i++) {
+        char name[64];
+        char body[96];
+        snprintf(name, sizeof(name), "fill/fill_%02d.c", i);
+        snprintf(body, sizeof(body), "int fill_%02d(void) { return %d; }\n", i, i);
+        write_temp_file(root, name, body);
+    }
+
+    const char *old = getenv("CBM_WORKERS");
+    char *saved = old ? strdup(old) : NULL;
+    cbm_setenv("CBM_WORKERS", workers, 1);
+    int first_rows = 0;
+    char db[512];
+    snprintf(db, sizeof(db), "%s/order0.db", tmp);
+    uint64_t first = listing_order_digest(root, db, 0, &first_rows);
+    bool ok = first_rows > 0;
+    for (uint32_t seed = 1; ok && seed <= 3; seed++) {
+        int rows = 0;
+        snprintf(db, sizeof(db), "%s/order%u.db", tmp, seed);
+        if (listing_order_digest(root, db, seed, &rows) != first || rows != first_rows) {
+            printf("  workers %s, order %u: another graph\n", workers, seed);
+            ok = false;
+        }
+    }
+    if (saved) {
+        cbm_setenv("CBM_WORKERS", saved, 1);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    free(saved);
+    th_rmtree(tmp);
+    return ok;
+}
+
+TEST(pipeline_graph_does_not_follow_listing_order) {
+    ASSERT_TRUE(listing_order_same_graph("1"));
+    PASS();
+}
+
+TEST(pipeline_graph_does_not_follow_listing_order_parallel) {
+    ASSERT_TRUE(listing_order_same_graph("4"));
+    PASS();
+}
+
 /* CALLS edges from the function named `from` to the Function named `to`. */
 static int inc_root_calls(const char *db, const char *from, const char *to) {
     char sql[512];
@@ -20609,6 +20709,8 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_sql_dump_graph_matches_the_full_parse_issue1735);
     RUN_TEST(pipeline_structure_nodes);
     RUN_TEST(pipeline_structure_edges);
+    RUN_TEST(pipeline_graph_does_not_follow_listing_order);
+    RUN_TEST(pipeline_graph_does_not_follow_listing_order_parallel);
     RUN_TEST(pipeline_every_folder_has_its_parent);
     RUN_TEST(pipeline_branch_root_structure);
     RUN_TEST(pipeline_project_name_derived);
