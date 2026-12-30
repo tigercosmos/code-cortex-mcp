@@ -6839,6 +6839,72 @@ static int wrap_decorator_count(const CBMDefinition *d) {
     return n;
 }
 
+TEST(csharp_decorators_keep_every_stacked_attribute_list) {
+    char src[8192];
+    size_t pos = (size_t)snprintf(src, sizeof(src), "class C {\n");
+    pos = wrap_lists(src, sizeof(src), pos, "[", "]", "Late", WRAP_LISTS, "\n");
+    int w = snprintf(src + pos, sizeof(src) - pos,
+                     "    [PairA, PairB]\n"
+                     "    public void Stacked() {}\n"
+                     "    [Early0]\n    [Early1]\n    public void Decoy() {}\n}\n");
+    ASSERT_TRUE(w > 0 && pos + (size_t)w < sizeof(src));
+    CBMFileResult *r = extract(src, CBM_LANG_CSHARP, "t", "C.cs");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMDefinition *stacked = find_def_by_name(r, "Stacked");
+    const CBMDefinition *decoy = find_def_by_name(r, "Decoy");
+    ASSERT_NOT_NULL(stacked);
+    ASSERT_NOT_NULL(decoy);
+    ASSERT_EQ(wrap_decorator_count(stacked), WRAP_LISTS + 2);
+    ASSERT_TRUE(decorators_contain(stacked, "Late00"));
+    ASSERT_TRUE(decorators_contain(stacked, "Late39"));
+    ASSERT_TRUE(decorators_contain(stacked, "PairB"));
+    ASSERT_EQ(wrap_decorator_count(decoy), 2);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The inline/arena switch sits at MAX_ATTR_WRAPPERS (16) lists. */
+TEST(csharp_decorators_count_is_exact_around_sixteen_lists) {
+    for (int n = 15; n <= 18; n++) {
+        char src[4096];
+        size_t pos = (size_t)snprintf(src, sizeof(src), "class C {\n");
+        pos = wrap_lists(src, sizeof(src), pos, "[", "]", "Edge", n, "\r\n");
+        int w = snprintf(src + pos, sizeof(src) - pos, "    public void Stacked() {}\n}\n");
+        ASSERT_TRUE(w > 0 && pos + (size_t)w < sizeof(src));
+        CBMFileResult *r = extract(src, CBM_LANG_CSHARP, "t", "C.cs");
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->has_error);
+        const CBMDefinition *stacked = find_def_by_name(r, "Stacked");
+        ASSERT_NOT_NULL(stacked);
+        ASSERT_EQ(wrap_decorator_count(stacked), n);
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
+TEST(php_decorators_keep_every_stacked_attribute_list) {
+    char src[8192];
+    size_t pos = (size_t)snprintf(src, sizeof(src), "<?php\nclass C {\n");
+    pos = wrap_lists(src, sizeof(src), pos, "#[", "]", "Late", WRAP_LISTS, "\n");
+    int w = snprintf(src + pos, sizeof(src) - pos,
+                     "    public function stacked() {}\n"
+                     "    #[Early0]\n    public function decoy() {}\n}\n");
+    ASSERT_TRUE(w > 0 && pos + (size_t)w < sizeof(src));
+    CBMFileResult *r = extract(src, CBM_LANG_PHP, "t", "C.php");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMDefinition *stacked = find_def_by_name(r, "stacked");
+    const CBMDefinition *decoy = find_def_by_name(r, "decoy");
+    ASSERT_NOT_NULL(stacked);
+    ASSERT_NOT_NULL(decoy);
+    ASSERT_EQ(wrap_decorator_count(stacked), WRAP_LISTS);
+    ASSERT_TRUE(decorators_contain(stacked, "Late39"));
+    ASSERT_EQ(wrap_decorator_count(decoy), 1);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* Upstream #1692: a C# attribute stack ([Foo][Bar][Baz]) compiles to separate
  * sibling attribute_list nodes, one per bracket group. A single field lookup
  * returned only the first, so every attribute after it was silently dropped. */
@@ -14357,6 +14423,9 @@ SUITE(extraction) {
     RUN_TEST(html_embedded_scripts_past_wide_page_issue2388);
     RUN_TEST(html_embedded_scripts_past_block_cap_issue2388);
     RUN_TEST(embedded_script_wide_start_tag_issue2388);
+    RUN_TEST(csharp_decorators_keep_every_stacked_attribute_list);
+    RUN_TEST(csharp_decorators_count_is_exact_around_sixteen_lists);
+    RUN_TEST(php_decorators_keep_every_stacked_attribute_list);
     RUN_TEST(astro_embedded_structure_issue1807);
     RUN_TEST(pkl_calls_gated_on_argument_list);
     RUN_TEST(extract_blazor_page_directive_routes_component);

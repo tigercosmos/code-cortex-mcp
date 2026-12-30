@@ -32,8 +32,7 @@
 #define MAX_PARAMS_MINUS_1 31
 #define MAX_RETURN_TYPES 16
 #define MAX_RETURN_TYPES_MINUS_1 15
-#define MAX_ATTR_WRAPPERS 16 // stacked C#/PHP attribute_list siblings per declaration (#1692)
-#define MAX_ATTR_WRAPPERS_MINUS_1 15
+#define MAX_ATTR_WRAPPERS 16 // inline slots for a declaration's attribute wrappers (#1692)
 
 // Tree traversal limits.
 enum {
@@ -2394,7 +2393,8 @@ static const char *extract_module_doc(CBMExtractCtx *ctx) {
     return ctx->language == CBM_LANG_RUST ? doc_rust_inner(ctx) : NULL;
 }
 
-static int find_jvm_modifiers(TSNode node, CBMLanguage lang, TSNode *out, int max);
+static TSNode *find_jvm_modifiers(CBMArena *a, TSNode node, CBMLanguage lang, TSNode *inline_nodes,
+                                  int *count);
 
 /* HTTP method names recognized in decorator calls (e.g., @router.post → "POST") */
 static const char *decorator_method_name(const char *attr_text) {
@@ -2805,17 +2805,17 @@ static void scan_route_annotations(CBMArena *a, TSNode owner, const char *source
     *out_method = NULL;
     *out_jax_path = NULL;
 
-    /* MINUS_1: the owner node itself is appended below, after the wrappers. */
-    TSNode wrappers[MAX_ATTR_WRAPPERS];
-    int wn = find_jvm_modifiers(owner, spec->language, wrappers, MAX_ATTR_WRAPPERS_MINUS_1);
-    /* Direct-child annotations (some grammars attach the annotation as a child
-     * of the method node rather than under `modifiers`). */
-    wrappers[wn++] = owner;
+    TSNode inline_wrappers[MAX_ATTR_WRAPPERS];
+    int wn = 0;
+    const TSNode *wrappers = find_jvm_modifiers(a, owner, spec->language, inline_wrappers, &wn);
 
-    for (int w = 0; w < wn; w++) {
-        uint32_t cc = ts_node_child_count(wrappers[w]);
+    for (int w = 0; w <= wn; w++) {
+        /* The owner comes last: some grammars attach the annotation as a child
+         * of the method node rather than under `modifiers`. */
+        TSNode wrapper = w < wn ? wrappers[w] : owner;
+        uint32_t cc = ts_node_child_count(wrapper);
         for (uint32_t ci = 0; ci < cc; ci++) {
-            TSNode child = ts_node_child(wrappers[w], ci);
+            TSNode child = ts_node_child(wrapper, ci);
             if (!cbm_kind_in_set(child, spec->decorator_node_types)) {
                 continue;
             }
@@ -2971,13 +2971,14 @@ static bool retrofit_client_route(CBMArena *a, TSNode func_node, const char *sou
     if (!spec->decorator_node_types || !spec->decorator_node_types[0]) {
         return false;
     }
-    TSNode wrappers[MAX_ATTR_WRAPPERS];
-    int wn = find_jvm_modifiers(func_node, spec->language, wrappers, MAX_ATTR_WRAPPERS_MINUS_1);
-    wrappers[wn++] = func_node;
-    for (int w = 0; w < wn; w++) {
-        uint32_t cc = ts_node_child_count(wrappers[w]);
+    TSNode inline_wrappers[MAX_ATTR_WRAPPERS];
+    int wn = 0;
+    const TSNode *wrappers = find_jvm_modifiers(a, func_node, spec->language, inline_wrappers, &wn);
+    for (int w = 0; w <= wn; w++) {
+        TSNode wrapper = w < wn ? wrappers[w] : func_node;
+        uint32_t cc = ts_node_child_count(wrapper);
         for (uint32_t ci = 0; ci < cc; ci++) {
-            TSNode child = ts_node_child(wrappers[w], ci);
+            TSNode child = ts_node_child(wrapper, ci);
             if (!cbm_kind_in_set(child, spec->decorator_node_types)) {
                 continue;
             }
@@ -3087,8 +3088,13 @@ static int count_modifier_annotations(TSNode modifiers, const CBMLangSpec *spec)
 // group (upstream #1692). Scanning all children by kind fixes that and is a
 // no-op for Java/Kotlin/Swift (`modifiers` never repeats) and PHP (one
 // `attribute_list` holding every `attribute_group`).
-// Writes up to `max` wrapper nodes into `out`; returns how many were found.
-static int find_jvm_modifiers(TSNode node, CBMLanguage lang, TSNode *out, int max) {
+// Returns every wrapper and sets *count. A stack that fits the caller's
+// MAX_ATTR_WRAPPERS inline slots stays there; a longer one is read into an
+// arena array, so the number of lists in front of an attribute never decides
+// whether it is seen (#2388).
+static TSNode *find_jvm_modifiers(CBMArena *a, TSNode node, CBMLanguage lang, TSNode *inline_nodes,
+                                  int *count) {
+    *count = 0;
     const char *wrapper = NULL;
     switch (lang) {
     case CBM_LANG_JAVA:
@@ -3104,9 +3110,21 @@ static int find_jvm_modifiers(TSNode node, CBMLanguage lang, TSNode *out, int ma
         wrapper = "attribute_list";
         break;
     default:
-        return 0;
+        return inline_nodes;
     }
-    return cbm_find_children_by_kind(node, wrapper, out, max);
+    *count = cbm_find_children_by_kind(node, wrapper, inline_nodes, MAX_ATTR_WRAPPERS);
+    if (*count < MAX_ATTR_WRAPPERS) {
+        return inline_nodes;
+    }
+    int total = cbm_find_children_by_kind(node, wrapper, NULL, INT_MAX);
+    TSNode *all = total > MAX_ATTR_WRAPPERS
+                      ? (TSNode *)cbm_arena_alloc(a, sizeof(TSNode) * (size_t)total)
+                      : NULL;
+    if (!all) {
+        return inline_nodes; /* exactly full, or the arena is out of memory */
+    }
+    *count = cbm_find_children_by_kind(node, wrapper, all, total);
+    return all;
 }
 
 // Count direct children of `node` that are decorator/annotation nodes (used by
@@ -3184,12 +3202,13 @@ static const char **extract_decorators(CBMArena *a, TSNode node, const char *sou
         prev = ts_node_prev_sibling(prev);
     }
 
-    TSNode wrappers[MAX_ATTR_WRAPPERS];
+    TSNode inline_wrappers[MAX_ATTR_WRAPPERS];
+    const TSNode *wrappers = inline_wrappers;
     int wn = 0;
     int mod_count = 0;
     int child_count = 0;
     if (count == 0) {
-        wn = find_jvm_modifiers(node, lang, wrappers, MAX_ATTR_WRAPPERS);
+        wrappers = find_jvm_modifiers(a, node, lang, inline_wrappers, &wn);
         for (int w = 0; w < wn; w++) {
             mod_count += count_modifier_annotations(wrappers[w], spec);
         }
