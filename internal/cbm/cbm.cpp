@@ -4282,6 +4282,79 @@ static const CBMTestSpanMap *pp_test_span_map(CBMTestSpanMap *map, CBMExtractCtx
     return map;
 }
 
+/* The lines a tree reads as errors, as the parse-coverage report counts them:
+ * a root that is itself ERROR is the whole file, and a region past the cap
+ * counts one. */
+static uint64_t groovy_error_lines(TSTree *tree, const char *source, int source_len) {
+    TSNode root = ts_tree_root_node(tree);
+    if (strcmp(ts_node_type(root), "ERROR") == 0) {
+        return cbm_newline_line_count(source, source_len);
+    }
+    cbm_error_regions_t regions = {};
+    cbm_collect_error_regions(root, &regions, source, source_len);
+    uint64_t lines = (uint64_t)regions.dropped;
+    for (int i = 0; i < regions.count; i++) {
+        lines += (uint64_t)(regions.ends[i] - regions.starts[i]) + 1;
+    }
+    return lines;
+}
+
+/* Groovy: tree-sitter-groovy reads a doc comment (one opened by a slash and
+ * two stars) as a groovy_doc node, which its grammar admits only in some
+ * places. Before a class member it is a syntax error that can cost the class
+ * and every member after it, when the comment text does not end in a period
+ * (`{@inheritDoc}`). As a plain block comment it parses. The view replaces the
+ * second star of each such opener with a space: same length, so every byte
+ * offset and point is the source's own, and node text, read from the real
+ * source, keeps the doc opener (docstrings stay doc comments). An opener
+ * followed at once by a slash is the empty comment and is left alone. Returns
+ * `source` when nothing changes. */
+static const char *groovy_mask_doc_comments(CBMArena *a, const char *source, int source_len) {
+    char *view = NULL;
+    for (int i = 0; i + 2 < source_len; i++) {
+        if (source[i] != '/' || source[i + 1] != '*' || source[i + 2] != '*' ||
+            (i + 3 < source_len && source[i + 3] == '/')) {
+            continue;
+        }
+        if (!view) {
+            view = (char *)cbm_arena_alloc(a, (size_t)source_len + 1);
+            if (!view) {
+                return source;
+            }
+            memcpy(view, source, (size_t)source_len);
+            view[source_len] = '\0';
+        }
+        view[i + 2] = ' ';
+    }
+    return view ? view : source;
+}
+
+/* Re-parse a Groovy file that has errors through that view, and keep the
+ * re-parse only when it reads fewer error lines. It shares the first parse's
+ * budget (`opts`), so a file near its budget keeps the first tree. */
+static TSTree *groovy_retry_doc_parse(CBMArena *a, TSParser *parser, TSTree *tree,
+                                      CBMLanguage language, const char *source, int source_len,
+                                      TSParseOptions opts) {
+    if (!tree || language != CBM_LANG_GROOVY || !ts_node_has_error(ts_tree_root_node(tree))) {
+        return tree;
+    }
+    const char *view = groovy_mask_doc_comments(a, source, source_len);
+    if (view == source) {
+        return tree;
+    }
+    ts_parser_reset(parser);
+    TSTree *retry = cbm_parse_source(parser, view, (uint32_t)source_len, opts);
+    if (retry && groovy_error_lines(retry, view, source_len) <
+                     groovy_error_lines(tree, source, source_len)) {
+        ts_tree_delete(tree);
+        return retry;
+    }
+    if (retry) {
+        ts_tree_delete(retry);
+    }
+    return tree;
+}
+
 static CBMFileResult *extract_file_impl_body(const char *source, int source_len,
                                              CBMLanguage language, const char *project,
                                              const char *rel_path, int64_t timeout_micros,
@@ -4405,6 +4478,8 @@ static CBMFileResult *extract_file_impl_body(const char *source, int source_len,
     }
 
     TSTree *tree = cbm_parse_source(parser, parse_source, (uint32_t)source_len, opts);
+    tree = groovy_retry_doc_parse(scratch ? scratch : a, parser, tree, language, source, source_len,
+                                  opts);
     free(sql_blanked);
     uint64_t t1 = now_ns();
 
