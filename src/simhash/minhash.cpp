@@ -29,9 +29,6 @@
 /* Maximum trigram string length: 3 node types × max 40 chars each + separators */
 enum { TRIGRAM_BUF_LEN = 160 };
 
-/* Maximum AST body nodes to walk (stack depth). */
-enum { AST_WALK_CAP = 2048 };
-
 /* Hex encoding constants */
 enum { HEX_CHARS_PER_U32 = 8, HEX_BASE = 16 };
 
@@ -140,31 +137,27 @@ static int trigram_structural_weight(const char *a, const char *b, const char *c
 
 /* Phase 1: Walk AST iteratively and collect normalised LEAF token types.
  * Leaf-only counting is language-agnostic: leaf nodes correspond to actual
- * source tokens, not grammar-internal structure that varies across parsers. */
+ * source tokens, not grammar-internal structure that varies across parsers.
+ * The cursor needs no pending-node stack, so a body of any width is read from
+ * its first statement on (#2388). */
 static int collect_ast_tokens(TSNode root, const char **tokens, int max_tokens) {
     int token_count = 0;
-    TSNode stack[AST_WALK_CAP];
-    int top = 0;
-    stack[top++] = root;
-
-    while (top > 0 && token_count < max_tokens) {
-        TSNode node = stack[--top];
-        uint32_t child_count = ts_node_child_count(node);
-
-        if (child_count == 0) {
-            /* Leaf node — actual source token.  Normalise and record. */
-            const char *kind = ts_node_type(node);
-            if (kind[0] != '\0') {
-                tokens[token_count++] = normalise_node_type(kind);
-            }
-        } else {
-            /* Internal node — push children only (skip the node itself).
-             * Structural info comes from leaf token patterns, not grammar nodes. */
-            for (int i = (int)child_count - SKIP_ONE; i >= 0 && top < AST_WALK_CAP; i--) {
-                stack[top++] = ts_node_child(node, (uint32_t)i);
-            }
+    TSTreeCursor cursor = ts_tree_cursor_new(root);
+    bool more = true;
+    while (more && token_count < max_tokens) {
+        if (ts_tree_cursor_goto_first_child(&cursor)) {
+            continue; /* internal node: structure comes from its leaves */
+        }
+        /* Leaf node — actual source token.  Normalise and record. */
+        const char *kind = ts_node_type(ts_tree_cursor_current_node(&cursor));
+        if (kind[0] != '\0') {
+            tokens[token_count++] = normalise_node_type(kind);
+        }
+        while (more && !ts_tree_cursor_goto_next_sibling(&cursor)) {
+            more = ts_tree_cursor_goto_parent(&cursor);
         }
     }
+    ts_tree_cursor_delete(&cursor);
     return token_count;
 }
 

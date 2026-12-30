@@ -21,7 +21,6 @@
 /* ── Node type classification ────────────────────────────────────── */
 
 enum {
-    WALK_STACK_CAP = 2048,
     HALSTEAD_SET_SIZE = 512,
     HALSTEAD_SET_MASK = 511,
     PROFILE_FIELD_COUNT = 25,
@@ -29,11 +28,6 @@ enum {
     BASE_DECIMAL_AST = 10,
     HALSTEAD_HASH_MUL = 31,
 };
-
-typedef struct {
-    TSNode node;
-    int depth;
-} profile_frame_t;
 
 static bool is_control_if(const char *k) {
     return strcmp(k, "if_statement") == 0 || strcmp(k, "if_expression") == 0 ||
@@ -259,20 +253,20 @@ bool cbm_ast_profile_compute(TSNode func_body, const char *source, const char **
     bool in_return = false;
     bool in_condition = false;
 
-    profile_frame_t stack[WALK_STACK_CAP];
-    int top = 0;
-    stack[top++] = (profile_frame_t){func_body, 0};
+    /* Pre-order over a cursor: no pending-node stack that a wide body can
+     * overflow, which would drop its first statements (#2388). */
+    TSTreeCursor cursor = ts_tree_cursor_new(func_body);
+    int depth = 0;
+    bool more = true;
 
-    while (top > 0) {
-        profile_frame_t frame = stack[--top];
-        TSNode node = frame.node;
-        int depth = frame.depth;
+    while (more) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
         uint32_t child_count = ts_node_child_count(node);
         const char *kind = ts_node_type(node);
 
         if (!ts_node_is_named(node) && child_count == 0) {
             /* Anonymous leaf (punctuation, keywords) — skip. */
-            goto push_children;
+            goto next_node;
         }
 
         node_count++;
@@ -293,7 +287,7 @@ bool cbm_ast_profile_compute(TSNode func_body, const char *source, const char **
             in_condition = true;
         }
 
-    push_children:
+    next_node:
         /* Reset context flags when leaving return/condition scope */
         if (is_return(kind)) {
             in_return = false;
@@ -302,11 +296,16 @@ bool cbm_ast_profile_compute(TSNode func_body, const char *source, const char **
             in_condition = false;
         }
 
-        /* Push children in reverse order */
-        for (int i = (int)child_count - SKIP_ONE; i >= 0 && top < WALK_STACK_CAP; i--) {
-            stack[top++] = (profile_frame_t){ts_node_child(node, (uint32_t)i), depth + SKIP_ONE};
+        if (ts_tree_cursor_goto_first_child(&cursor)) {
+            depth++;
+            continue;
+        }
+        while (more && !ts_tree_cursor_goto_next_sibling(&cursor)) {
+            more = ts_tree_cursor_goto_parent(&cursor);
+            depth--;
         }
     }
+    ts_tree_cursor_delete(&cursor);
 
     /* Compute averages */
     if (node_count > 0) {
