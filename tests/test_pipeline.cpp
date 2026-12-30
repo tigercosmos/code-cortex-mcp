@@ -22342,6 +22342,50 @@ TEST(pipeline_python_function_local_import_binds_in_its_def) {
     PASS();
 }
 
+/* A request on the client object of an HTTP library is an HTTP_CALLS edge and
+ * no route registration (upstream 8a40ff64), wherever the object was made: a
+ * constructor, an annotation, a `with`, or a function in another file. A dict
+ * in the same function sends no request, and in the library's own project the
+ * call reaches the project's method (upstream 9f75a13a). */
+TEST(pipeline_python_http_client_object_sends_requests) {
+    static const char *const files[] = {"clients.py", "use.py"};
+    static const char *const contents[] = {
+        "import httpx\n\n\ndef make() -> httpx.AsyncClient:\n    return httpx.AsyncClient()\n",
+        "import httpx\nfrom httpx import AsyncClient\nfrom clients import make\n\n\n"
+        "class Cart:\n    def __init__(self, typed: AsyncClient):\n"
+        "        self._client = httpx.Client()\n        self._typed = typed\n\n"
+        "    def add(self):\n        return self._client.post(\"/v1/cart\")\n\n"
+        "    def ann(self):\n        return self._typed.get(\"/v1/ann\")\n\n\n"
+        "def block():\n    with httpx.Client() as c:\n        return c.get(\"/v1/items\")\n\n\n"
+        "def factory():\n    c = make()\n    return c.put(\"/v1/made\")\n\n\n"
+        "def mixed(d):\n    c = httpx.Client()\n    d.get(\"/v1/key\")\n"
+        "    return c.get(\"/v1/mixed\")\n\n\n"
+        "class Mine:\n    def patch(self, k):\n        return k\n\n\n"
+        "def dynamic(url):\n    c = httpx.Client()\n    return c.patch(url)\n"};
+    static const char *const want[][3] = {
+        {"use.Cart.add", "HTTP_CALLS", "__route__POST__/v1/cart"},
+        {"use.Cart.add", "CALLS", ""},
+        {"use.Cart.ann", "HTTP_CALLS", "__route__GET__/v1/ann"},
+        {"use.block", "HTTP_CALLS", "__route__GET__/v1/items"},
+        {"use.factory", "HTTP_CALLS", "__route__PUT__/v1/made"},
+        {"use.mixed", "HTTP_CALLS", "__route__GET__/v1/mixed"},
+        {"use.dynamic", "CALLS", ""}};
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        ASSERT_TRUE(
+            py_fixture_expect(files, contents, 2, want[i][0], want[i][1], NULL, want[i][2]));
+    }
+
+    static const char *const own_files[] = {"httpx/__init__.py", "httpx/_client.py", "test_it.py"};
+    static const char *const own_contents[] = {
+        "from ._client import Client\n",
+        "class Client:\n    def get(self, url):\n        return url\n",
+        "from httpx._client import Client\n\n\ndef go(url):\n    c = Client()\n"
+        "    return c.get(url)\n"};
+    ASSERT_TRUE(py_fixture_expect(own_files, own_contents, 3, "test_it.go", "CALLS", "get",
+                                  "httpx._client.Client.get"));
+    PASS();
+}
+
 SUITE(pipeline) {
     RUN_TEST(pipeline_python_bare_call_skips_method_guess);
     RUN_TEST(pipeline_python_class_body_call_keeps_sibling_method);
@@ -22349,6 +22393,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_python_import_never_binds_a_method);
     RUN_TEST(pipeline_python_call_through_a_package_is_no_method);
     RUN_TEST(pipeline_python_function_local_import_binds_in_its_def);
+    RUN_TEST(pipeline_python_http_client_object_sends_requests);
     /* end of the Python resolution block */
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound);
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound_parallel);

@@ -420,11 +420,14 @@ static inline bool cbm_pipeline_cpp_std_target(CBMLanguage lang, const char *str
 
 /* A resolver row that proves the call's receiver is a type OUTSIDE the project:
  * PHP `$r->m()` / `R::m()` where `R` is imported from a vendor namespace
- * (#1186). When its target has no graph node, it rules out every name-only
- * fallback: the method of a vendor class is not a same-named project method. */
+ * (#1186), or a Python request on the client class of an HTTP library
+ * (`self._client.post()` on an httpx.AsyncClient). When its target has no graph
+ * node, it rules out every name-only fallback: the method of a vendor class is
+ * not a same-named project method. */
 static inline bool cbm_pipeline_lsp_external_receiver(const CBMResolvedCall *resolved) {
     return resolved && resolved->strategy &&
-           strcmp(resolved->strategy, "php_external_receiver") == 0;
+           (strcmp(resolved->strategy, "php_external_receiver") == 0 ||
+            strcmp(resolved->strategy, "py_external_receiver") == 0);
 }
 
 /* Go: a client request the LSP placed on net/http, `http.Get(url)` on the
@@ -500,7 +503,8 @@ static inline bool cbm_pipeline_php_receiver_type_unindexed(const CBMResolvedCal
 
 /* The service-pattern name of a call: its callee text, or, when that names no
  * service and the LSP proved the receiver a vendor class, the vendor method
- * (`GuzzleClient::get` -> `GuzzleHttp.Client.get`). The extractor names a
+ * (`GuzzleClient::get` -> `GuzzleHttp.Client.get`, Python `client.get` ->
+ * `httpx.AsyncClient.get`). The extractor names a
  * scoped call by its method alone, and such a call never reaches the
  * registry, so the vendor class is its only service evidence (#1186). */
 static inline const char *cbm_pipeline_service_name(const CBMCall *call,

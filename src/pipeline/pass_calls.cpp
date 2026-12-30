@@ -776,12 +776,12 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
     /* #1186: a PHP call on a vendor type (`new Request`, `Request::make`, or a
      * receiver the LSP typed as an imported vendor class) takes the LSP result
      * or no target: a same-named project symbol found by name alone is never
-     * the vendor's. Service classification below still runs. Mirrors
-     * pass_parallel.cpp. */
-    bool php_vendor_call = lang == CBM_LANG_PHP && (cbm_pipeline_php_vendor_call(result, call) ||
-                                                    cbm_pipeline_lsp_external_receiver(lsp));
+     * the vendor's. So does a Python request on an HTTP library's client.
+     * Service classification below still runs. Mirrors pass_parallel.cpp. */
+    bool vendor_call = (lang == CBM_LANG_PHP && cbm_pipeline_php_vendor_call(result, call)) ||
+                       cbm_pipeline_lsp_external_receiver(lsp);
     cbm_resolution_t res = {0};
-    if (!rust_external && !php_vendor_call) {
+    if (!rust_external && !vendor_call) {
         /* Python LEGB fallback first (#1548; MUST match pass_parallel.cpp). */
         char tscope[CBM_SZ_1K];
         res = cbm_registry_resolve_call_scoped(

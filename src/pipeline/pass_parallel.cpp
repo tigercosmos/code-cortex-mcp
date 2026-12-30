@@ -3056,12 +3056,13 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
             lsp && (cbm_pipeline_rust_external_target(lang, lsp->strategy, lsp->callee_qn,
                                                       rc->project_name) ||
                     cbm_pipeline_cpp_std_target(lang, lsp->strategy, lsp->callee_qn));
-        /* #1186: a PHP call on a vendor type takes the LSP result or no
-         * target. Mirrors pass_calls.cpp. */
-        bool php_vendor_call = lang == CBM_LANG_PHP &&
-                               (cbm_pipeline_php_vendor_call(result, call) ||
-                                (lsp && !lsp_target && cbm_pipeline_lsp_external_receiver(lsp)));
-        if ((!res.qualified_name || !res.qualified_name[0]) && !rust_external && !php_vendor_call) {
+        /* #1186: a PHP call on a vendor type, and a Python request on an HTTP
+         * library's client, takes the LSP result or no target. Mirrors
+         * pass_calls.cpp. */
+        bool external_receiver = !lsp_target && cbm_pipeline_lsp_external_receiver(lsp);
+        bool vendor_call = (lang == CBM_LANG_PHP && cbm_pipeline_php_vendor_call(result, call)) ||
+                           external_receiver;
+        if ((!res.qualified_name || !res.qualified_name[0]) && !rust_external && !vendor_call) {
             /* Python LEGB fallback first (#1548; MUST match pass_calls.cpp). */
             char tscope[CBM_SZ_1K];
             res = cbm_registry_resolve_call_scoped(
@@ -3079,8 +3080,9 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
          * `...T.Run`), with no type evidence. The sequential resolver has no
          * such step, so for Go it produced parallel-only edges (par/seq CALLS
          * diverged), and the Go selector guard could not see them as the weak
-         * pick they are. A typed field call resolves through the Go LSP. */
-        if (lang != CBM_LANG_GO) {
+         * pick they are. A typed field call resolves through the Go LSP. Nor for
+         * a receiver proven to be outside the project. */
+        if (lang != CBM_LANG_GO && !external_receiver) {
             try_field_type_hint(rc, &res, call->callee_name, source_node->id);
         }
         atomic_fetch_add_explicit(&rc->time_ns_rc_hint, extract_now_ns() - _rc_t0,

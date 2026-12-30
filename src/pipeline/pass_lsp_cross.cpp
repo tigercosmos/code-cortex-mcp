@@ -2097,6 +2097,32 @@ extern "C" void cbm_test_guard_ambiguous_cpp_receivers(CBMFileResult *result,
 }
 #endif
 
+/* A Python file is resolved alone first, and there `httpx.Client()` is the
+ * installed library's class in httpx's own project too (upstream 9f75a13a). A
+ * file that imports a project package of the library's name (a QN segment of
+ * one of its import targets) means that one: drop the external rows. */
+static void pxc_drop_own_http_clients(CBMFileResult *result, const char **imp_qns, int imp_count) {
+    CBMResolvedCallArray *calls = &result->resolved_calls;
+    int keep = 0;
+    for (int i = 0; i < calls->count; i++) {
+        const CBMResolvedCall *rc = &calls->items[i];
+        bool own = false;
+        if (rc->strategy && rc->callee_qn && strcmp(rc->strategy, "py_external_receiver") == 0) {
+            size_t len = strcspn(rc->callee_qn, ".");
+            for (int k = 0; k < imp_count && !own; k++) {
+                for (const char *p = imp_qns[k]; p && !own; p = strchr(p, '.')) {
+                    p += *p == '.';
+                    own = strncmp(p, rc->callee_qn, len) == 0 && (p[len] == '.' || !p[len]);
+                }
+            }
+        }
+        if (!own) {
+            calls->items[keep++] = *rc;
+        }
+    }
+    calls->count = keep;
+}
+
 /* A file the extractor marked lsp_skipped (its parse alone used more than its
  * share of the per-file budget, or the unified walk stopped at its own) takes
  * no cross-file resolve either: the same tree the per-file walk could not
@@ -2111,6 +2137,9 @@ void cbm_pxc_dispatch_file(CBMLanguage lang, CBMFileResult *result, const char *
                            void *rust_shared_ctx) {
     if (!result || result->lsp_skipped) {
         return;
+    }
+    if (lang == CBM_LANG_PYTHON) {
+        pxc_drop_own_http_clients(result, imp_vals, imp_count);
     }
     const int raw_cross_start = result->resolved_calls.count;
     bool used_prebuilt = false;
