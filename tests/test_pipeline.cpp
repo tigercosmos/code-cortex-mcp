@@ -1416,6 +1416,51 @@ TEST(pipeline_edge_props_valid_json) {
     PASS();
 }
 
+/* The sequential pass (small repositories) left the keyword out of a recorded
+ * argument, so fetch(token=t) read as passing t for the first parameter. The
+ * parallel pass always wrote it. */
+TEST(pipeline_sequential_calls_keep_argument_keywords) {
+    if (setup_test_repo() != 0) {
+        FAIL("failed to create temp dir");
+    }
+    char path[512];
+    snprintf(path, sizeof(path), "%s/kwargs.py", g_tmpdir);
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        teardown_test_repo();
+        FAIL("failed to write kwargs.py");
+    }
+    fprintf(f, "def fetch_kw(url, token=None):\n"
+               "    return url\n"
+               "def caller_kw(t):\n"
+               "    return fetch_kw(token=t, url=\"x\")\n");
+    fclose(f);
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/test_kwargs.db", g_tmpdir);
+    cbm_pipeline_t *p = cbm_pipeline_new(g_tmpdir, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    cbm_edge_t *edges = NULL;
+    int edge_count = 0;
+    ASSERT_EQ(cbm_store_find_edges_by_type(s, cbm_pipeline_project_name(p), "CALLS", &edges,
+                                           &edge_count),
+              CBM_STORE_OK);
+    bool found = false;
+    for (int i = 0; i < edge_count; i++) {
+        const char *props = edges[i].properties_json;
+        found = found || (props && strstr(props, "{\"i\":0,\"k\":\"token\",\"e\":\"t\"}") &&
+                          strstr(props, "{\"i\":1,\"k\":\"url\","));
+    }
+    cbm_store_free_edges(edges, edge_count);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    teardown_test_repo();
+    ASSERT_TRUE(found);
+    PASS();
+}
+
 /* ── Regression guard: EVERY stored properties blob is valid JSON ── */
 
 /* A node/edge properties blob that is not valid JSON makes json_extract() fail.
@@ -20968,6 +21013,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_definitions_properties);
     RUN_TEST(pipeline_def_props_valid_json_when_oversized);
     RUN_TEST(pipeline_edge_props_valid_json);
+    RUN_TEST(pipeline_sequential_calls_keep_argument_keywords);
     RUN_TEST(pipeline_all_properties_valid_json);
     /* Complexity propagation pass (Tier B) */
     RUN_TEST(pipeline_complexity_transitive_loop_depth);

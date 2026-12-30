@@ -10076,6 +10076,161 @@ TEST(tool_trace_path_uses_the_shared_test_rule) {
     PASS();
 }
 
+/* Names of one trace list with their hops, "a:1 b:2", sorted. */
+static std::string trace_names(cbm_mcp_server_t *srv, const char *function, const char *direction,
+                               const char *mode, const char *parameter, std::string *note) {
+    char args[512];
+    snprintf(args, sizeof(args),
+             "{\"project\":\"flow\",\"function_name\":\"%s\",\"direction\":\"%s\","
+             "\"mode\":\"%s\",\"parameter_name\":\"%s\"}",
+             function, direction, mode, parameter);
+    char *resp = cbm_mcp_handle_tool(srv, "trace_path", args);
+    char *inner = resp ? extract_text_content(resp) : NULL;
+    free(resp);
+    yyjson_doc *doc = inner ? yyjson_read(inner, strlen(inner), 0) : NULL;
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    bool in = strcmp(direction, "inbound") == 0;
+    std::vector<std::string> names;
+    size_t idx = 0;
+    size_t max = 0;
+    yyjson_val *row = NULL;
+    yyjson_arr_foreach(yyjson_obj_get(root, in ? "callers" : "callees"), idx, max, row) {
+        const char *name = yyjson_get_str(yyjson_obj_get(row, "name"));
+        names.push_back(std::string(name ? name : "?") + ":" +
+                        std::to_string(yyjson_get_int(yyjson_obj_get(row, "hop"))));
+    }
+    std::sort(names.begin(), names.end());
+    std::string out;
+    for (const std::string &name : names) {
+        out += (out.empty() ? "" : " ") + name;
+    }
+    if (note) {
+        const char *key = in ? "callers_parameter_note" : "callees_parameter_note";
+        const char *text = yyjson_get_str(yyjson_obj_get(root, key));
+        const char *ignored = yyjson_get_str(yyjson_obj_get(root, "parameter_note"));
+        *note = text ? text : (ignored ? ignored : "");
+    }
+    yyjson_doc_free(doc);
+    free(inner);
+    return out;
+}
+
+/* Upstream 0f9cc015, 2c064f04, 0f3991bd: trace_path advertised parameter_name,
+ * parsed it and dropped it, so every caller came back whatever was asked. */
+TEST(tool_trace_path_follows_one_parameter) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    cbm_mcp_server_set_project(srv, "flow");
+    cbm_store_upsert_project(st, "flow", "/tmp/flow");
+    const struct {
+        const char *name, *label, *file, *signature;
+    } nodes[] = {
+        {"fetch", "Function", "app.py", "(url, token=None, *, retries: int = 3, **extra)"},
+        {"both", "Function", "app.py", "(u, t)"},
+        {"by_keyword", "Function", "app.py", "(t)"},
+        {"outer", "Function", "app.py", "(v)"},
+        {"literal", "Function", "app.py", "()"},
+        {"calls_literal", "Function", "app.py", "(x)"},
+        {"sink", "Function", "app.py", "(s_token, s_url)"},
+        {"many", "Function", "app.py", "(u, w)"},
+        {"send", "Method", "app.py", "(\\n    self, body, *rest\\n)"},
+        {"m_caller", "Function", "app.py", "(c, b)"},
+        {"goSend", "Function", "a.go", "(ctx context.Context, path, host string, opts ...Opt)"},
+        {"goCaller", "Function", "a.go", "(h string, o Opt)"},
+        {"cWrite", "Function", "a.cpp",
+         "(const std::map<int, char> &rows, char buf[16], int (*n)[2], long len = f(1, 2))"},
+        {"cCaller", "Function", "a.cpp", "(char *data, long size)"},
+    };
+    const int count = (int)(sizeof(nodes) / sizeof(nodes[0]));
+    int64_t ids[count];
+    for (int i = 0; i < count; i++) {
+        std::string qn = std::string("flow.") + nodes[i].name;
+        std::string props = std::string("{\"signature\":\"") + nodes[i].signature + "\"}";
+        cbm_node_t n = {.project = "flow",
+                        .label = nodes[i].label,
+                        .name = nodes[i].name,
+                        .qualified_name = qn.c_str(),
+                        .file_path = nodes[i].file,
+                        .properties_json = props.c_str()};
+        ids[i] = cbm_store_upsert_node(st, &n);
+        ASSERT_GT(ids[i], 0);
+    }
+    const struct {
+        const char *from, *to, *args, *more;
+    } edges[] = {
+        {"both", "fetch", "{'i':0,'e':'u'},{'i':1,'e':'t'}", ""},
+        {"by_keyword", "fetch", "{'i':0,'k':'token','e':'t'}", ""},
+        {"outer", "by_keyword", "{'i':0,'e':'v'}", ""},
+        {"literal", "fetch", "{'i':0,'k':'token','e':'5'},{'i':1,'k':'retries','e':'9'},"
+                             "{'i':2,'k':'undeclared','e':'1'}", ""},
+        {"calls_literal", "literal", "{'i':0,'e':'x'}", ""},
+        {"many", "fetch", "{'i':0,'e':'u'}", ",'call_lines':[3,9]"},
+        {"fetch", "sink", "{'i':0,'e':'token'},{'i':1,'e':'url.lower()'}", ""},
+        {"m_caller", "send", "{'i':0,'e':'c'},{'i':1,'e':'b'},{'i':2,'e':'b'}", ""},
+        {"goCaller", "goSend", "{'i':0,'e':'nil'},{'i':1,'e':'h'},{'i':2,'e':'h'},"
+                               "{'i':3,'e':'o'},{'i':4,'e':'o'}", ""},
+        {"cCaller", "cWrite", "{'i':0,'e':'m'},{'i':1,'e':'data'},{'i':2,'e':'0'},"
+                              "{'i':3,'e':'size'}", ""},
+    };
+    for (const auto &edge : edges) {
+        int64_t from = 0;
+        int64_t to = 0;
+        for (int i = 0; i < count; i++) {
+            from = strcmp(nodes[i].name, edge.from) == 0 ? ids[i] : from;
+            to = strcmp(nodes[i].name, edge.to) == 0 ? ids[i] : to;
+        }
+        std::string props =
+            std::string("{'line':3,'args':[") + edge.args + "]" + edge.more + "}";
+        std::replace(props.begin(), props.end(), '\'', '"');
+        cbm_edge_t e = {.project = "flow",
+                        .source_id = from,
+                        .target_id = to,
+                        .type = "CALLS",
+                        .properties_json = props.c_str()};
+        ASSERT_GT(cbm_store_insert_edge(st, &e), 0);
+    }
+    const struct {
+        const char *function, *direction, *parameter, *want;
+    } cases[] = {
+        /* a keyword argument is matched by name, not by its position */
+        {"fetch", "inbound", "url", "both:1 many:1"},
+        {"fetch", "inbound", "token", "both:1 by_keyword:1 literal:1 outer:2"},
+        {"fetch", "inbound", "retries", "literal:1"},
+        {"fetch", "inbound", "extra", "literal:1"},
+        /* url.lower() is a new value */
+        {"fetch", "outbound", "token", "sink:1"},
+        {"fetch", "outbound", "url", ""},
+        {"both", "outbound", "t", "fetch:1 sink:2"},
+        /* a method's receiver is not an argument; *rest takes all that follow */
+        {"send", "inbound", "body", "m_caller:1"},
+        {"send", "inbound", "rest", "m_caller:1"},
+        {"m_caller", "outbound", "c", "send:1"},
+        {"goSend", "inbound", "host", "goCaller:1"},
+        {"goCaller", "outbound", "o", "goSend:1"},
+        {"cWrite", "inbound", "buf", "cCaller:1"},
+        {"cCaller", "outbound", "size", "cWrite:1"},
+        {"fetch", "inbound", "nosuch", ""},
+    };
+    for (const auto &c : cases) {
+        std::string got =
+            trace_names(srv, c.function, c.direction, "data_flow", c.parameter, NULL);
+        ASSERT_STR_EQ(got.c_str(), c.want);
+    }
+    std::string note;
+    trace_names(srv, "fetch", "inbound", "data_flow", "nosuch", &note);
+    ASSERT_NOT_NULL(strstr(note.c_str(), "No parameter 'nosuch'"));
+    ASSERT_NOT_NULL(strstr(note.c_str(), "url, token=None, retries: int = 3, **extra"));
+    trace_names(srv, "fetch", "inbound", "data_flow", "token", &note);
+    ASSERT_NOT_NULL(strstr(note.c_str(), " 1 more could not be ruled out"));
+    /* outside data_flow mode it has no meaning, and the answer says so */
+    std::string all = trace_names(srv, "fetch", "inbound", "calls", "url", &note);
+    ASSERT_STR_EQ(all.c_str(), "both:1 by_keyword:1 calls_literal:2 literal:1 many:1 outer:2");
+    ASSERT_NOT_NULL(strstr(note.c_str(), "ignored"));
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
 SUITE(mcp) {
     RUN_TEST(autoindex_limit_guards_non_git_root_issue713);
     RUN_TEST(autoindex_limit_admits_under_limit_issue713);
@@ -10365,4 +10520,5 @@ SUITE(mcp) {
     RUN_TEST(tool_trace_path_definition_beats_c_macro_c1);
     RUN_TEST(snippet_c_macro_namespace_c1);
     RUN_TEST(tool_trace_path_uses_the_shared_test_rule);
+    RUN_TEST(tool_trace_path_follows_one_parameter);
 }

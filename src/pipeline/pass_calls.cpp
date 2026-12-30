@@ -385,16 +385,24 @@ static void calls_append_args(char *props, size_t cap, const CBMCall *call) {
         const CBMCallArg *a = &call->args[i];
         char esc_e[CBM_SZ_256];
         cbm_json_escape(esc_e, sizeof(esc_e), a->expr ? a->expr : "");
-        char one[CBM_SZ_512];
+        /* ,"k":"<keyword>" as on the parallel path: without it f(b=1, a=x) reads
+         * as positional and the first parameter seems to receive 1. */
+        char key[CBM_SZ_128 + CBM_SZ_16] = "";
+        if (a->keyword) {
+            char esc_k[CBM_SZ_128];
+            cbm_json_escape(esc_k, sizeof(esc_k), a->keyword);
+            snprintf(key, sizeof(key), "\"k\":\"%s\",", esc_k);
+        }
+        char one[CBM_SZ_1K];
         int n;
         if (a->value) {
             char esc_v[CBM_SZ_256];
             cbm_json_escape(esc_v, sizeof(esc_v), a->value);
-            n = snprintf(one, sizeof(one), "%s{\"i\":%d,\"e\":\"%s\",\"v\":\"%s\"}",
-                         i > 0 ? "," : "", a->index, esc_e, esc_v);
+            n = snprintf(one, sizeof(one), "%s{\"i\":%d,%s\"e\":\"%s\",\"v\":\"%s\"}",
+                         i > 0 ? "," : "", a->index, key, esc_e, esc_v);
         } else {
-            n = snprintf(one, sizeof(one), "%s{\"i\":%d,\"e\":\"%s\"}", i > 0 ? "," : "", a->index,
-                         esc_e);
+            n = snprintf(one, sizeof(one), "%s{\"i\":%d,%s\"e\":\"%s\"}", i > 0 ? "," : "",
+                         a->index, key, esc_e);
         }
         /* snprintf returns the UNtruncated length: a longer item was cut, so
          * copying n bytes would read past `one` — drop the item whole. */

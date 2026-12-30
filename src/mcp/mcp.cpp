@@ -551,8 +551,9 @@ static const tool_def_t TOOLS[] = {
      "with arg expressions. cross_service: follow HTTP_CALLS+ASYNC_CALLS+DATA_FLOWS through "
      "Routes, plus CROSS_* cross-repo edges (CROSS_HTTP_CALLS/ASYNC_CALLS/CHANNEL/GRPC_CALLS/"
      "GRAPHQL_CALLS/TRPC_CALLS) to hop into other services.\"},\"parameter_name\":{\"type\":"
-     "\"string\",\"description\":\"For data_flow mode: "
-     "scope trace to a specific parameter name\"},\"edge_types\":{\"type\":\"array\",\"items\":{"
+     "\"string\",\"description\":\"For data_flow mode: list only callers that pass an argument "
+     "for this parameter and callees it is passed to, followed while it is handed on "
+     "unchanged\"},\"edge_types\":{\"type\":\"array\",\"items\":{"
      "\"type\":\"string\"}},\"risk_labels\":{\"type\":\"boolean\",\"default\":false,"
      "\"description\":\"Add risk classification (CRITICAL/HIGH/MEDIUM/LOW) based on hop distance"
      "\"},\"include_overrides\":{\"type\":\"boolean\",\"default\":false,"
@@ -6775,6 +6776,279 @@ static int clamp_mcp_depth(int depth, const char *tool) {
     return depth;
 }
 
+/* ── trace_path parameter_name (mode=data_flow) ────────────────────
+ * Upstream 0f9cc015, 2c064f04, 0f3991bd: keep only the calls that hand one
+ * parameter on. The traversal is walked again as (function, parameter) pairs
+ * over the arguments its edges recorded: inbound from the arguments callers
+ * pass for the parameter, outbound to the callees it is passed to, and further
+ * while the argument is itself, unchanged, a parameter of the next function.
+ *
+ * Where a parameter stands is read from the node's signature, which every
+ * language records (param_names does not cover methods). */
+struct trace_sig_param_t {
+    std::string text; /* as declared */
+    std::string name;
+    bool variadic = false;
+    bool keyword_only = false;
+};
+
+static bool trace_ident_char(char c) {
+    return isalnum((unsigned char)c) || c == '_' || (unsigned char)c >= 0x80;
+}
+
+/* One declaration of a parameter list. With a `:` the name is the word before
+ * it (Python, TypeScript, Rust, Kotlin); else it is the first word in Go and
+ * the last one, before any `[`, elsewhere (C family, Java, C#, PHP). */
+static trace_sig_param_t trace_parse_param(const std::string &text, bool name_first) {
+    trace_sig_param_t p;
+    p.text = text;
+    p.keyword_only = text.compare(0, 2, "**") == 0; /* takes keywords nobody declared */
+    p.variadic = !p.keyword_only && (text.find("...") != std::string::npos || text[0] == '*');
+    std::string decl = text.substr(0, text.find('='));
+    size_t colon = decl.find(':');
+    while (colon != std::string::npos && decl[colon + 1] == ':') {
+        colon = decl.find(':', colon + 2); /* std::string */
+    }
+    decl = decl.substr(0, colon != std::string::npos ? colon : decl.find('[', 1));
+    for (size_t i = 0; i < decl.size();) {
+        size_t from = i;
+        while (i < decl.size() && trace_ident_char(decl[i])) {
+            i++;
+        }
+        if (i > from) {
+            p.name = decl.substr(from, i - from);
+            if (name_first) {
+                break;
+            }
+        } else {
+            i++;
+        }
+    }
+    return p;
+}
+
+/* The parameters a call site can pass, in order: a method's explicit self/cls
+ * is dropped, because call arguments do not count it. */
+static std::vector<trace_sig_param_t> trace_signature_params(const cbm_node_t *node) {
+    std::vector<trace_sig_param_t> params;
+    yyjson_doc *doc = node && node->properties_json
+                          ? yyjson_read(node->properties_json, strlen(node->properties_json), 0)
+                          : nullptr;
+    const char *sig = yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(doc), "signature"));
+    const char *p = sig ? strchr(sig, '(') : nullptr;
+    const char *ext = node && node->file_path ? strrchr(node->file_path, '.') : nullptr;
+    bool go = ext && strcmp(ext, ".go") == 0;
+    bool quotes = !ext || strcmp(ext, ".rs") != 0; /* Rust's `'a` is a lifetime */
+    int depth = 0;
+    char quote = 0;
+    bool keyword_only = false;
+    std::string text;
+    for (; p && *p; p++) {
+        char c = *p;
+        if (quote) {
+            quote = c == quote && p[-1] != '\\' ? 0 : quote;
+        } else if (quotes && (c == '"' || c == '\'')) {
+            quote = c;
+        } else if (strchr("([{<", c)) {
+            if (depth++ == 0) {
+                continue;
+            }
+        } else if (strchr(")]}", c) || (c == '>' && p[-1] != '-' && p[-1] != '=')) {
+            depth--;
+        }
+        if (depth > 0 && (quote || c != ',' || depth > 1)) {
+            if (!text.empty() || !isspace((unsigned char)c)) {
+                text += c;
+            }
+            continue;
+        }
+        text.erase(text.find_last_not_of(" \t\r\n") + 1);
+        if (!text.empty() && text != "/") { /* Python's positional-only mark */
+            trace_sig_param_t param = trace_parse_param(text, go);
+            param.keyword_only = param.keyword_only || keyword_only;
+            keyword_only = keyword_only || text[0] == '*';
+            bool receiver = params.empty() && node->label && strcmp(node->label, "Method") == 0 &&
+                            (param.name == "self" || param.name == "cls");
+            if (!receiver && text != "*") {
+                params.push_back(std::move(param));
+            }
+        }
+        text.clear();
+        if (depth <= 0) {
+            break;
+        }
+    }
+    yyjson_doc_free(doc);
+    return params;
+}
+
+/* An argument that passes a variable on unchanged names it: `x`, `&x`, `*x`,
+ * `$x`, `xs...`. Anything else (`x.y`, `f(x)`) is a new value. */
+static std::string trace_plain_argument(const char *expr) {
+    std::string e = expr ? expr : "";
+    size_t from = e.find_first_not_of("&*$. ");
+    size_t to = e.find_last_not_of(". ");
+    return from == std::string::npos || to < from ? std::string() : e.substr(from, to - from + 1);
+}
+
+/* Position of the parameter named `name`, or -1. */
+static int trace_param_index(const std::vector<trace_sig_param_t> &params,
+                             const std::string &name) {
+    for (size_t i = 0; i < params.size() && !name.empty(); i++) {
+        if (params[i].name == name) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+/* Position of the parameter that receives this recorded argument, or -1. */
+static int trace_argument_target(const std::vector<trace_sig_param_t> &params, yyjson_val *arg) {
+    const char *keyword = yyjson_get_str(yyjson_obj_get(arg, "k"));
+    if (keyword && keyword[0]) {
+        int at = trace_param_index(params, keyword);
+        for (size_t i = 0; i < params.size() && at < 0; i++) {
+            at = params[i].text.compare(0, 2, "**") == 0 ? (int)i : -1;
+        }
+        return at;
+    }
+    int64_t at = yyjson_get_sint(yyjson_obj_get(arg, "i"));
+    for (size_t i = 0; i < params.size() && !params[i].keyword_only; i++) {
+        if ((int64_t)i == at || (params[i].variadic && (int64_t)i <= at)) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+/* Reduce `tr` to the calls that pass parameter `name` of the traced function
+ * (`roots`) on, and describe the reduction under parameter_note. */
+static void trace_filter_parameter(cbm_traverse_result_t *tr, const cbm_node_t *roots,
+                                   int root_count, bool inbound, const std::string &name,
+                                   yyjson_mut_doc *doc, yyjson_mut_val *root_obj) {
+    struct pair_t {
+        int64_t node;
+        int param;
+        int hop;
+    };
+    std::unordered_map<int64_t, std::vector<trace_sig_param_t>> params;
+    std::vector<pair_t> pairs; /* visited in hop order; also the work list */
+    std::string signature;
+    for (int r = 0; r < root_count; r++) {
+        params[roots[r].id] = trace_signature_params(&roots[r]);
+        int at = trace_param_index(params[roots[r].id], name);
+        if (at >= 0) {
+            pairs.push_back({roots[r].id, at, 0});
+        }
+        for (const trace_sig_param_t &p : params[roots[r].id]) {
+            signature += (signature.empty() ? "" : ", ") + p.text;
+        }
+    }
+    for (int i = 0; i < tr->visited_count; i++) {
+        if (params.find(tr->visited[i].node.id) == params.end()) {
+            params[tr->visited[i].node.id] = trace_signature_params(&tr->visited[i].node);
+        }
+    }
+    bool declared = !pairs.empty();
+    std::vector<bool> keep((size_t)tr->edge_count, false);
+    std::vector<bool> unchecked((size_t)tr->edge_count, false);
+    std::unordered_map<int64_t, int> hops; /* functions reached, with their hop */
+    for (size_t w = 0; w < pairs.size(); w++) {
+        const pair_t at = pairs[w]; /* a copy: pairs grows below */
+        for (int e = 0; e < tr->edge_count; e++) {
+            const cbm_edge_info_t *edge = &tr->edges[e];
+            if ((inbound ? edge->target_id : edge->source_id) != at.node) {
+                continue;
+            }
+            const char *props = edge->properties_json ? edge->properties_json : "";
+            yyjson_doc *edoc = yyjson_read(props, strlen(props), 0);
+            yyjson_val *args = yyjson_obj_get(yyjson_doc_get_root(edoc), "args");
+            int64_t other = inbound ? edge->source_id : edge->target_id;
+            bool matched = false;
+            size_t idx = 0;
+            size_t max = 0;
+            yyjson_val *arg = nullptr;
+            yyjson_arr_foreach(args, idx, max, arg) {
+                std::string expr = trace_plain_argument(yyjson_get_str(yyjson_obj_get(arg, "e")));
+                const auto &callee = params[edge->target_id];
+                const auto &caller = params[edge->source_id];
+                int receives = trace_argument_target(callee, arg);
+                int passes = trace_param_index(caller, expr);
+                if ((inbound ? receives : passes) != at.param) {
+                    continue;
+                }
+                matched = true;
+                int next = inbound ? passes : receives;
+                bool seen = next < 0;
+                for (size_t k = 0; k < pairs.size() && !seen; k++) {
+                    seen = pairs[k].node == other && pairs[k].param == next;
+                }
+                if (!seen) {
+                    pairs.push_back({other, next, at.hop + 1});
+                }
+            }
+            if (matched) {
+                keep[(size_t)e] = true;
+                hops.emplace(other, at.hop + 1);
+            }
+            /* An edge records one call site and at most CBM_MAX_CALL_ARGS of its
+             * arguments; a dispatch edge has no call site at all. (A call with
+             * only *args or **kwargs is recorded like one without arguments.) */
+            unchecked[(size_t)e] = yyjson_arr_size(args) >= CBM_MAX_CALL_ARGS ||
+                                   edge_props_line(props) == 0 ||
+                                   strstr(props, "\"call_lines\"") != nullptr;
+            yyjson_doc_free(edoc);
+        }
+    }
+
+    /* Move what stays into a result of its own; the rest goes with the old one. */
+    cbm_traverse_result_t kept = {};
+    kept.visited = (cbm_node_hop_t *)calloc((size_t)tr->visited_count + 1, sizeof(*kept.visited));
+    kept.edges = (cbm_edge_info_t *)calloc((size_t)tr->edge_count + 1, sizeof(*kept.edges));
+    kept.truncated = tr->truncated;
+    std::swap(kept.root, tr->root);
+    int skipped = 0;
+    for (int e = 0; e < tr->edge_count && kept.edges; e++) {
+        if (keep[(size_t)e]) {
+            std::swap(kept.edges[kept.edge_count++], tr->edges[e]);
+        } else {
+            skipped += unchecked[(size_t)e] ? 1 : 0;
+        }
+    }
+    for (int i = 0; i < tr->visited_count && kept.visited; i++) {
+        auto hop = hops.find(tr->visited[i].node.id);
+        if (hop != hops.end()) {
+            tr->visited[i].hop = hop->second;
+            std::swap(kept.visited[kept.visited_count++], tr->visited[i]);
+        }
+    }
+    cbm_store_traverse_free(tr);
+    *tr = kept;
+    std::sort(tr->visited, tr->visited + tr->visited_count,
+              [](const cbm_node_hop_t &a, const cbm_node_hop_t &b) {
+                  return a.hop != b.hop ? a.hop < b.hop : a.node.id < b.node.id;
+              });
+
+    std::string note;
+    if (!declared) {
+        signature.resize(std::min(signature.size(), (size_t)CBM_SZ_256));
+        cbm_utf8_trim_partial(signature.data());
+        note = "No parameter '" + name + "' in the traced signature (" + signature.c_str() +
+               "), so no call can pass it.";
+    } else {
+        note = inbound ? "Only calls that pass an argument for '" + name + "' are listed"
+                       : "Only calls that pass '" + name + "' on unchanged are listed";
+        note += ", followed while that argument is itself a parameter.";
+        if (skipped > 0) {
+            note += " " + std::to_string(skipped) +
+                    " more could not be ruled out: the index keeps the arguments of one call "
+                    "site per caller and callee.";
+        }
+    }
+    yyjson_mut_obj_add_strcpy(
+        doc, root_obj, inbound ? "callers_parameter_note" : "callees_parameter_note", note.c_str());
+}
+
 static void trace_add_source(cbm_mcp_server_t *srv, const char *project, yyjson_mut_doc *doc,
                              yyjson_mut_val *root, const char *args);
 
@@ -6937,6 +7211,13 @@ static char *handle_trace_call_path_impl(cbm_mcp_server_t *srv, const char *args
     cbm_traverse_result_t tr_in = {0};
 
     bool data_flow = mode && strcmp(mode, "data_flow") == 0;
+    bool by_parameter = param_name && param_name[0] && data_flow && !entry;
+    std::string parameter = by_parameter ? trace_plain_argument(param_name) : std::string();
+    if (param_name && param_name[0] && !by_parameter) {
+        yyjson_mut_obj_add_str(doc, root, "parameter_note",
+                               "parameter_name was ignored: it needs mode=data_flow and no "
+                               "from_function.");
+    }
     bool traversal_error = false;
     /* include_overrides: possible callees of the emitted outbound CALLS rows. */
     trace_possibles_t possibles = {};
@@ -6950,6 +7231,9 @@ static char *handle_trace_call_path_impl(cbm_mcp_server_t *srv, const char *args
             yyjson_mut_obj_add_strcpy(doc, root, "error", cbm_store_error(store));
             traversal_error = true;
         } else {
+            if (by_parameter) {
+                trace_filter_parameter(&tr_out, nodes, node_count, false, parameter, doc, root);
+            }
             yyjson_mut_obj_add_val(doc, root, "callees",
                                    bfs_to_json_array(doc, &tr_out, risk_labels, include_tests,
                                                      min_confidence, data_flow));
@@ -6992,6 +7276,10 @@ static char *handle_trace_call_path_impl(cbm_mcp_server_t *srv, const char *args
                                     &tr_in) != CBM_STORE_OK) {
                 yyjson_mut_obj_add_strcpy(doc, root, "error", cbm_store_error(store));
             } else {
+                if (by_parameter) {
+                    trace_filter_parameter(&tr_in, in_seeds, in_seed_count, true, parameter, doc,
+                                           root);
+                }
                 yyjson_mut_obj_add_val(doc, root, "callers",
                                        bfs_to_json_array(doc, &tr_in, risk_labels, include_tests,
                                                          min_confidence, data_flow));
