@@ -1051,6 +1051,9 @@ bool cbm_suppress_external_import_shadow(const char *callee_name, const char *st
         if (specifier_is_relative(imp->module_path) ||
             specifier_names_indexed_package(indexed_packages, imp->module_path) ||
             specifier_names_declared_package(declared_packages, imp->module_path)) {
+            if (imp->local_name_synthesized) {
+                continue; /* `import './x'` binds no name, so `x` can still be external */
+            }
             return false; /* an in-tree binding for this name — never suppress */
         }
         external_binding = true;

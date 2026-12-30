@@ -149,7 +149,8 @@ static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path,
             if (!target) {
                 continue;
             }
-            keys[count] = strdup(imp->local_name);
+            keys[count] =
+                strdup(imp->local_name_synthesized ? CBM_IMPORT_KEY_STAND_IN : imp->local_name);
             vals[count] = target->qualified_name; /* borrowed from gbuf */
             count++;
         }
@@ -195,8 +196,12 @@ static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path,
         if (!target) {
             continue;
         }
-        char *key = extract_local_name_from_json(e->properties_json);
-        if (key && !cbm_imports_local_binds_runtime_name(result ? &result->imports : NULL, key)) {
+        bool stand_in =
+            e->properties_json && strstr(e->properties_json, CBM_IMPORT_PROP_STAND_IN) != NULL;
+        char *key = stand_in ? strdup(CBM_IMPORT_KEY_STAND_IN)
+                             : extract_local_name_from_json(e->properties_json);
+        if (key && !stand_in &&
+            !cbm_imports_local_binds_runtime_name(result ? &result->imports : NULL, key)) {
             free(key); /* annotation-only import (#1277): no CALLS binding */
             key = NULL;
         }

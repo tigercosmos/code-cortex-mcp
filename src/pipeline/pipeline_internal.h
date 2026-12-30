@@ -239,6 +239,18 @@ void cbm_pipeline_clear_nsmap(void);
 char *cbm_pipeline_resolve_module(const cbm_pipeline_ctx_t *ctx, const char *source_rel,
                                   const char *module_path);
 
+/* In the properties of an IMPORTS edge: the import binds no name
+ * (`import './x'`, a re-export, `require('x').y`), so its local_name is only the
+ * path's last segment (CBMImport.local_name_synthesized). An import of that very
+ * name with the same target shares the edge and wins: the graph buffer keeps the
+ * greater text (edge_props_should_replace). */
+#define CBM_IMPORT_PROP_STAND_IN "\"binds\":false"
+
+/* The key such an import has in an import map. It matches no callee, while the
+ * module it names stays in the map as one the file reaches: a call by a
+ * destructured name (`const { f } = require('./x')`) is resolved with that. */
+#define CBM_IMPORT_KEY_STAND_IN ""
+
 /* Resolve an import to its in-graph target node, or NULL if unresolvable.
  *
  * Resolution order (first hit wins):

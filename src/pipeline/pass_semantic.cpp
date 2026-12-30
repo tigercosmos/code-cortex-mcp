@@ -101,7 +101,8 @@ static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path,
             if (!target) {
                 continue;
             }
-            keys[count] = strdup(imp->local_name);
+            keys[count] =
+                strdup(imp->local_name_synthesized ? CBM_IMPORT_KEY_STAND_IN : imp->local_name);
             vals[count] = target->qualified_name;
             count++;
         }
@@ -144,7 +145,9 @@ static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path,
             start += strlen("\"local_name\":\"");
             const char *end = strchr(start, '"');
             if (end && end > start) {
-                keys[count] = cbm_strndup(start, end - start);
+                keys[count] = strstr(e->properties_json, CBM_IMPORT_PROP_STAND_IN)
+                                  ? strdup(CBM_IMPORT_KEY_STAND_IN)
+                                  : cbm_strndup(start, end - start);
                 vals[count] = target->qualified_name;
                 count++;
             }

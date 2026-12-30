@@ -626,8 +626,10 @@ static int build_import_map(const cbm_gbuf_t *gbuf, const char *project_name, co
             start += strlen("\"local_name\":\"");
             const char *end = strchr(start, '"');
             if (end && end > start) {
-                char *key = cbm_strndup(start, end - start);
-                if (key && !include_type_only &&
+                bool stand_in = strstr(e->properties_json, CBM_IMPORT_PROP_STAND_IN) != NULL;
+                char *key =
+                    stand_in ? strdup(CBM_IMPORT_KEY_STAND_IN) : cbm_strndup(start, end - start);
+                if (key && !stand_in && !include_type_only &&
                     !cbm_imports_local_binds_runtime_name(result ? &result->imports : NULL, key)) {
                     free(key); /* annotation-only import (#1277): no CALLS binding */
                     key = NULL;
@@ -1470,7 +1472,8 @@ static int create_imports_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *re
             char esc_ln[CBM_SZ_128];
             cbm_json_escape(esc_ln, sizeof(esc_ln), imp->local_name ? imp->local_name : "");
             char imp_props[CBM_SZ_256];
-            int in = snprintf(imp_props, sizeof(imp_props), "{\"local_name\":\"%s\"}", esc_ln);
+            int in = snprintf(imp_props, sizeof(imp_props), "{\"local_name\":\"%s\"%s}", esc_ln,
+                              imp->local_name_synthesized ? "," CBM_IMPORT_PROP_STAND_IN : "");
             cbm_gbuf_insert_edge(ctx->gbuf, source_node->id, target->id, "IMPORTS",
                                  cbm_json_props_checked(imp_props, in, sizeof(imp_props)));
             count++;

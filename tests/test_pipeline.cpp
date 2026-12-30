@@ -19381,6 +19381,65 @@ TEST(pipeline_graph_does_not_follow_listing_order_parallel) {
     PASS();
 }
 
+/* `import './grab'` binds no name: its local_name is the path's last segment. The
+ * call `grab(...)` beside it is axios's, not the `grab` that ./grab exports. A
+ * real import of the same name from the same module keeps its call. */
+static const char *unbound_import_case(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_unbound_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmp)) {
+        return "mkdtemp";
+    }
+    char root[512];
+    char db[512];
+    snprintf(root, sizeof(root), "%s/repo", tmp);
+    snprintf(db, sizeof(db), "%s/graph.db", tmp);
+    write_temp_file(root, "src/grab.js", "export function grab(url) { return url; }\n");
+    write_temp_file(root, "src/beside.js",
+                    "import './grab';\n"
+                    "import { get as grab } from 'axios';\n"
+                    "export function viaBeside() { return grab('/api/beside'); }\n");
+    write_temp_file(root, "src/named.js",
+                    "import './grab';\n"
+                    "import { grab } from './grab';\n"
+                    "export function viaNamed() { return grab('/api/named'); }\n");
+    for (int i = 0; parallel && i < 60; i++) {
+        char name[64];
+        snprintf(name, sizeof(name), "src/filler%d.js", i);
+        write_temp_file(root, name, "export const filler = 1;\n");
+    }
+    int rc = inc_root_index_from(root, db, root);
+    char got[512] = "";
+    sqlite3 *raw = NULL;
+    if (rc == 0 && sqlite3_open_v2(db, &raw, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK) {
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_prepare_v2(raw,
+                               "SELECT coalesce(group_concat(l, ' '), '') FROM (SELECT "
+                               "s.name || '>' || t.file_path AS l FROM edges e JOIN nodes s ON "
+                               "s.id = e.source_id JOIN nodes t ON t.id = e.target_id WHERE "
+                               "e.type = 'CALLS' AND s.name IN ('viaBeside', 'viaNamed') "
+                               "ORDER BY 1)",
+                               -1, &st, NULL) == SQLITE_OK &&
+            sqlite3_step(st) == SQLITE_ROW) {
+            snprintf(got, sizeof(got), "%s", (const char *)sqlite3_column_text(st, 0));
+        }
+        sqlite3_finalize(st);
+    }
+    sqlite3_close(raw);
+    th_rmtree(tmp);
+    if (strcmp(got, "viaNamed>src/grab.js") != 0) {
+        printf("\n    CALLS (parallel=%d): %s\n", parallel, got);
+        return "calls";
+    }
+    return NULL;
+}
+
+TEST(pipeline_import_that_binds_no_name_takes_no_call) {
+    ASSERT_NULL(unbound_import_case(false));
+    ASSERT_NULL(unbound_import_case(true));
+    PASS();
+}
+
 /* CALLS edges from the function named `from` to the Function named `to`. */
 static int inc_root_calls(const char *db, const char *from, const char *to) {
     char sql[512];
@@ -20828,6 +20887,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_structure_edges);
     RUN_TEST(pipeline_graph_does_not_follow_listing_order);
     RUN_TEST(pipeline_graph_does_not_follow_listing_order_parallel);
+    RUN_TEST(pipeline_import_that_binds_no_name_takes_no_call);
     RUN_TEST(pipeline_every_folder_has_its_parent);
     RUN_TEST(pipeline_branch_root_structure);
     RUN_TEST(pipeline_project_name_derived);
