@@ -6809,7 +6809,7 @@ static trace_sig_param_t trace_parse_param(const std::string &text, bool name_fi
     while (colon != std::string::npos && decl[colon + 1] == ':') {
         colon = decl.find(':', colon + 2); /* std::string */
     }
-    decl = decl.substr(0, colon != std::string::npos ? colon : decl.find('[', 1));
+    decl.resize(std::min(colon != std::string::npos ? colon : decl.find('[', 1), decl.size()));
     for (size_t i = 0; i < decl.size();) {
         size_t from = i;
         while (i < decl.size() && trace_ident_char(decl[i])) {
@@ -6945,8 +6945,9 @@ static void trace_filter_parameter(cbm_traverse_result_t *tr, const cbm_node_t *
         }
     }
     for (int i = 0; i < tr->visited_count; i++) {
-        if (params.find(tr->visited[i].node.id) == params.end()) {
-            params[tr->visited[i].node.id] = trace_signature_params(&tr->visited[i].node);
+        auto [entry, added] = params.try_emplace(tr->visited[i].node.id);
+        if (added) {
+            entry->second = trace_signature_params(&tr->visited[i].node);
         }
     }
     bool declared = !pairs.empty();

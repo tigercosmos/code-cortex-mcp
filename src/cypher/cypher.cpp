@@ -6516,7 +6516,9 @@ static char *check_return_order(const cbm_query_t *q, const char *const *scope, 
         pattern_vars_t pv;
         collect_pattern_vars(q, false, &pv);
         const char *vars[CYP_MAX_VARS + CYP_MAX_EDGE_VARS];
-        build_star_columns(&columns, vars, pattern_vars_distinct_names(&pv, vars));
+        int var_n = pattern_vars_distinct_names(&pv, vars);
+        // cppcheck-suppress uninitvar ; the line above fills vars[0, var_n)
+        build_star_columns(&columns, vars, var_n);
     } /* RETURN * after a WITH: its names are the scope */
     char *err = NULL;
     for (int k = 0; !err && k < q->ret->order_key_count; k++) {

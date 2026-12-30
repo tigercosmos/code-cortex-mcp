@@ -6,6 +6,7 @@
 #include "foundation/constants.h"
 #include "foundation/compat.h" // CBM_TLS
 #include "foundation/log.h"    // cbm_log_error -- walker stack allocation failure
+#include <algorithm>           // std::find_if
 #include <limits.h>            // INT_MAX
 #include <stdint.h>            // SIZE_MAX
 #include <stdio.h>             // snprintf
@@ -727,10 +728,11 @@ uint32_t cbm_class_body_end(CBMExtractCtx *ctx, TSNode body, CBMLanguage lang, c
     if (!ctx) {
         return class_body_end_scan(body, source);
     }
-    for (const auto &known : ctx->class_ends) {
-        if (known.end == end && known.start == start) {
-            return known.close;
-        }
+    const auto *known =
+        std::find_if(std::begin(ctx->class_ends), std::end(ctx->class_ends),
+                     [start, end](const auto &e) { return e.end == end && e.start == start; });
+    if (known != std::end(ctx->class_ends)) {
+        return known->close;
     }
     const uint32_t close = class_body_end_scan(body, source);
     ctx->class_ends[ctx->class_ends_next] = {start, end, close};

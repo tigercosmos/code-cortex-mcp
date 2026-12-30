@@ -8888,12 +8888,8 @@ static bool vs_is_stopword(const char *word) {
         "it",   "its", "as",     "at",   "how", "what",  "which", "when",  "where", "whether",
         "only", "can", "cannot", "does", "do",  "using", "use",   "given", "like",
     };
-    for (const char *w : words) {
-        if (strcmp(word, w) == 0) {
-            return true;
-        }
-    }
-    return false;
+    return std::any_of(std::begin(words), std::end(words),
+                       [word](const char *w) { return strcmp(word, w) == 0; });
 }
 
 /* The distinct index words of a query and what token_vectors holds for them. */
@@ -9390,10 +9386,10 @@ static int vs_materialize(cbm_store_t *s, const vs_cands_t *cands, int limit, bo
 static bool vs_asks_for_tests(const vs_words_t *w) {
     static const char *const words[] = {"test", "tests", "testing", "unittest", "spec", "specs"};
     for (int i = 0; i < w->count; i++) {
-        for (const char *word : words) {
-            if (strcmp(w->text[i], word) == 0) {
-                return true;
-            }
+        const char *text = w->text[i];
+        if (std::any_of(std::begin(words), std::end(words),
+                        [text](const char *word) { return strcmp(text, word) == 0; })) {
+            return true;
         }
     }
     return false;
