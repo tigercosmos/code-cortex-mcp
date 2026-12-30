@@ -217,9 +217,9 @@ TSNode cbm_find_child_by_kind(TSNode parent, const char *kind);
 TSNode cbm_elixir_call_args(TSNode node);
 
 // Find every child node matching `kind` (unlike cbm_find_child_by_kind,
-// which stops at the first match). Writes up to `max` nodes into `out`;
-// returns how many were found. Repeated sibling nodes of the same kind are
-// common in some grammars (e.g. C# stacks each `[Attr]` as its own
+// which stops at the first match). Writes up to `max` nodes into `out` (NULL:
+// only count them); returns how many were found. Repeated sibling nodes of the
+// same kind are common in some grammars (e.g. C# stacks each `[Attr]` as its own
 // attribute_list child) — upstream #1692.
 int cbm_find_children_by_kind(TSNode parent, const char *kind, TSNode *out, int max);
 

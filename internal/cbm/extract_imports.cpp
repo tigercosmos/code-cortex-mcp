@@ -1714,39 +1714,19 @@ typedef struct {
     TSNode content;
 } CBMEmbeddedBlock;
 
-static void embedded_collect_content_nodes(TSNode root, const CBMEmbeddedLangSpec *spec,
-                                           CBMEmbeddedBlock *out, int *out_count, int max_out) {
-    /* Iterative DFS so deeply-nested script blocks are still found.  Cap the
-     * stack to a sane bound (host grammars do not have million-deep markup
-     * trees) — no need to introduce TSNodeStack here. */
-    enum { EMBED_STACK_CAP = 1024 };
-    TSNode stack[EMBED_STACK_CAP];
-    int top = 0;
-    stack[top++] = root;
-    while (top > 0 && *out_count < max_out) {
-        TSNode node = stack[--top];
-        const char *kind = ts_node_type(node);
-        if (strcmp(kind, spec->script_node_type) == 0) {
-            uint32_t cc = ts_node_child_count(node);
-            for (uint32_t k = 0; k < cc; k++) {
-                TSNode c = ts_node_child(node, k);
-                if (strcmp(ts_node_type(c), spec->content_node_type) == 0) {
-                    out[*out_count] = (CBMEmbeddedBlock){.script = node, .content = c};
-                    (*out_count)++;
-                    if (*out_count >= max_out) {
-                        return;
-                    }
-                    break; /* one content node per script element */
-                }
-            }
-            /* Do not descend into <script>'s children — content already taken. */
-            continue;
-        }
-        uint32_t count = ts_node_child_count(node);
-        for (int i = (int)count - 1; i >= 0 && top < EMBED_STACK_CAP; i--) {
-            stack[top++] = ts_node_child(node, (uint32_t)i);
+/* Move to the next node in document order, or past the current subtree when
+ * `descend` is false. False at the end of the walk. Pre-order over a cursor
+ * needs no pending-node stack, so no page is too wide for it (#2388). */
+static bool cursor_next_preorder(TSTreeCursor *cursor, bool descend) {
+    if (descend && ts_tree_cursor_goto_first_child(cursor)) {
+        return true;
+    }
+    while (!ts_tree_cursor_goto_next_sibling(cursor)) {
+        if (!ts_tree_cursor_goto_parent(cursor)) {
+            return false;
         }
     }
+    return true;
 }
 
 static bool ascii_trimmed_equals(const char *value, const char *expected) {
@@ -1829,27 +1809,16 @@ static bool apply_script_attribute(CBMExtractCtx *ctx, TSNode attribute, CBMLang
  * grammar to parse with; an attribute-free block (Astro's frontmatter fence)
  * keeps the row's language rather than falling through to JavaScript. */
 static bool script_embedded_language(CBMExtractCtx *ctx, TSNode script, CBMLanguage *language) {
-    enum { SCRIPT_ATTR_STACK_CAP = 128 };
-    TSNode stack[SCRIPT_ATTR_STACK_CAP];
-    int top = 0;
-    stack[top++] = script;
-    while (top > 0) {
-        TSNode node = stack[--top];
-        if (strcmp(ts_node_type(node), "attribute") == 0) {
-            if (!apply_script_attribute(ctx, node, language)) {
-                return false;
-            }
-            continue;
-        }
-        uint32_t count = ts_node_named_child_count(node);
-        if ((int)count > SCRIPT_ATTR_STACK_CAP - top) {
-            return false;
-        }
-        for (int i = (int)count - 1; i >= 0; i--) {
-            stack[top++] = ts_node_named_child(node, (uint32_t)i);
-        }
-    }
-    return true;
+    TSTreeCursor cursor = ts_tree_cursor_new(script);
+    bool parse = true;
+    bool descend = true;
+    do {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        descend = !(ts_node_is_named(node) && strcmp(ts_node_type(node), "attribute") == 0);
+        parse = descend || apply_script_attribute(ctx, node, language);
+    } while (parse && cursor_next_preorder(&cursor, descend));
+    ts_tree_cursor_delete(&cursor);
+    return parse;
 }
 
 static void parse_one_embedded_block(CBMExtractCtx *ctx, const CBMEmbeddedBlock *block,
@@ -1913,21 +1882,26 @@ static void parse_embedded_imports(CBMExtractCtx *ctx) {
         return;
     }
     for (const CBMEmbeddedLangSpec *e = spec->embedded_imports; e->script_node_type != NULL; e++) {
-        enum { MAX_EMBEDDED_BLOCKS = 16 };
-        CBMEmbeddedBlock hits[MAX_EMBEDDED_BLOCKS];
-        int hit_count = 0;
-        embedded_collect_content_nodes(ctx->root, e, hits, &hit_count, MAX_EMBEDDED_BLOCKS);
-        for (int i = 0; i < hit_count; i++) {
-            CBMLanguage embedded_language = e->embedded_language;
+        TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+        bool descend = true;
+        do {
+            CBMEmbeddedBlock block = {.script = ts_tree_cursor_current_node(&cursor)};
+            /* A script element is not descended into: its content is taken here. */
+            descend = strcmp(ts_node_type(block.script), e->script_node_type) != 0;
+            if (descend || cbm_find_children_by_kind(block.script, e->content_node_type,
+                                                     &block.content, 1) == 0) {
+                continue;
+            }
             /* Every markup host (Vue since #1410; Svelte, HTML and Astro since
              * #1807) extracts structure -- definitions and calls -- from its
              * inline programs, gated by the <script> tag's attributes. Only
              * markup hosts declare embedded specs in this tree. */
-            if (!script_embedded_language(ctx, hits[i].script, &embedded_language)) {
-                continue;
+            CBMLanguage embedded_language = e->embedded_language;
+            if (script_embedded_language(ctx, block.script, &embedded_language)) {
+                parse_one_embedded_block(ctx, &block, embedded_language);
             }
-            parse_one_embedded_block(ctx, &hits[i], embedded_language);
-        }
+        } while (cursor_next_preorder(&cursor, descend));
+        ts_tree_cursor_delete(&cursor);
     }
 }
 
