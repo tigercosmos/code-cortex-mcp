@@ -627,6 +627,9 @@ static const char* c_build_qn(CLSPContext* ctx, const char* text) {
 
 // --- Name lookup (C++ multi-scope resolution) ---
 
+static const CBMRegisteredFunc* c_lookup_scope_member(CLSPContext* ctx, const char* class_qn,
+                                                      const char* member_name);
+
 // Look up a name following C++ name resolution order:
 // 1. Current scope chain
 // 2. Using declarations
@@ -647,10 +650,10 @@ static const char* c_resolve_name(CLSPContext* ctx, const char* name) {
             return ctx->using_decl_qns[i];
     }
 
-    // 3. Enclosing class (implicit this)
+    // 3. Enclosing class (implicit this) and its bases: class scope hides every
+    //    namespace, so an inherited method comes before a free function.
     if (ctx->enclosing_class_qn) {
-        const CBMRegisteredFunc* f = cbm_registry_lookup_method(ctx->registry,
-            ctx->enclosing_class_qn, name);
+        const CBMRegisteredFunc* f = c_lookup_scope_member(ctx, ctx->enclosing_class_qn, name);
         if (f) return f->qualified_name;
     }
 
@@ -4303,8 +4306,8 @@ static void c_resolve_calls_in_node_inner(CLSPContext* ctx, TSNode node) {
                         // Check if this is implicit 'this' call
                         const char* strategy = "lsp_direct";
                         if (ctx->enclosing_class_qn) {
-                            const CBMRegisteredFunc* m = cbm_registry_lookup_method(ctx->registry,
-                                ctx->enclosing_class_qn, name);
+                            const CBMRegisteredFunc* m =
+                                c_lookup_scope_member(ctx, ctx->enclosing_class_qn, name);
                             if (m && strcmp(fqn, m->qualified_name) == 0) {
                                 strategy = "lsp_implicit_this";
                             }

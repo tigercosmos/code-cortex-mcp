@@ -19620,6 +19620,91 @@ TEST(pipeline_cpp_member_template_call_never_binds_by_name) {
     PASS();
 }
 
+/* A base class in another file, written with its namespace. The base walk tried
+ * the text "detail::Buffer" as a type name, found none, and the call fell to a
+ * name guess. The base is the one type of that name the derived class's file
+ * reaches through its includes. Two such types, or none, give no answer.
+ * Sequential and parallel resolver. */
+static void write_cpp_base_in_other_file_fixture(const char *tmp) {
+    write_temp_file(tmp, "base/det.h",
+                    "#pragma once\n"
+                    "namespace detail { class Buffer {\n"
+                    " public: void push(int x) {} void only() {} }; }\n");
+    write_temp_file(tmp, "base/mid.h", "#pragma once\n#include \"det.h\"\n");
+    write_temp_file(tmp, "near/oth.h",
+                    "class Oth { public: void push(int x) {} void only() {}\n"
+                    " void lost() {} void both() {} };\n");
+    write_temp_file(tmp, "near/mem.h",
+                    "#include \"../base/det.h\"\n"
+                    "class Memory : public detail::Buffer { public: void grow() { push(1); } };\n");
+    write_temp_file(tmp, "near/use.cpp",
+                    "#include \"mem.h\"\n"
+                    "#include \"oth.h\"\n"
+                    "void through_base(Memory& m) { m.push(1); m.only(); }\n");
+    /* The base is two includes away. */
+    write_temp_file(tmp, "deep/deep.cpp",
+                    "#include \"../base/mid.h\"\n"
+                    "class Deep : public detail::Buffer {};\n"
+                    "void through_transitive(Deep& d) { d.only(); }\n");
+    /* A class of the derived class's own file hides a namesake elsewhere. */
+    write_temp_file(tmp, "own/own.cpp",
+                    "#include \"../base/det.h\"\n"
+                    "struct Buffer { void only() {} };\n"
+                    "struct Own : Buffer {};\n"
+                    "void through_own(Own& o) { o.only(); }\n");
+    /* Nothing Lone's file includes declares its base. */
+    write_temp_file(tmp, "gone/gone.h",
+                    "namespace detail { struct Gone { void lost() {} }; }\n");
+    write_temp_file(tmp, "gone/lone.cpp",
+                    "struct Lone : detail::Gone {};\n"
+                    "void through_unreached(Lone& l) { l.lost(); }\n");
+    /* Two reached types carry the name; QNs do not tell their namespaces. */
+    write_temp_file(tmp, "twin/one.h", "namespace one { struct Twin { void both() {} }; }\n");
+    write_temp_file(tmp, "twin/two.h", "namespace two { struct Twin { void both() {} }; }\n");
+    write_temp_file(tmp, "twin/pair.cpp",
+                    "#include \"one.h\"\n"
+                    "#include \"two.h\"\n"
+                    "struct Pair : one::Twin {};\n"
+                    "void through_ambiguous(Pair& p) { p.both(); }\n");
+    /* Two classes that name each other end the walk. */
+    write_temp_file(tmp, "ring/left.h",
+                    "#pragma once\n#include \"right.h\"\nstruct Left : Right { void l() {} };\n");
+    write_temp_file(tmp, "ring/right.h",
+                    "#pragma once\n#include \"left.h\"\nstruct Right : Left { void r() {} };\n");
+    write_temp_file(tmp, "ring/ring.cpp",
+                    "#include \"left.h\"\n"
+                    "void through_ring(Left& x) { x.r(); x.missing(); }\n");
+}
+
+static int check_cpp_base_in_other_file(cbm_store_t *s, const char *project, bool parallel) {
+    static const char lsp[] = "\"strategy\":\"lsp_";
+    static const CppCallRow rows[] = {
+        {".near.use.through_base", ".base.det.Buffer.push", lsp, 1},
+        {".near.use.through_base", ".base.det.Buffer.only", lsp, 1},
+        {".near.use.through_base", ".near.oth.Oth.push", NULL, 0},
+        {".near.use.through_base", ".near.oth.Oth.only", NULL, 0},
+        {".near.mem.Memory.grow", ".base.det.Buffer.push", "lsp_implicit_this", 1},
+        {".near.mem.Memory.grow", ".near.oth.Oth.push", NULL, 0},
+        {".deep.deep.through_transitive", ".base.det.Buffer.only", lsp, 1},
+        {".own.own.through_own", ".own.own.Buffer.only", lsp, 1},
+        {".gone.lone.through_unreached", ".gone.gone.Gone.lost", lsp, 0},
+        {".twin.pair.through_ambiguous", ".twin.one.Twin.both", lsp, 0},
+        {".twin.pair.through_ambiguous", ".twin.two.Twin.both", lsp, 0},
+        {".ring.ring.through_ring", ".ring.right.Right.r", lsp, 1},
+    };
+    return check_cpp_call_rows(s, project, parallel, rows, sizeof(rows) / sizeof(rows[0]));
+}
+
+TEST(pipeline_cpp_call_through_base_in_another_file) {
+    ASSERT_EQ(gt_run_fixture("/tmp/cbm_cpp_base_XXXXXX", write_cpp_base_in_other_file_fixture,
+                             false, check_cpp_base_in_other_file),
+              0);
+    ASSERT_EQ(gt_run_fixture("/tmp/cbm_cpp_basep_XXXXXX", write_cpp_base_in_other_file_fixture,
+                             true, check_cpp_base_in_other_file),
+              0);
+    PASS();
+}
+
 /* The preprocessed view of a C file reads a function whose name a macro
  * rewrites (`#define luaI_openlib luaL_openlib`, redis's lauxlib.c; xxhash's
  * XXH_NAME2 renames) under the expanded name, which no node carries: every
@@ -22448,6 +22533,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_cpp_namespace_callers_join_the_engine);
     RUN_TEST(pipeline_cpp_variable_constructed_from_variables_is_typed);
     RUN_TEST(pipeline_cpp_member_template_call_never_binds_by_name);
+    RUN_TEST(pipeline_cpp_call_through_base_in_another_file);
     RUN_TEST(pipeline_c_macro_renamed_function_has_one_caller);
     RUN_TEST(pipeline_cpp_crlf_string_splice_both_drivers_issue1546);
     RUN_TEST(pipeline_c_include_lookup_uses_repo_root);

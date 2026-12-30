@@ -38,6 +38,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -964,12 +965,82 @@ static void pxc_attach_cpp_fields(CBMFileResult *result, CBMLSPDef *defs, int co
     cbm_ht_free(groups);
 }
 
+/* The repository files each C++ file includes, resolved from the source text:
+ * the exact relative path first, then a path suffix. A suffix that several
+ * files share names all of them and sets `ambiguous`. Built on first use. */
+class PxcCppIncludes {
+  public:
+    struct Targets {
+        std::vector<int> files;
+        bool ambiguous = false;
+        bool built = false;
+    };
+
+    PxcCppIncludes(CBMFileResult **cache, const cbm_file_info_t *files, int file_count)
+        : cache_(cache), files_(files), targets_(file_count) {}
+
+    const Targets &of(int file) {
+        Targets &out = targets_[file];
+        if (out.built)
+            return out;
+        out.built = true;
+        if (paths_.empty())
+            index_paths();
+        for (int i = 0; cache_[file] && i < cache_[file]->imports.count; ++i) {
+            const char *raw = cache_[file]->imports.items[i].module_path;
+            if (!raw || !raw[0])
+                continue;
+            std::filesystem::path include(raw);
+            if (include.is_absolute())
+                continue;
+            std::string relative =
+                (std::filesystem::path(files_[file].rel_path).parent_path() / include)
+                    .lexically_normal()
+                    .generic_string();
+            if (auto exact = paths_.find(relative); exact != paths_.end()) {
+                out.files.push_back(exact->second);
+            } else if (auto suffix = suffixes_.find(include.lexically_normal().generic_string());
+                       suffix != suffixes_.end()) {
+                out.ambiguous |= suffix->second.size() != 1;
+                out.files.insert(out.files.end(), suffix->second.begin(), suffix->second.end());
+            }
+        }
+        return out;
+    }
+
+  private:
+    void index_paths() {
+        for (int fi = 0; fi < (int)targets_.size(); ++fi) {
+            if (!cache_[fi] ||
+                (files_[fi].language != CBM_LANG_CPP && files_[fi].language != CBM_LANG_CUDA))
+                continue;
+            std::string path =
+                std::filesystem::path(files_[fi].rel_path).lexically_normal().generic_string();
+            paths_[path] = fi;
+            size_t start = 0;
+            for (int segments = 0; segments < 32; ++segments) {
+                suffixes_[path.substr(start)].push_back(fi);
+                auto slash = path.find('/', start);
+                if (slash == std::string::npos)
+                    break;
+                start = slash + 1;
+            }
+        }
+    }
+
+    CBMFileResult **cache_;
+    const cbm_file_info_t *files_;
+    std::vector<Targets> targets_;
+    std::unordered_map<std::string, int> paths_;
+    std::unordered_map<std::string, std::vector<int>> suffixes_;
+};
+
 /* C++ types are file-qualified in the graph. Join a method implementation to
  * a declaring header only through an exact declaration key and include path.
  * Keep all graph QNs unchanged; the C resolver receives lookup aliases only. */
-static void pxc_attach_cpp_identity(CBMFileResult **cache, const cbm_file_info_t *files,
-                                    int file_count, CBMLSPDef *defs, int def_count,
-                                    const std::vector<int> &def_files) {
+static void pxc_attach_cpp_identity(CBMFileResult **cache, int file_count, CBMLSPDef *defs,
+                                    int def_count, const std::vector<int> &def_files,
+                                    PxcCppIncludes &includes) {
     struct Owner {
         std::string semantic;
         const char *qn;
@@ -1037,26 +1108,6 @@ static void pxc_attach_cpp_identity(CBMFileResult **cache, const cbm_file_info_t
     if (owners.empty())
         return;
 
-    // Resolve source-authored includes: exact relative path first, then an
-    // unambiguous path suffix. Multiple suffix matches never select a winner.
-    std::unordered_map<std::string, int> paths;
-    std::unordered_map<std::string, std::vector<int>> suffixes;
-    for (int fi = 0; fi < file_count; ++fi) {
-        if (!cache[fi] ||
-            (files[fi].language != CBM_LANG_CPP && files[fi].language != CBM_LANG_CUDA))
-            continue;
-        std::string path =
-            std::filesystem::path(files[fi].rel_path).lexically_normal().generic_string();
-        paths[path] = fi;
-        size_t start = 0;
-        for (int segments = 0; segments < 32; ++segments) {
-            suffixes[path.substr(start)].push_back(fi);
-            auto slash = path.find('/', start);
-            if (slash == std::string::npos)
-                break;
-            start = slash + 1;
-        }
-    }
     struct Visibility {
         std::vector<int> files;
         bool ambiguous = false;
@@ -1071,29 +1122,14 @@ static void pxc_attach_cpp_identity(CBMFileResult **cache, const cbm_file_info_t
         std::unordered_set<int> seen{fi};
         for (size_t pos = 0; pos < v.files.size() && !v.ambiguous; ++pos) {
             int from = v.files[pos];
-            for (int ii = 0; ii < cache[from]->imports.count; ++ii) {
-                const char *raw = cache[from]->imports.items[ii].module_path;
-                if (!raw || !raw[0])
-                    continue;
-                std::filesystem::path include(raw);
-                if (include.is_absolute())
-                    continue;
-                std::string relative =
-                    (std::filesystem::path(files[from].rel_path).parent_path() / include)
-                        .lexically_normal()
-                        .generic_string();
-                int target = -1;
-                if (auto exact = paths.find(relative); exact != paths.end())
-                    target = exact->second;
-                else if (auto suffix = suffixes.find(include.lexically_normal().generic_string());
-                         suffix != suffixes.end()) {
-                    if (suffix->second.size() != 1) {
-                        v.ambiguous = true;
-                        break;
-                    }
-                    target = suffix->second[0];
-                }
-                if (target < 0 || seen.count(target))
+            // Multiple suffix matches never select a winner.
+            const auto &included = includes.of(from);
+            if (included.ambiguous) {
+                v.ambiguous = true;
+                break;
+            }
+            for (int target : included.files) {
+                if (seen.count(target))
                     continue;
                 if (v.files.size() == max_headers) {
                     v.ambiguous = true;
@@ -1193,6 +1229,224 @@ static void pxc_attach_cpp_identity(CBMFileResult **cache, const cbm_file_info_t
         }
     }
 }
+
+/* C++ bases. A base is registered as written ("Base", "detail::Buffer"), and
+ * the member and field walks try that text as a type QN, then with the CALLER's
+ * module in front. That misses every base another file declares and every base
+ * written with "::". Each base is resolved here once, from the DERIVED class's
+ * position, to the QN of the type it names:
+ *   1. the derived class's own file, at each enclosing class of the derived
+ *      class, innermost first;
+ *   2. else the one C++ type of that name the derived class's file reaches
+ *      through its includes, directly or transitively.
+ * A name two reached types carry, one no reached file declares, and a "std::"
+ * base stay as written: no guess.
+ *
+ * FORK: upstream (bb5cd4be3) looks the scoped name up at each enclosing
+ * namespace. Definition QNs here do not carry namespaces, so step 2 needs the
+ * include evidence instead. REVISIT when they do: `namespaced_as` and
+ * the namespace-blind parts of step 2 then become an exact scope lookup.
+ * Nested types are exact already: `Outer::Inner` never answers for `Inner`. */
+class PxcCppBases {
+  public:
+    PxcCppBases(CBMFileResult **cache, int file_count, CBMLSPDef *defs, int def_count,
+                const std::vector<int> &def_files, PxcCppIncludes &includes)
+        : cache_(cache), defs_(defs), def_count_(def_count), def_files_(def_files),
+          includes_(includes), reached_(file_count, -1) {}
+
+    void resolve_all() {
+        bool has_bases = false;
+        for (int i = 0; i < def_count_; ++i) {
+            if (is_type(defs_[i]))
+                has_bases |= defs_[i].embedded_types && defs_[i].embedded_types[0];
+        }
+        if (!has_bases)
+            return;
+        for (int i = 0; i < def_count_; ++i) {
+            const CBMLSPDef &d = defs_[i];
+            if (is_type(d)) {
+                ++types_[d.qualified_name];
+                by_name_[d.short_name].push_back(i);
+            } else if (d.cpp_declaring_type && strcmp(d.label, "Declaration") == 0) {
+                note_namespace(d);
+            }
+        }
+        for (int i = 0; i < def_count_; ++i) {
+            CBMLSPDef &d = defs_[i];
+            if (!is_type(d) || !d.embedded_types || !d.embedded_types[0])
+                continue;
+            std::string joined;
+            bool changed = false;
+            std::string_view rest = d.embedded_types;
+            for (;;) {
+                size_t bar = rest.find('|');
+                std::string_view spelled = rest.substr(0, bar);
+                const char *qn = resolve(i, spelled);
+                changed |= qn != nullptr;
+                joined += qn ? std::string_view(qn) : spelled;
+                if (bar == std::string_view::npos)
+                    break;
+                joined += '|';
+                rest.remove_prefix(bar + 1);
+            }
+            /* On OOM the bases stay as written. */
+            const char *text =
+                changed ? cbm_arena_strdup(&cache_[def_files_[i]]->arena, joined.c_str()) : nullptr;
+            if (text)
+                d.embedded_types = text;
+        }
+    }
+
+  private:
+    static constexpr size_t max_reached = 4096;
+
+    static bool is_type(const CBMLSPDef &d) {
+        return (d.lang == CBM_LANG_CPP || d.lang == CBM_LANG_CUDA) &&
+               cbm_label_is_type_like(d.label);
+    }
+
+    /* The type's name inside its file ("Outer.Inner"); empty when the QN does
+     * not carry its module. */
+    static std::string_view scoped_name(const CBMLSPDef &d) {
+        std::string_view qn = d.qualified_name;
+        std::string_view module = d.def_module_qn ? d.def_module_qn : "";
+        if (module.empty() || qn.size() <= module.size() + 1 || !qn.starts_with(module) ||
+            qn[module.size()] != '.')
+            return {};
+        return qn.substr(module.size() + 1);
+    }
+
+    /* `name` is `tail` or ends with ".<tail>". */
+    static bool ends_with_path(std::string_view name, std::string_view tail) {
+        return name.ends_with(tail) &&
+               (name.size() == tail.size() || name[name.size() - tail.size() - 1] == '.');
+    }
+
+    /* The namespace-qualified name of a class with a method prototype is in the
+     * prototype's own name (`<module>.__decl_<n>.app.detail.Buffer.push`). */
+    void note_namespace(const CBMLSPDef &decl) {
+        const char *marker = strstr(decl.qualified_name, ".__decl_");
+        const char *name = marker ? strchr(marker + 1, '.') : nullptr;
+        const char *method = name ? strrchr(name + 1, '.') : nullptr;
+        if (!method)
+            return;
+        std::string_view full(name + 1, (size_t)(method - name - 1));
+        auto [it, added] = namespaced_as_.emplace(decl.cpp_declaring_type, full);
+        if (!added && it->second != full)
+            it->second = {}; /* two classes share the QN: unknown */
+    }
+
+    /* "::detail::Buffer" as "detail.Buffer"; false for anything but identifiers
+     * and "::" (a dependent or decorated spelling stays as written). */
+    static bool parse(std::string_view spelled, std::string *path, bool *rooted) {
+        *rooted = spelled.starts_with("::");
+        if (*rooted)
+            spelled.remove_prefix(2);
+        for (size_t i = 0; i < spelled.size(); ++i) {
+            char c = spelled[i];
+            if (c == ':' && i + 1 < spelled.size() && spelled[i + 1] == ':' && !path->empty() &&
+                path->back() != '.') {
+                *path += '.';
+                ++i;
+            } else if (c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+                       (c >= 'A' && c <= 'Z')) {
+                *path += c;
+            } else {
+                return false;
+            }
+        }
+        return !path->empty() && path->back() != '.';
+    }
+
+    /* Mark the files `file` reaches; false when there are too many to follow. */
+    bool reach(int file) {
+        if (reach_of_ == file)
+            return reach_complete_;
+        reach_of_ = file;
+        std::vector<int> queue{file};
+        reached_[file] = file;
+        for (size_t pos = 0; pos < queue.size() && queue.size() <= max_reached; ++pos) {
+            for (int target : includes_.of(queue[pos]).files) {
+                if (reached_[target] != file) {
+                    reached_[target] = file;
+                    queue.push_back(target);
+                }
+            }
+        }
+        reach_complete_ = queue.size() <= max_reached;
+        return reach_complete_;
+    }
+
+    const char *resolve(int derived, std::string_view spelled) {
+        const CBMLSPDef &d = defs_[derived];
+        std::string path;
+        bool rooted = false;
+        std::string_view self = d.qualified_name;
+        std::string_view scope = scoped_name(d);
+        if (scope.empty() || !parse(spelled, &path, &rooted))
+            return nullptr;
+        /* 1. The derived class's own file. */
+        size_t module_len = self.size() - scope.size() - 1;
+        for (size_t end = self.rfind('.');; end = self.rfind('.', end - 1)) {
+            if (!rooted || end == module_len) {
+                std::string candidate(self.substr(0, end + 1));
+                candidate += path;
+                auto hit = types_.find(candidate);
+                if (hit != types_.end() && candidate != self)
+                    return hit->first.data();
+            }
+            if (end <= module_len)
+                break;
+        }
+        /* 2. A file it includes. */
+        size_t dot = path.rfind('.');
+        bool qualified = dot != std::string::npos;
+        std::string_view name = std::string_view(path).substr(qualified ? dot + 1 : 0);
+        std::string_view qualifier = std::string_view(path).substr(0, qualified ? dot : 0);
+        qualifier.remove_prefix(qualifier.rfind('.') + 1); /* npos + 1 == 0 */
+        if (name == d.short_name && ((!qualified && !rooted) || types_.at(self) != 1))
+            return nullptr; /* the class itself, or a namesake merged into its QN */
+        /* `T::Base` on a template parameter names no fixed type. */
+        bool parameter = qualifier.size() == 1 && qualifier[0] >= 'A' && qualifier[0] <= 'Z';
+        if (path.starts_with("std.") || parameter)
+            return nullptr;
+        auto named = by_name_.find(name);
+        if (named == by_name_.end() || !reach(def_files_[derived]))
+            return nullptr;
+        bool class_qualified = qualified && by_name_.count(qualifier) != 0;
+        const char *found = nullptr;
+        for (int i : named->second) {
+            const CBMLSPDef &c = defs_[i];
+            if (reached_[def_files_[i]] != def_files_[derived] || self == c.qualified_name)
+                continue;
+            std::string_view inside = scoped_name(c);
+            bool nested = inside.find('.') != std::string_view::npos;
+            if (nested ? !ends_with_path(path, inside) : class_qualified)
+                continue;
+            auto full = namespaced_as_.find(c.qualified_name);
+            if (qualified && full != namespaced_as_.end() && !full->second.empty() &&
+                !ends_with_path(full->second, path) && !ends_with_path(path, full->second))
+                continue; /* known to live in another namespace */
+            if (found && strcmp(found, c.qualified_name) != 0)
+                return nullptr; /* ambiguous */
+            found = c.qualified_name;
+        }
+        return found;
+    }
+
+    CBMFileResult **cache_;
+    CBMLSPDef *defs_;
+    int def_count_;
+    const std::vector<int> &def_files_;
+    PxcCppIncludes &includes_;
+    /* Keys and values borrow the defs' strings. */
+    std::unordered_map<std::string_view, int> types_; /* QN -> definitions */
+    std::unordered_map<std::string_view, std::vector<int>> by_name_;
+    std::unordered_map<std::string_view, std::string_view> namespaced_as_;
+    std::vector<int> reached_; /* file -> the last file whose walk reached it */
+    int reach_of_ = -1;
+    bool reach_complete_ = false;
+};
 
 /* Collect a project-wide CBMLSPDef[] from all cached results. Returns a
  * malloc'd array (caller frees) of length *out_count. String fields are
@@ -1403,7 +1657,9 @@ CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMFileResult
             }
         }
     }
-    pxc_attach_cpp_identity(cache, files, file_count, defs, idx, def_files);
+    PxcCppIncludes includes(cache, files, file_count);
+    pxc_attach_cpp_identity(cache, file_count, defs, idx, def_files, includes);
+    PxcCppBases(cache, file_count, defs, idx, def_files, includes).resolve_all();
     *out_count = idx;
     return defs;
 }
