@@ -580,6 +580,7 @@ int cbm_pipeline_pass_semantic(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *f
         char *module_qn = cbm_pipeline_fqn_module_dir(ctx->project_name, rel,
                                                       ps_module_is_dir(files[i].language));
 
+        cbm_gbuf_set_edge_writer(ctx->gbuf, NULL, rel);
         /* ── INHERITS + DECORATES from definitions ──────────────── */
         for (int d = 0; d < result->defs.count; d++) {
             sem_process_def_edges(ctx, &result->defs.items[d], &files[i], result, module_qn,
@@ -589,6 +590,7 @@ int cbm_pipeline_pass_semantic(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *f
         /* ── IMPLEMENTS from impl_traits (Rust) ─────────────────── */
         implements_count += resolve_impl_traits(ctx, result, module_qn, imp_keys, imp_vals,
                                                 imp_count, files[i].language);
+        cbm_gbuf_set_edge_writer(ctx->gbuf, NULL, NULL);
 
         free(module_qn);
         free_import_map(imp_keys, imp_vals, imp_count);

@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <atomic>
 #include <string>
 #include <algorithm>
 #include <vector>
@@ -1403,6 +1404,58 @@ TEST(gbuf_delete_by_files_matches_one_by_one) {
     PASS();
 }
 
+/* An edge written for a file that is not its source node's names its writers;
+ * the names do not depend on the order the writers come in, nor on whether
+ * they meet in one buffer or in a merge. */
+TEST(gbuf_edge_names_the_files_that_write_it) {
+    for (int order = 0; order < 2; order++) {
+        cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
+        int64_t ty = cbm_gbuf_upsert_node(gb, "Struct", "Ty", "p.Ty", "ty.rs", 1, 1, "{}");
+        int64_t tr = cbm_gbuf_upsert_node(gb, "Trait", "Tr", "p.Tr", "tr.rs", 1, 1, "{}");
+        int64_t fn = cbm_gbuf_upsert_node(gb, "Method", "m", "p.Ty.m", "imp.rs", 1, 1, "{}");
+        const char *writers[2] = {order ? "imp.rs" : "ty.rs", order ? "ty.rs" : "imp.rs"};
+        for (const char *writer : writers) {
+            cbm_gbuf_set_edge_writer(gb, NULL, writer);
+            cbm_gbuf_insert_edge(gb, ty, tr, "IMPLEMENTS", "{\"k\":1}");
+        }
+        /* The method's file writes it: said by the type, never by the property. */
+        cbm_gbuf_set_edge_writer(gb, NULL, "imp.rs");
+        cbm_gbuf_insert_edge(gb, ty, fn, "DEFINES_METHOD", "{}");
+        cbm_gbuf_set_edge_writer(gb, NULL, "ty.rs");
+        cbm_gbuf_insert_edge(gb, ty, fn, "USES_TYPE", "{}");
+        cbm_gbuf_set_edge_writer(gb, NULL, NULL);
+        cbm_gbuf_insert_edge(gb, tr, fn, "USES_TYPE", "{}");
+
+        const cbm_gbuf_edge_t **e = NULL;
+        int n = 0;
+        cbm_gbuf_find_edges_by_type(gb, "IMPLEMENTS", &e, &n);
+        ASSERT_EQ(n, 1);
+        ASSERT_STR_EQ(e[0]->properties_json,
+                      "{\"k\":1,\"written_by\":[\"imp.rs\",\"ty.rs\"]}");
+        cbm_gbuf_find_edges_by_type(gb, "DEFINES_METHOD", &e, &n);
+        ASSERT_EQ(n, 1);
+        ASSERT_STR_EQ(e[0]->properties_json, "{}");
+        cbm_gbuf_find_edges_by_type(gb, "USES_TYPE", &e, &n);
+        ASSERT_EQ(n, 2);
+        ASSERT_STR_EQ(e[0]->properties_json, "{}");
+        ASSERT_STR_EQ(e[1]->properties_json, "{}");
+
+        /* A worker buffer: node ids of the main one, merged into it. */
+        std::atomic<int64_t> ids(cbm_gbuf_next_id(gb));
+        cbm_gbuf_t *local = cbm_gbuf_new_shared_ids("test", "/tmp", &ids);
+        cbm_gbuf_set_edge_writer(local, gb, "zz.rs");
+        cbm_gbuf_insert_edge(local, ty, tr, "IMPLEMENTS", "{\"k\":1}");
+        ASSERT_EQ(cbm_gbuf_merge(gb, local), 0);
+        cbm_gbuf_free(local);
+        cbm_gbuf_find_edges_by_type(gb, "IMPLEMENTS", &e, &n);
+        ASSERT_EQ(n, 1);
+        ASSERT_STR_EQ(e[0]->properties_json,
+                      "{\"k\":1,\"written_by\":[\"imp.rs\",\"ty.rs\",\"zz.rs\"]}");
+        cbm_gbuf_free(gb);
+    }
+    PASS();
+}
+
 /* ── Publish failure reporting ───────────────────────────────── */
 
 static char g_log_capture[4096];
@@ -1679,6 +1732,7 @@ SUITE(graph_buffer) {
     RUN_TEST(gbuf_worker_buffer_keeps_no_by_id_array);
     RUN_TEST(gbuf_secondary_indexes_grow_delete_and_reinsert);
     RUN_TEST(gbuf_delete_by_files_matches_one_by_one);
+    RUN_TEST(gbuf_edge_names_the_files_that_write_it);
     /* Original tests */
     RUN_TEST(gbuf_create_free);
     RUN_TEST(gbuf_free_null);

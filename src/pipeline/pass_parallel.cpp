@@ -1648,6 +1648,7 @@ int cbm_build_registry_from_cache(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
         }
 
         const char *rel = files[i].rel_path;
+        cbm_gbuf_set_edge_writer(ctx->gbuf, NULL, rel);
 
         if (result->module_doc && result->module_doc[0]) {
             char *file_qn = cbm_pipeline_fqn_compute(ctx->project_name, rel, "__file__");
@@ -1671,6 +1672,7 @@ int cbm_build_registry_from_cache(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
         cbm_pipeline_php_classify_imports(ctx, result, rel, namespace_map);
         create_channel_edges(ctx, result, rel);
         create_env_configures(ctx, result, rel);
+        cbm_gbuf_set_edge_writer(ctx->gbuf, NULL, NULL);
     }
 
     /* Publish instead of free: the call pass needs the same declared-package
@@ -3916,6 +3918,8 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
             }
         }
 
+        cbm_gbuf_set_edge_writer(ws->local_edge_buf, rc->main_gbuf, rel);
+
         /* Per-sub-phase wall-clock so we can attribute the dominant cost. */
         uint64_t _ph_t0;
 
@@ -3950,6 +3954,7 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
         atomic_fetch_add_explicit(&rc->time_ns_semantic, extract_now_ns() - _ph_t0,
                                   memory_order_relaxed);
 
+        cbm_gbuf_set_edge_writer(ws->local_edge_buf, rc->main_gbuf, NULL);
         cbm_registry_reach_cache_end();
         cbm_registry_import_map_cache_end();
         cbm_registry_resolve_cache_end();

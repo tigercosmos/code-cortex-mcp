@@ -902,13 +902,13 @@ bool cbm_stem_marks_set_changed(const char *project, const cbm_file_info_t *file
  * the CONTAINS_FOLDER edge from its parent. From the top down, because the edge
  * needs the parent's node. A directory in `seen_dirs` is done, and so is
  * everything above it. */
-static void create_folder_chain(cbm_pipeline_t *p, const cbm_stem_marks_t *marks, const char *dir,
+static void create_folder_chain(cbm_gbuf_t *gbuf, const char *project, const char *root_qn,
+                                const cbm_stem_marks_t *marks, const char *dir,
                                 CBMHashTable *seen_dirs) {
     if (dir[0] == '\0' || cbm_ht_get(seen_dirs, dir)) {
         return;
     }
-    const cbm_gbuf_node_t *parent =
-        cbm_gbuf_find_by_qn(p->gbuf, p->branch_qn ? p->branch_qn : p->project_name);
+    const cbm_gbuf_node_t *parent = cbm_gbuf_find_by_qn(gbuf, root_qn);
     char *walk = strdup(dir);
     char *base = walk;
     while (base) {
@@ -917,18 +917,17 @@ static void create_folder_chain(cbm_pipeline_t *p, const cbm_stem_marks_t *marks
             *slash = '\0'; /* `walk` is now the directory at this depth */
         }
         char qn_buf[CBM_SZ_8K];
-        const char *qn =
-            cbm_stem_marks_folder_qn(marks, p->project_name, walk, qn_buf, sizeof(qn_buf));
+        const char *qn = cbm_stem_marks_folder_qn(marks, project, walk, qn_buf, sizeof(qn_buf));
         bool is_new = !cbm_ht_get(seen_dirs, walk);
         if (is_new) {
             cbm_ht_set(seen_dirs, strdup(walk), intptr_to_ptr(SKIP_ONE));
             if (qn) {
-                cbm_gbuf_upsert_node(p->gbuf, "Folder", base, qn, walk, 0, 0, "{}");
+                cbm_gbuf_upsert_node(gbuf, "Folder", base, qn, walk, 0, 0, "{}");
             }
         }
-        const cbm_gbuf_node_t *folder = qn ? cbm_gbuf_find_by_qn(p->gbuf, qn) : NULL;
+        const cbm_gbuf_node_t *folder = qn ? cbm_gbuf_find_by_qn(gbuf, qn) : NULL;
         if (is_new && folder && parent) {
-            cbm_gbuf_insert_edge(p->gbuf, parent->id, folder->id, "CONTAINS_FOLDER", "{}");
+            cbm_gbuf_insert_edge(gbuf, parent->id, folder->id, "CONTAINS_FOLDER", "{}");
         }
         parent = folder;
         base = NULL;
@@ -940,7 +939,79 @@ static void create_folder_chain(cbm_pipeline_t *p, const cbm_stem_marks_t *marks
     free(walk);
 }
 
-/* Create Project, Folder/Package, and File nodes in the graph buffer. */
+/* See pipeline_internal.h. */
+void cbm_pipeline_structure_files(cbm_gbuf_t *gbuf, const char *project, const char *root_qn,
+                                  const cbm_stem_marks_t *marks, const cbm_file_info_t *files,
+                                  int file_count) {
+    /* Collect unique directories and create Folder/Package nodes */
+    CBMHashTable *seen_dirs = cbm_ht_create(CBM_SZ_256);
+
+    for (int i = 0; i < file_count; i++) {
+        const char *rel = files[i].rel_path;
+        if (!rel) {
+            continue;
+        }
+
+        /* Create File node */
+        char *file_qn = cbm_pipeline_fqn_compute(project, rel, "__file__");
+        /* Extract basename */
+        const char *slash = strrchr(rel, '/');
+        const char *basename = slash ? slash + SKIP_ONE : rel;
+
+        /* The extension is a filename slice, so it can hold a quote or a
+         * backslash on any POSIX filesystem — escape it, as the githistory pass
+         * already does when it rewrites the same property. */
+        char props[CBM_SZ_256];
+        const char *ext = strrchr(basename, '.');
+        char ext_escaped[CBM_SZ_64];
+        cbm_json_escape(ext_escaped, (int)sizeof(ext_escaped), ext ? ext : "");
+        int pn = snprintf(props, sizeof(props), "{\"extension\":\"%s\"}", ext_escaped);
+
+        const char *qualified_name = file_qn;
+        const char *file_path = rel;
+        cbm_gbuf_upsert_node(gbuf, "File", basename, qualified_name, file_path, 0, 0,
+                             cbm_json_props_checked(props, pn, sizeof(props)));
+
+        /* CONTAINS_FILE edge: parent dir -> file */
+        char *dir = strdup(rel);
+        char *last_slash = strrchr(dir, '/');
+        if (last_slash) {
+            {
+                *last_slash = '\0';
+            }
+        } else {
+            free(dir);
+            dir = strdup("");
+        }
+
+        const char *parent_qn;
+        char parent_buf[CBM_SZ_8K];
+        if (dir[0] == '\0') {
+            parent_qn = root_qn;
+        } else {
+            parent_qn =
+                cbm_stem_marks_folder_qn(marks, project, dir, parent_buf, sizeof(parent_buf));
+        }
+
+        /* Walk up directory chain, creating Folder nodes */
+        create_folder_chain(gbuf, project, root_qn, marks, dir, seen_dirs);
+
+        /* Now create the CONTAINS_FILE edge */
+        const cbm_gbuf_node_t *fnode = cbm_gbuf_find_by_qn(gbuf, file_qn);
+        const cbm_gbuf_node_t *pnode = parent_qn ? cbm_gbuf_find_by_qn(gbuf, parent_qn) : NULL;
+        if (fnode && pnode) {
+            cbm_gbuf_insert_edge(gbuf, pnode->id, fnode->id, "CONTAINS_FILE", "{}");
+        }
+
+        free(file_qn);
+        free(dir);
+    }
+
+    /* Free seen_dirs keys */
+    cbm_ht_foreach(seen_dirs, free_seen_dir_key, NULL);
+    cbm_ht_free(seen_dirs);
+}
+
 static int pass_structure(cbm_pipeline_t *p, const cbm_stem_marks_t *marks,
                           const cbm_file_info_t *files, int file_count) {
     cbm_log_info("pass.start", "pass", "structure", "files", itoa_buf(file_count));
@@ -964,73 +1035,7 @@ static int pass_structure(cbm_pipeline_t *p, const cbm_stem_marks_t *marks,
     }
     free(branch_props);
 
-    /* Collect unique directories and create Folder/Package nodes */
-    CBMHashTable *seen_dirs = cbm_ht_create(CBM_SZ_256);
-
-    for (int i = 0; i < file_count; i++) {
-        const char *rel = files[i].rel_path;
-        if (!rel) {
-            continue;
-        }
-
-        /* Create File node */
-        char *file_qn = cbm_pipeline_fqn_compute(p->project_name, rel, "__file__");
-        /* Extract basename */
-        const char *slash = strrchr(rel, '/');
-        const char *basename = slash ? slash + SKIP_ONE : rel;
-
-        /* The extension is a filename slice, so it can hold a quote or a
-         * backslash on any POSIX filesystem — escape it, as the githistory pass
-         * already does when it rewrites the same property. */
-        char props[CBM_SZ_256];
-        const char *ext = strrchr(basename, '.');
-        char ext_escaped[CBM_SZ_64];
-        cbm_json_escape(ext_escaped, (int)sizeof(ext_escaped), ext ? ext : "");
-        int pn = snprintf(props, sizeof(props), "{\"extension\":\"%s\"}", ext_escaped);
-
-        const char *qualified_name = file_qn;
-        const char *file_path = rel;
-        cbm_gbuf_upsert_node(p->gbuf, "File", basename, qualified_name, file_path, 0, 0,
-                             cbm_json_props_checked(props, pn, sizeof(props)));
-
-        /* CONTAINS_FILE edge: parent dir -> file */
-        char *dir = strdup(rel);
-        char *last_slash = strrchr(dir, '/');
-        if (last_slash) {
-            {
-                *last_slash = '\0';
-            }
-        } else {
-            free(dir);
-            dir = strdup("");
-        }
-
-        const char *parent_qn;
-        char parent_buf[CBM_SZ_8K];
-        if (dir[0] == '\0') {
-            parent_qn = branch_qn;
-        } else {
-            parent_qn = cbm_stem_marks_folder_qn(marks, p->project_name, dir, parent_buf,
-                                                 sizeof(parent_buf));
-        }
-
-        /* Walk up directory chain, creating Folder nodes */
-        create_folder_chain(p, marks, dir, seen_dirs);
-
-        /* Now create the CONTAINS_FILE edge */
-        const cbm_gbuf_node_t *fnode = cbm_gbuf_find_by_qn(p->gbuf, file_qn);
-        const cbm_gbuf_node_t *pnode = parent_qn ? cbm_gbuf_find_by_qn(p->gbuf, parent_qn) : NULL;
-        if (fnode && pnode) {
-            cbm_gbuf_insert_edge(p->gbuf, pnode->id, fnode->id, "CONTAINS_FILE", "{}");
-        }
-
-        free(file_qn);
-        free(dir);
-    }
-
-    /* Free seen_dirs keys */
-    cbm_ht_foreach(seen_dirs, free_seen_dir_key, NULL);
-    cbm_ht_free(seen_dirs);
+    cbm_pipeline_structure_files(p->gbuf, p->project_name, branch_qn, marks, files, file_count);
 
     cbm_log_info("pass.done", "pass", "structure", "nodes", itoa_buf(cbm_gbuf_node_count(p->gbuf)),
                  "edges", itoa_buf(cbm_gbuf_edge_count(p->gbuf)));
@@ -1177,12 +1182,14 @@ static void cbm_pipeline_process_infra_bindings(cbm_gbuf_t *gbuf, const cbm_file
         if (!result_cache[i]) {
             continue;
         }
+        cbm_gbuf_set_edge_writer(gbuf, NULL, files[i].rel_path);
         for (int bi = 0; bi < result_cache[i]->infra_bindings.count; bi++) {
             const CBMInfraBinding *ib = &result_cache[i]->infra_bindings.items[bi];
             if (ib->source_name && ib->target_url) {
                 bindings += process_one_infra_binding(gbuf, ib, files[i].rel_path);
             }
         }
+        cbm_gbuf_set_edge_writer(gbuf, NULL, NULL);
     }
     if (bindings > 0) {
         char buf[CBM_SZ_16];
@@ -1305,6 +1312,12 @@ static void cbm_pipeline_extract_infra_routes(cbm_gbuf_t *gbuf, const cbm_file_i
         }
     }
     cbm_ht_free(denied);
+}
+
+void cbm_pipeline_infra_routes(cbm_gbuf_t *gbuf, const cbm_file_info_t *files,
+                               CBMFileResult **result_cache, int file_count) {
+    cbm_pipeline_extract_infra_routes(gbuf, files, result_cache, file_count);
+    cbm_pipeline_process_infra_bindings(gbuf, files, result_cache, file_count);
 }
 
 /* Run decorator_tags, configlink, and route matching passes. */
@@ -1431,8 +1444,7 @@ static int run_sequential_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
      * one. process_one_infra_binding self-creates the topic Route node when no
      * code-side dispatch created it (e.g. a standalone scheduler manifest). */
     if (seq_cache && rc == 0) {
-        cbm_pipeline_extract_infra_routes(p->gbuf, files, seq_cache, file_count);
-        cbm_pipeline_process_infra_bindings(p->gbuf, files, seq_cache, file_count);
+        cbm_pipeline_infra_routes(p->gbuf, files, seq_cache, file_count);
     }
     if (seq_cache) {
         for (int i = 0; i < file_count; i++) {
@@ -1639,8 +1651,7 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
         cbm_pipeline_pass_fastapi_depends(ctx, files, file_count);
         ctx->result_cache = NULL;
     }
-    cbm_pipeline_extract_infra_routes(p->gbuf, files, cache, file_count);
-    cbm_pipeline_process_infra_bindings(p->gbuf, files, cache, file_count);
+    cbm_pipeline_infra_routes(p->gbuf, files, cache, file_count);
     for (int i = 0; i < file_count; i++) {
         if (cache[i]) {
             cbm_free_result(cache[i]);
@@ -2062,8 +2073,6 @@ static int run_post_extraction(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
     return rc;
 }
 
-#define MIN_FILES_FOR_PARALLEL 50
-
 /* Run structure + extraction passes (parallel or sequential). */
 static int run_structure_and_extraction(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
                                         const cbm_file_info_t *files, int file_count) {
@@ -2079,7 +2088,7 @@ static int run_structure_and_extraction(cbm_pipeline_t *p, cbm_pipeline_ctx_t *c
 
     int worker_count = effective_worker_count(true);
     CBM_PROF_START(t_extract_total);
-    int rc = (worker_count > SKIP_ONE && file_count > MIN_FILES_FOR_PARALLEL)
+    int rc = (worker_count > SKIP_ONE && file_count > CBM_PIPELINE_MIN_FILES_FOR_PARALLEL)
                  ? run_parallel_pipeline(p, ctx, files, file_count, worker_count, &t)
                  : run_sequential_pipeline(p, ctx, files, file_count, &t);
     CBM_PROF_END_N("pipeline", "2_extraction_total", t_extract_total, file_count);

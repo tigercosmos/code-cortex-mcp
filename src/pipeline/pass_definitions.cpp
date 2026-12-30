@@ -965,6 +965,7 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
             if (!result) {
                 continue;
             }
+            cbm_gbuf_set_edge_writer(ctx->gbuf, NULL, files[i].rel_path);
             total_imports +=
                 create_import_edges_for_file(ctx, result, files[i].rel_path, namespace_map);
             /* #1186 vendor evidence for the resolve passes. MUST match
@@ -972,6 +973,7 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
             cbm_pipeline_php_classify_imports(ctx, result, files[i].rel_path, namespace_map);
             create_channel_edges_for_file(ctx, result, files[i].rel_path);
             create_env_configures_for_file(ctx, result, files[i].rel_path);
+            cbm_gbuf_set_edge_writer(ctx->gbuf, NULL, NULL);
         }
         /* Publish instead of free: the call pass needs the same declared-package
          * set to tell an in-tree package path from a third-party one (#1355).

@@ -201,6 +201,22 @@ void cbm_gbuf_foreach_edge(const cbm_gbuf_t *gb, cbm_gbuf_edge_visitor_fn fn, vo
 int64_t cbm_gbuf_insert_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id, const char *type,
                              const char *properties_json);
 
+/* The file the edges inserted from here on are written for (NULL = none).
+ *
+ * An edge normally belongs to the file of its source node. It does not when
+ * another file spells it: a Rust `impl Trait for T` beside the trait, a route
+ * registration that names a handler elsewhere, a header hanging its references
+ * on the Module node it shares with its source file. An edge inserted for a
+ * file that is not its source node's gets the property "written_by": the
+ * writing files, sorted, the source's own file among them when it writes the
+ * edge as well. No property means the source node's file alone. DEFINES_METHOD
+ * never carries it: its writer is the method's file. An incremental update
+ * reads it to keep an edge as long as a file that writes it stands.
+ *
+ * `nodes` is the buffer that answers cbm_gbuf_find_by_id for source nodes
+ * (a worker buffer cannot; NULL = gb). Both pointers are borrowed. */
+void cbm_gbuf_set_edge_writer(cbm_gbuf_t *gb, const cbm_gbuf_t *nodes, const char *rel_path);
+
 #ifdef CBM_ENABLE_TEST_SEAMS
 /* Make the calling thread's next new-edge append to the primary edge array
  * fail as if its growth had run out of memory (one-shot). */
@@ -231,10 +247,15 @@ int cbm_gbuf_edge_count_by_type(const cbm_gbuf_t *gb, const char *type);
 /* Delete all edges of a type. */
 int cbm_gbuf_delete_edges_by_type(cbm_gbuf_t *gb, const char *type);
 
-/* Delete every edge `drop` returns true for, in one pass. The visitor must
- * not change the buffer. Returns the number of edges deleted. */
+/* Delete every edge `drop` returns true for, in one pass. The visitor may
+ * replace the edge's properties (cbm_gbuf_edge_set_properties_json) but must
+ * not otherwise change the buffer. Returns the number of edges deleted. */
 typedef bool (*cbm_gbuf_edge_pred_fn)(cbm_gbuf_edge_t *edge, void *userdata);
 int cbm_gbuf_delete_edges_if(cbm_gbuf_t *gb, cbm_gbuf_edge_pred_fn drop, void *userdata);
+
+/* Replace an edge's properties JSON with a copy of `json`. Returns 0, or -1
+ * (edge unchanged) on NULL input or OOM. */
+int cbm_gbuf_edge_set_properties_json(cbm_gbuf_edge_t *edge, const char *json);
 
 /* ── Vector storage (for semantic embeddings) ───────────────────── */
 

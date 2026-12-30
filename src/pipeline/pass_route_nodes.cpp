@@ -38,6 +38,8 @@ enum {
 
 #include <stdio.h>
 #include <string.h>
+#include <algorithm>
+#include <iterator>
 
 /* True for characters that may appear in a ":name" route parameter. */
 static inline bool is_route_ident_char(char c) {
@@ -1416,6 +1418,23 @@ static void create_sveltekit_routes(cbm_gbuf_t *gb) {
         snprintf(b3, sizeof(b3), "%d", ctx.handles_created);
         cbm_log_info("pass.sveltekit_routes", "files", b1, "routes", b2, "handles", b3);
     }
+}
+
+bool cbm_pipeline_route_edge_is_derived(const cbm_gbuf_edge_t *edge) {
+    if (strcmp(edge->type, "DATA_FLOWS") == 0) {
+        return true;
+    }
+    if (strcmp(edge->type, "HANDLES") != 0 || !edge->properties_json) {
+        return false;
+    }
+    /* As match_one_infra_route, bridge_funcs_to_prefix, create_grpc_routes and
+     * sveltekit_file_visitor write them. */
+    static const char *const marks[] = {"\"source\":\"infra_match\"",
+                                        "\"source\":\"prefix_decorator_bridge\"",
+                                        "\"via\":\"proto_rpc\"", "\"framework\":\"sveltekit\""};
+    const char *props = edge->properties_json;
+    return std::any_of(std::begin(marks), std::end(marks),
+                       [props](const char *mark) { return strstr(props, mark) != NULL; });
 }
 
 void cbm_pipeline_create_route_nodes(cbm_gbuf_t *gb) {

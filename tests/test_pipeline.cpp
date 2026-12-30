@@ -44,6 +44,8 @@
 #endif
 #include "foundation/compat_fs.h" // cbm_opendir (complexity cycle-order fixture copy)
 #include <algorithm>
+#include <fstream>
+#include <map>
 #include <vector>
 
 #ifdef CBM_ENABLE_TEST_SEAMS
@@ -17327,6 +17329,272 @@ TEST(pipeline_stem_folder_collision_keeps_both_nodes) {
     PASS();
 }
 
+/* ── An incremental update gives the graph a full index gives ──────────
+ *
+ * One small project per relation that spans files. Each edit is indexed
+ * incrementally on a copy of the base database and compared, edge for edge
+ * (type, source, target), node for node, with a fresh full index of the edited
+ * tree. CALLS edges are left out: an update resolves the edited file without
+ * the cross-file LSP. */
+struct ParityFile {
+    const char *path;
+    const char *text;
+};
+static const ParityFile g_parity_files[] = {
+    {"cpp/foo.h", "#pragma once\nclass Base { public: virtual void go(); };\n"
+                  "class Foo : public Base { public: void go() override; void run(); int f; };\n"},
+    {"cpp/foo.cc", "#include \"foo.h\"\nvoid Base::go() {}\nvoid Foo::go() { run(); }\n"
+                   "void Foo::run() { f = 1; }\n"},
+    {"go/go.mod", "module ex.com/m\n\ngo 1.21\n"},
+    {"go/s/iface.go", "package s\n\ntype Doer interface {\n\tDo() int\n}\n\n"
+                      "type Both interface {\n\tDoer\n\tMore() int\n}\n"},
+    {"go/s/impl.go", "package s\n\ntype Impl struct{ n int }\n\n"
+                     "func (i *Impl) Do() int { return i.n }\n"},
+    {"go/s/more.go", "package s\n\nfunc (i *Impl) More() int { return 2 }\n"},
+    {"go/web/routes.go", "package web\n\nimport \"net/http\"\n\nfunc Register() {\n"
+                         "\thttp.HandleFunc(\"/go/items\", ListItems)\n"
+                         "\thttp.HandleFunc(\"/go/other\", ListOther)\n}\n"},
+    {"go/web/handlers.go",
+     "package web\n\nimport \"net/http\"\n\n"
+     "func ListItems(w http.ResponseWriter, r *http.Request) {}\n\n"
+     "func ListOther(w http.ResponseWriter, r *http.Request) {}\n"},
+    {"rs/src/ty.rs", "pub struct Ty { pub n: i32 }\n"},
+    {"rs/src/tr.rs", "pub trait Speak { fn speak(&self) -> i32; }\n"},
+    {"rs/src/imp.rs", "use crate::tr::Speak;\nuse crate::ty::Ty;\n\n"
+                      "impl Speak for Ty { fn speak(&self) -> i32 { self.n } }\n"},
+    {"py/app.py", "from flask import Flask\nfrom py.views import things\n\napp = Flask(__name__)\n"
+                  "app.add_url_rule(\"/v1/things\", view_func=things)\n"},
+    {"py/views.py", "def things():\n    return \"x\"\n"},
+    {"py/deco.py", "from fastapi import FastAPI\napp2 = FastAPI()\n\n"
+                   "@app2.get(\"/v1/deco\")\ndef deco_view(q):\n    return \"x\"\n"},
+    {"py/client.py", "import requests\n\ndef fetch_deco(q):\n"
+                     "    return requests.get(\"/v1/deco\", q)\n\ndef fetch_things():\n"
+                     "    return requests.get(\"/v1/things\")\n"},
+    {"grpc/svc.proto", "syntax = \"proto3\";\npackage p;\nmessage Q { int32 a = 1; }\n"
+                       "service Greeter {\n  rpc Hello (Q) returns (Q);\n"
+                       "  rpc Bye (Q) returns (Q);\n}\n"},
+    {"grpc/client.go", "package grpccli\n\nimport \"context\"\n\n"
+                       "func CallHello(ctx context.Context, conn *Conn) {\n"
+                       "\tc := pb.NewGreeterClient(conn)\n\tc.Hello(ctx, &pb.Q{})\n}\n"},
+    {"web/src/routes/items/+server.ts",
+     "export async function GET() { return new Response('x'); }\n"},
+    {"web/src/lib/api.ts", "export async function loadItems() { return fetch('/items'); }\n"},
+    {"infra/push.yaml", "subscriptions:\n  - topic: orders\n"
+                        "    push_endpoint: https://svc-abc.a.run.app/v1/things\n"},
+    {"k8s/svc.yaml", "apiVersion: v1\nkind: Service\nmetadata:\n  name: websvc\n"
+                     "spec:\n  selector:\n    app: web\n"},
+    {"k8s/dep.yaml", "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: webdep\n"
+                     "spec:\n  template:\n    metadata:\n      labels:\n        app: web\n"},
+};
+
+typedef std::map<std::string, int> ParityGraph;
+
+/* Every node ("label qn") and every edge ("type source -> target") but CALLS. */
+static ParityGraph parity_graph(const std::string &db_path) {
+    ParityGraph graph;
+    sqlite3 *db = NULL;
+    if (sqlite3_open_v2(db_path.c_str(), &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK) {
+        for (const char *sql :
+             {"SELECT label || ' ' || qualified_name FROM nodes",
+              "SELECT e.type || ' ' || s.qualified_name || ' -> ' || t.qualified_name FROM edges e "
+              "JOIN nodes s ON s.id=e.source_id JOIN nodes t ON t.id=e.target_id "
+              "WHERE e.type NOT IN ('CALLS','SIMILAR_TO','SEMANTICALLY_RELATED')",
+              "SELECT 'INVALID ' || id FROM edges WHERE NOT json_valid(properties)"}) {
+            sqlite3_stmt *st = NULL;
+            if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK) {
+                while (sqlite3_step(st) == SQLITE_ROW) {
+                    graph[(const char *)sqlite3_column_text(st, 0)]++;
+                }
+            }
+            sqlite3_finalize(st);
+        }
+    }
+    sqlite3_close(db);
+    return graph;
+}
+
+static int parity_count(const ParityGraph &graph, const char *part) {
+    int n = 0;
+    for (const auto &item : graph) {
+        n += item.first.find(part) != std::string::npos ? item.second : 0;
+    }
+    return n;
+}
+
+static std::atomic<int> g_parity_incremental{0};
+static void parity_route_sink(const char *line) {
+    if (line && strstr(line, "msg=incremental.done")) {
+        g_parity_incremental.fetch_add(1);
+    }
+}
+
+struct ParityRepo {
+    std::string root;
+    std::string src;
+    std::string base_db;
+    int runs = 0;
+
+    explicit ParityRepo(int pad_files) {
+        char *tmp = th_mktempdir("cbm_parity");
+        root = tmp ? tmp : "";
+        src = root + "/src";
+        base_db = root + "/base.db";
+        for (const ParityFile &f : g_parity_files) {
+            put(f.path, f.text);
+        }
+        for (int i = 0; i < pad_files; i++) {
+            std::string n = std::to_string(i);
+            put("pad/p" + n + ".py", "def pad_" + n + "(a):\n    return a + " + n + "\n");
+        }
+    }
+    ~ParityRepo() {
+        th_rmtree(root.c_str());
+    }
+    void put(const std::string &path, const std::string &text) const {
+        th_write_file((src + "/" + path).c_str(), text.c_str());
+    }
+    int index(const std::string &db) const {
+        cbm_pipeline_t *p = cbm_pipeline_new(src.c_str(), db.c_str(), CBM_MODE_FULL);
+        int rc = p ? cbm_pipeline_run(p) : -1;
+        cbm_pipeline_free(p);
+        return rc;
+    }
+    /* Update a copy of the base index and compare it with a full index of the
+     * tree as it is now. Returns the number of nodes and edges that differ, or
+     * -1 when a run failed or did not update incrementally. */
+    int diff(const char *what, ParityGraph *updated) {
+        std::string db = root + "/incr" + std::to_string(++runs) + ".db";
+        std::string ref = root + "/full" + std::to_string(runs) + ".db";
+        std::ofstream(db, std::ios::binary) << std::ifstream(base_db, std::ios::binary).rdbuf();
+        g_parity_incremental.store(0);
+        CBMLogLevel level = cbm_log_get_level();
+        cbm_log_set_level(CBM_LOG_INFO);
+        cbm_log_set_sink(parity_route_sink);
+        int rc = index(db);
+        cbm_log_set_sink(NULL);
+        cbm_log_set_level(level);
+        if (rc != 0 || g_parity_incremental.load() != 1 || index(ref) != 0) {
+            printf("    %s: rc=%d incremental=%d\n", what, rc, g_parity_incremental.load());
+            return -1;
+        }
+        *updated = parity_graph(db);
+        ParityGraph full = parity_graph(ref);
+        int differ = 0;
+        for (const auto &item : full) {
+            if ((*updated)[item.first] != item.second) {
+                printf("    %s: missing or changed: %s\n", what, item.first.c_str());
+                differ++;
+            }
+        }
+        for (const auto &item : *updated) {
+            if (item.second > 0 && !full.count(item.first)) {
+                printf("    %s: stale: %s\n", what, item.first.c_str());
+                differ++;
+            }
+        }
+        return differ;
+    }
+};
+
+/* 0 when every edit gives the full index's graph. `pad_files` picks the route:
+ * sequential up to 50 files, parallel above. */
+static int parity_failures(int pad_files) {
+    ParityRepo repo(pad_files);
+    if (repo.index(repo.base_db) != 0) {
+        return -1;
+    }
+    /* What the edits below must not lose is there to begin with. */
+    ParityGraph graph = parity_graph(repo.base_db);
+    int bad = 0;
+    for (const char *part :
+         {"DEFINES_METHOD ", "IMPLEMENTS ", "OVERRIDE ", "HANDLES ", "DATA_FLOWS ", "INFRA_MAPS ",
+          "websvc -> ", "Ty -> ", "ListItems -> ", "things -> ", "Hello -> __grpc__", "GET -> __route__"}) {
+        if (parity_count(graph, part) == 0) {
+            printf("    the base graph has no '%s'\n", part);
+            bad++;
+        }
+    }
+    /* A comment in each file alone, then in all of them at once. */
+    auto commented = [](const ParityFile &f) {
+        const char *ext = strrchr(f.path, '.');
+        bool hash = strcmp(ext, ".py") == 0 || strcmp(ext, ".yaml") == 0;
+        return std::string(f.text) + (hash ? "# edited\n" : "// edited\n");
+    };
+    for (const ParityFile &f : g_parity_files) {
+        if (strcmp(f.path, "go/go.mod") == 0) {
+            continue;
+        }
+        repo.put(f.path, commented(f));
+        bad += repo.diff(f.path, &graph) != 0;
+        repo.put(f.path, f.text);
+    }
+    for (const ParityFile &f : g_parity_files) {
+        repo.put(f.path, commented(f));
+    }
+    bad += repo.diff("every file", &graph) != 0;
+    for (const ParityFile &f : g_parity_files) {
+        repo.put(f.path, f.text);
+    }
+    /* Edits that take something away: what depended on it goes too. */
+    static const struct {
+        const char *path;
+        const char *text; /* NULL = delete the file */
+        const char *gone; /* in no node or edge afterwards */
+    } removals[] = {
+        {"go/s/impl.go", "package s\n\ntype Impl struct{ n int }\n", "s.Impl.Do"},
+        {"go/web/routes.go",
+         "package web\n\nimport \"net/http\"\n\nfunc Register() {\n"
+         "\thttp.HandleFunc(\"/go/items\", ListItems)\n}\n",
+         "/go/other"},
+        {"py/app.py", "from flask import Flask\napp = Flask(__name__)\n", ".things -> __route__"},
+        {"rs/src/imp.rs", "use crate::ty::Ty;\n", "Ty -> "},
+        {"rs/src/imp.rs", NULL, "rs.src.imp"},
+        {"grpc/svc.proto",
+         "syntax = \"proto3\";\npackage p;\nmessage Q { int32 a = 1; }\nservice Greeter {\n"
+         "  rpc Hello (Q) returns (Q);\n}\n",
+         "Greeter/Bye"},
+        {"web/src/routes/items/+server.ts", NULL, "web.src.routes"},
+        {"py/deco.py", NULL, "deco_view"},
+        {"infra/push.yaml", NULL, "__infra__"},
+        {"k8s/dep.yaml",
+         "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: webdep\n"
+         "spec:\n  template:\n    metadata:\n      labels:\n        app: other\n",
+         "websvc -> "},
+    };
+    for (const auto &r : removals) {
+        std::string path = repo.src + "/" + r.path;
+        if (r.text) {
+            repo.put(r.path, r.text);
+        } else {
+            cbm_unlink(path.c_str());
+        }
+        bad += repo.diff(r.path, &graph) != 0;
+        if (parity_count(graph, r.gone) != 0) {
+            printf("    %s: '%s' is still there\n", r.path, r.gone);
+            bad++;
+        }
+        for (const ParityFile &f : g_parity_files) {
+            if (strcmp(f.path, r.path) == 0) {
+                repo.put(f.path, f.text);
+            }
+        }
+    }
+    /* A new file brings its folders. */
+    repo.put("new/deep/n.py", "def fresh():\n    return 1\n");
+    bad += repo.diff("new file", &graph) != 0;
+    return bad;
+}
+
+TEST(incremental_update_matches_full_index_sequential) {
+    ASSERT_EQ(parity_failures(0), 0);
+    PASS();
+}
+
+TEST(incremental_update_matches_full_index_parallel) {
+    ASSERT_EQ(parity_failures(40), 0);
+    PASS();
+}
+
 static std::atomic<int> g_stem_full_route{0};
 static void stem_route_sink(const char *line) {
     if (line && strstr(line, "path=stem_mark_reindex")) {
@@ -17334,8 +17602,8 @@ static void stem_route_sink(const char *line) {
     }
 }
 
-/* The incremental route never rebuilds Folder nodes, so a deletion or
- * addition that changes which side of a stem collision carries the mark must
+/* The incremental route builds the folders of the files it reads only, so a
+ * deletion or addition that changes which side of a stem collision carries the mark must
  * take the full route: deleting genproto.sh frees the Folder's plain QN;
  * deleting a Go package's only Go file leaves a plain directory, whose Folder
  * then yields to api.sh's Module; adding util.sh beside util/ marks that
@@ -20961,6 +21229,8 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_project_name_is_not_service_evidence);
     RUN_TEST(pipeline_stem_folder_collision_keeps_both_nodes);
     RUN_TEST(incremental_stem_mark_change_rebuilds);
+    RUN_TEST(incremental_update_matches_full_index_sequential);
+    RUN_TEST(incremental_update_matches_full_index_parallel);
 #ifdef _WIN32
     RUN_TEST(pipeline_lease_windows_ambiguous_missing_and_replaced_names);
     RUN_TEST(pipeline_lease_windows_extended_component_is_not_retargeted);

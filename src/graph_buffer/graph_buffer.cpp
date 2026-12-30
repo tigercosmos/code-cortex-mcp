@@ -36,12 +36,14 @@ enum {
 #include "foundation/dyn_array.h"
 #include "foundation/profile.h"
 #include "foundation/mem.h"
+#include "foundation/str_util.h" // cbm_json_escape
 #define XXH_INLINE_ALL
 #include "xxhash/xxhash.h"
 #include <sqlite3.h>
 
 #include <chrono>
 #include <algorithm>
+#include <string>
 #include <vector>
 #include <limits.h>
 
@@ -131,6 +133,10 @@ struct cbm_gbuf {
      * copies; interned pointers are stable for the buffer lifetime and are NOT
      * freed by free_node_strings/free_edge_strings — only once in cbm_gbuf_free. */
     CBMHashTable *intern_pool;
+
+    /* See cbm_gbuf_set_edge_writer. Both borrowed. */
+    const char *edge_writer;
+    const cbm_gbuf_t *edge_writer_nodes;
 
     /* Vector storage for semantic embeddings (filled by pass_semantic_edges,
      * consumed by cbm_write_db during dump). */
@@ -1748,38 +1754,191 @@ bool cbm_gbuf_reset_edge_append_failure_for_testing(void) {
 }
 #endif
 
+/* Properties of an edge inserted twice: the calls' lines are united, any other
+ * pair keeps the winner of edge_props_should_replace. */
+static void settle_duplicate_edge_props(cbm_gbuf_edge_t *existing, const char *properties_json) {
+    if (strcmp(existing->type, "CALLS") == 0 &&
+        ((properties_json &&
+          (strstr(properties_json, "\"line\"") || strstr(properties_json, "\"call_lines\""))) ||
+         (existing->properties_json && (strstr(existing->properties_json, "\"line\"") ||
+                                        strstr(existing->properties_json, "\"call_lines\""))))) {
+        char *merged = merge_call_props(existing->properties_json, properties_json);
+        if (merged) {
+            free(existing->properties_json);
+            existing->properties_json = merged;
+            return;
+        }
+    }
+    if (edge_props_should_replace(existing->type, existing->properties_json, properties_json)) {
+        /* strdup BEFORE freeing the old blob: on OOM the edge keeps its
+         * existing properties instead of being left with NULL. */
+        char *new_props = heap_strdup(properties_json);
+        if (new_props) {
+            free(existing->properties_json);
+            existing->properties_json = new_props;
+        }
+    }
+}
+
+int cbm_gbuf_edge_set_properties_json(cbm_gbuf_edge_t *edge, const char *json) {
+    char *copy = edge && json ? strdup(json) : NULL;
+    if (!copy) {
+        return CBM_NOT_FOUND;
+    }
+    free(edge->properties_json);
+    edge->properties_json = copy;
+    return 0;
+}
+
+/* ── Edge writers (see cbm_gbuf_set_edge_writer) ─────────────────── */
+
+static const char GB_WRITTEN_BY[] = "written_by";
+
+void cbm_gbuf_set_edge_writer(cbm_gbuf_t *gb, const cbm_gbuf_t *nodes, const char *rel_path) {
+    if (gb) {
+        gb->edge_writer = rel_path;
+        gb->edge_writer_nodes = nodes; /* kept with a NULL path: a later duplicate still
+                                        * needs the source node's file */
+    }
+}
+
+/* The file of an edge's source node, "" when it has none, NULL when this
+ * buffer cannot tell. */
+static const char *edge_source_file(const cbm_gbuf_t *gb, int64_t source_id) {
+    const cbm_gbuf_node_t *src =
+        cbm_gbuf_find_by_id(gb->edge_writer_nodes ? gb->edge_writer_nodes : gb, source_id);
+    if (!src) {
+        return NULL;
+    }
+    return src->file_path ? src->file_path : "";
+}
+
+static bool props_name_writers(const char *json) {
+    return json && strstr(json, "\"written_by\":[") != NULL;
+}
+
+/* `props` with the current writer named, or NULL when it needs no name (or
+ * memory ran out: the edge then reads as its source file's, as it would
+ * without the property). Heap; the caller frees. */
+static char *props_with_edge_writer(const cbm_gbuf_t *gb, int64_t source_id, const char *type,
+                                    const char *props) {
+    if (!gb->edge_writer || props_name_writers(props) || strcmp(type, "DEFINES_METHOD") == 0) {
+        return NULL;
+    }
+    const char *own = edge_source_file(gb, source_id);
+    if (!own || strcmp(own, gb->edge_writer) == 0) {
+        return NULL;
+    }
+    const char *base = props ? props : "{}";
+    size_t len = strlen(base);
+    char esc[CBM_SZ_4K];
+    cbm_json_escape(esc, (int)sizeof(esc), gb->edge_writer);
+    if (len < PAIR_LEN || base[len - SKIP_ONE] != '}') {
+        return NULL;
+    }
+    size_t cap = len + sizeof(GB_WRITTEN_BY) + strlen(esc) + CBM_SZ_16;
+    char *out = (char *)malloc(cap);
+    if (!out) {
+        return NULL;
+    }
+    snprintf(out, cap, "%.*s%s\"%s\":[\"%s\"]}", (int)(len - SKIP_ONE), base,
+             len > PAIR_LEN ? "," : "", GB_WRITTEN_BY, esc);
+    return out;
+}
+
+/* Two inserts of one edge of which at least one names its writers: the
+ * properties are settled as for any duplicate, without the names, and the
+ * result names every writer of either. Neither step depends on the order the
+ * inserts arrive in. Returns false (nothing changed) when a blob does not
+ * parse or memory runs out. */
+static bool merge_edge_writers(cbm_gbuf_t *gb, cbm_gbuf_edge_t *existing, const char *incoming) {
+    const char *own = edge_source_file(gb, existing->source_id);
+    const char *inputs[PAIR_LEN] = {existing->properties_json, incoming};
+    char *bare[PAIR_LEN] = {};
+    std::vector<std::string> writers;
+    for (int i = 0; i < PAIR_LEN; i++) {
+        const char *input = inputs[i] ? inputs[i] : "{}";
+        yyjson_doc *doc = yyjson_read(input, strlen(input), 0);
+        yyjson_mut_doc *copy = doc ? yyjson_doc_mut_copy(doc, NULL) : NULL;
+        yyjson_mut_val *root = yyjson_mut_doc_get_root(copy);
+        if (yyjson_mut_is_obj(root)) {
+            yyjson_val *names = yyjson_obj_get(yyjson_doc_get_root(doc), GB_WRITTEN_BY);
+            size_t idx;
+            size_t max;
+            yyjson_val *name;
+            yyjson_arr_foreach(names, idx, max, name) {
+                if (yyjson_is_str(name)) {
+                    writers.emplace_back(yyjson_get_str(name));
+                }
+            }
+            if (!names && own && own[0]) {
+                writers.emplace_back(own);
+            }
+            yyjson_mut_obj_remove_str(root, GB_WRITTEN_BY);
+            bare[i] = yyjson_mut_write(copy, 0, NULL);
+        }
+        yyjson_mut_doc_free(copy);
+        yyjson_doc_free(doc);
+    }
+    bool ok = bare[0] && bare[1];
+    if (ok) {
+        std::sort(writers.begin(), writers.end());
+        writers.erase(std::unique(writers.begin(), writers.end()), writers.end());
+        free(existing->properties_json);
+        existing->properties_json = bare[0];
+        bare[0] = NULL;
+        settle_duplicate_edge_props(existing, bare[1]);
+        yyjson_doc *doc =
+            yyjson_read(existing->properties_json, strlen(existing->properties_json), 0);
+        yyjson_mut_doc *copy = doc ? yyjson_doc_mut_copy(doc, NULL) : NULL;
+        yyjson_mut_val *root = yyjson_mut_doc_get_root(copy);
+        bool own_only = writers.size() == 1 && own && writers[0] == own;
+        if (yyjson_mut_is_obj(root) && !own_only) {
+            yyjson_mut_val *names = yyjson_mut_arr(copy);
+            for (const std::string &w : writers) {
+                yyjson_mut_arr_add_strcpy(copy, names, w.c_str());
+            }
+            yyjson_mut_obj_add_val(copy, root, GB_WRITTEN_BY, names);
+            char *named = yyjson_mut_write(copy, 0, NULL);
+            if (named) {
+                free(existing->properties_json);
+                existing->properties_json = named;
+            }
+        }
+        yyjson_mut_doc_free(copy);
+        yyjson_doc_free(doc);
+    }
+    free(bare[0]);
+    free(bare[1]);
+    return ok;
+}
+
+static int64_t insert_edge_named(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id,
+                                 const char *type, const char *properties_json);
+
 int64_t cbm_gbuf_insert_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id, const char *type,
                              const char *properties_json) {
     if (!gb || !type) {
         return 0;
     }
+    char *named = props_with_edge_writer(gb, source_id, type, properties_json);
+    int64_t id = insert_edge_named(gb, source_id, target_id, type, named ? named : properties_json);
+    free(named);
+    return id;
+}
+
+static int64_t insert_edge_named(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id,
+                                 const char *type, const char *properties_json) {
 
     /* Check for dedup */
     XXH128_hash_t key = edge_key_hash(source_id, target_id, type, properties_json);
     edge_key_slot_t *hit = edge_key_map_find(&gb->edge_by_key, key);
     cbm_gbuf_edge_t *existing = hit ? hit->edge : NULL;
     if (existing) {
-        if (strcmp(type, "CALLS") == 0 &&
-            ((properties_json &&
-              (strstr(properties_json, "\"line\"") || strstr(properties_json, "\"call_lines\""))) ||
-             (existing->properties_json &&
-              (strstr(existing->properties_json, "\"line\"") ||
-               strstr(existing->properties_json, "\"call_lines\""))))) {
-            char *merged = merge_call_props(existing->properties_json, properties_json);
-            if (merged) {
-                free(existing->properties_json);
-                existing->properties_json = merged;
-                return existing->id;
-            }
-        }
-        if (edge_props_should_replace(type, existing->properties_json, properties_json)) {
-            /* strdup BEFORE freeing the old blob: on OOM the edge keeps its
-             * existing properties instead of being left with NULL. */
-            char *new_props = heap_strdup(properties_json);
-            if (new_props) {
-                free(existing->properties_json);
-                existing->properties_json = new_props;
-            }
+        if (!(props_name_writers(existing->properties_json) ||
+              props_name_writers(properties_json)) ||
+            !merge_edge_writers(gb, existing, properties_json)) {
+            settle_duplicate_edge_props(existing, properties_json);
         }
         return existing->id;
     }

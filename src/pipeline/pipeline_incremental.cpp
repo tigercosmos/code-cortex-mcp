@@ -36,8 +36,12 @@ enum { INCR_RING_BUF = 4, INCR_RING_MASK = 3, INCR_TS_BUF = 24, INCR_WAL_BUF = 1
 #include <sys/stat.h>
 #include "foundation/cbm_atomic.h"
 #include <stdint.h>
+#include <algorithm>
 #include <memory>
+#include <string>
+#include <unordered_set>
 #include <vector>
+#include <yyjson/yyjson.h>
 
 static constexpr size_t INCR_SOURCE_DIGEST_STRIDE = CBM_SHA256_HEX_LEN + 1;
 
@@ -445,140 +449,431 @@ static void free_mode_skipped(cbm_file_hash_t *ms, int count) {
     free(ms);
 }
 
-/* ── Inbound cross-file edge preservation (incremental correctness) ──
+/* ── Edges across the purge (incremental correctness) ────────────────
  *
- * The purge step (cbm_gbuf_delete_by_file) removes a changed file's nodes,
- * and the cascade then drops every edge referencing them — INCLUDING inbound
- * edges whose source lives in an UNCHANGED file (e.g. StudyService.grade ->
- * SM2.review, or a Folder -> File containment edge). Because incremental only
- * re-parses the changed files, the resolution passes never regenerate those
- * inbound edges, so the graph silently loses cross-file CALLS / USAGE /
- * CONTAINS_FILE / INHERITS / ... edges on every edit and diverges from a
- * clean full reindex (which resolves every file).
+ * The purge removes the nodes of every changed and deleted file, and with them
+ * every edge that touches one. Extraction then runs for the changed files
+ * only, so an edge that an UNCHANGED file writes has to be carried over.
  *
- * Fix: snapshot the inbound cross-file edges into changed files BEFORE the
- * purge, keyed by endpoint qualified_name (stable across re-parse), then
- * re-link them AFTER re-resolution + post-passes. Notes:
- *   - Only edges whose target is in a changed file and whose source is NOT
- *     are snapshotted; edges out of a changed file are regenerated when that
- *     file is re-resolved.
- *   - Edge types recomputed wholesale by post-passes (SIMILAR_TO,
- *     SEMANTICALLY_RELATED) are skipped — re-linking a stale snapshot could
- *     add edges a full reindex would not produce.
- *   - cbm_gbuf_insert_edge dedups, so re-linking an edge the resolver already
- *     recreated is a harmless no-op.
- *   - A target whose qualified_name no longer exists (symbol deleted or
- *     renamed by the edit) is dropped — matching full-reindex semantics. */
+ * One rule decides: an edge stands while a file that writes it stands. The
+ * writer is the file of the source node, with two exceptions, both recorded in
+ * the graph: a DEFINES_METHOD edge is written by the method's file (a type in
+ * foo.h, its methods in foo.cc), and "written_by" names the writers of an edge
+ * that another file spells (cbm_gbuf_set_edge_writer).
+ *
+ * Before the purge, each edge is therefore
+ *   - dropped, when a pass that runs again derives it from the whole graph,
+ *     or when none of its writers stands;
+ *   - saved by its endpoints' qualified names, when a writer stands and the
+ *     purge takes an endpoint;
+ *   - left alone otherwise.
+ * Saved edges are linked again as soon as the changed files' definitions are
+ * back, before any name is resolved: include closures, interface satisfaction
+ * and overrides then read the graph a full index reads. An endpoint that is
+ * not back (its definition was removed) drops the edge, as a full index would. */
 
 typedef struct {
-    char *source_qn;
-    char *target_qn;
-    char *type;
-    char *props;
-} cbm_saved_edge_t;
+    std::string source_qn;
+    std::string target_qn;
+    std::string type;
+    std::string props;
+    /* A Route exists because something names it: when the file that owned the
+     * node is gone, a standing edge still brings the node back. Empty for any
+     * other endpoint. */
+    std::string route_qn;
+    std::string route_name;
+    std::string route_props;
+} incr_saved_edge_t;
 
 typedef struct {
     cbm_gbuf_t *gbuf;
-    CBMHashTable *changed_paths; /* rel_path -> non-NULL sentinel (membership set) */
-    cbm_saved_edge_t *items;
-    int count;
-    int cap;
-} cbm_edge_capture_t;
+    CBMHashTable *gone; /* rel_path of every changed or deleted file; keys borrowed */
+    bool similarity;    /* the similarity and semantic passes run again */
+    std::vector<incr_saved_edge_t> saved;
+    std::unordered_set<int64_t> lost; /* nodes without a file that lost an edge */
+} incr_edges_t;
 
-/* Edge types that must NOT be re-linked from the pre-purge snapshot, because a
- * full reindex (re)computes them via a pass whose result can differ from the
- * snapshot — restoring a stale copy could leave wrong properties or even an
- * edge a full reindex would not produce:
- *   - SIMILAR_TO / SEMANTICALLY_RELATED: rebuilt wholesale by the incremental
- *     post-passes (similarity / semantic_edges) over a drifting corpus.
- *   - FILE_CHANGES_WITH (git-history coupling) and DATA_FLOWS (route data flow):
- *     produced only by full-pipeline post-passes (githistory / route_nodes)
- *     that do NOT run during incremental; they remain a known incremental
- *     limitation rather than something to restore stale.
- * Every other edge type IS safe to re-link, by one of two routes that both
- * match a full reindex: edges re-emitted by the per-file resolution passes that
- * run incrementally (CALLS, USAGE, DEFINES, DEFINES_METHOD, INHERITS,
- * IMPLEMENTS) are deduped on re-link, while structural containment edges
- * (CONTAINS_FILE, CONTAINS_FOLDER) — which the full-only structure pass does
- * NOT regenerate incrementally — are preserved precisely by this snapshot. */
-static bool incr_edge_type_is_recomputed(const char *type) {
-    return type && (strcmp(type, "SIMILAR_TO") == 0 || strcmp(type, "SEMANTICALLY_RELATED") == 0 ||
-                    strcmp(type, "FILE_CHANGES_WITH") == 0 || strcmp(type, "DATA_FLOWS") == 0);
+static const char INCR_WRITTEN_BY[] = "written_by";
+
+static bool incr_is_similarity_edge(const char *type) {
+    return strcmp(type, "SIMILAR_TO") == 0 || strcmp(type, "SEMANTICALLY_RELATED") == 0;
 }
 
-/* cbm_gbuf_foreach_edge visitor: snapshot inbound cross-file edges into
- * changed files so they survive the purge and can be re-linked afterward. */
-static void incr_capture_inbound_edge(const cbm_gbuf_edge_t *edge, void *userdata) {
-    cbm_edge_capture_t *cap = (cbm_edge_capture_t *)userdata;
-    if (incr_edge_type_is_recomputed(edge->type)) {
-        return;
+/* Does a Go type name `iface` among the types it embeds? Embedding writes an
+ * IMPLEMENTS edge of the type's own file; any other Go IMPLEMENTS edge is
+ * derived from the method sets (cbm_pipeline_implements_go). */
+static bool incr_go_embeds(const cbm_gbuf_node_t *type, const cbm_gbuf_node_t *iface) {
+    const char *props = type->properties_json;
+    if (!props || !iface->name || !strstr(props, "\"base_classes\"")) {
+        return false;
     }
-    const cbm_gbuf_node_t *src = cbm_gbuf_find_by_id(cap->gbuf, edge->source_id);
-    const cbm_gbuf_node_t *tgt = cbm_gbuf_find_by_id(cap->gbuf, edge->target_id);
-    if (!src || !tgt || !src->qualified_name || !tgt->qualified_name || !src->file_path ||
-        !tgt->file_path) {
-        return;
+    yyjson_doc *doc = yyjson_read(props, strlen(props), 0);
+    yyjson_val *bases = yyjson_obj_get(yyjson_doc_get_root(doc), "base_classes");
+    bool found = false;
+    size_t idx;
+    size_t max;
+    yyjson_val *base;
+    yyjson_arr_foreach(bases, idx, max, base) {
+        const char *name = yyjson_get_str(base);
+        const char *dot = name ? strrchr(name, '.') : NULL;
+        found = found || (name && strcmp(dot ? dot + SKIP_ONE : name, iface->name) == 0);
     }
-    /* Keep only edges that the purge would orphan permanently: target is in a
-     * changed file (its node is deleted + re-created), source is NOT (its file
-     * is never re-parsed, so the resolver won't regenerate the edge). */
-    if (!cbm_ht_get(cap->changed_paths, tgt->file_path) ||
-        cbm_ht_get(cap->changed_paths, src->file_path)) {
-        return;
+    yyjson_doc_free(doc);
+    return found;
+}
+
+/* An edge a pass of this run derives again from the whole graph. */
+static bool incr_edge_is_derived(const incr_edges_t *st, const cbm_gbuf_edge_t *edge,
+                                 const cbm_gbuf_node_t *src, const cbm_gbuf_node_t *tgt) {
+    if (incr_is_similarity_edge(edge->type)) {
+        return st->similarity;
     }
-    if (cap->count >= cap->cap) {
-        int ncap = (cap->cap > 0) ? cap->cap * PAIR_LEN : CBM_SZ_64;
-        cbm_saved_edge_t *tmp =
-            (cbm_saved_edge_t *)realloc(cap->items, (size_t)ncap * sizeof(*tmp));
-        if (!tmp) {
-            cbm_log_warn("incremental.edge_snapshot_oom", "captured", itoa_buf(cap->count));
-            return; /* best-effort: stop capturing, keep what we have */
+    if (strcmp(edge->type, "OVERRIDE") == 0) {
+        return true;
+    }
+    if (strcmp(edge->type, "IMPLEMENTS") == 0) {
+        const char *ext = src->file_path ? strrchr(src->file_path, '.') : NULL;
+        return ext && strcmp(ext, ".go") == 0 && !incr_go_embeds(src, tgt);
+    }
+    return cbm_pipeline_route_edge_is_derived(edge) &&
+           !strstr(edge->properties_json ? edge->properties_json : "", INCR_WRITTEN_BY);
+}
+
+/* Structure and history edges have no writing file: they stand while both ends
+ * do. (The git history pass does not run on an update.) */
+static bool incr_edge_has_no_writer(const cbm_gbuf_edge_t *edge, const cbm_gbuf_node_t *src) {
+    return !src->file_path || !src->file_path[0] || strncmp(edge->type, "CONTAINS_", 9) == 0 ||
+           strcmp(edge->type, "FILE_CHANGES_WITH") == 0;
+}
+
+/* The writers `props` names, less those that are gone. True when one stands;
+ * *out then holds the properties naming the standing ones only, or stays empty
+ * when nothing changed. */
+static bool incr_standing_writers(const incr_edges_t *st, const char *props, const char *own,
+                                  std::string *out) {
+    yyjson_doc *doc = yyjson_read(props, strlen(props), 0);
+    yyjson_val *names = yyjson_obj_get(yyjson_doc_get_root(doc), INCR_WRITTEN_BY);
+    std::vector<const char *> standing;
+    size_t idx;
+    size_t max;
+    yyjson_val *name;
+    yyjson_arr_foreach(names, idx, max, name) {
+        const char *path = yyjson_get_str(name);
+        if (path && !cbm_ht_get(st->gone, path)) {
+            standing.push_back(path);
         }
-        cap->items = tmp;
-        cap->cap = ncap;
     }
-    cbm_saved_edge_t *s = &cap->items[cap->count];
-    s->source_qn = strdup(src->qualified_name);
-    s->target_qn = strdup(tgt->qualified_name);
-    s->type = strdup(edge->type);
-    s->props = strdup(edge->properties_json ? edge->properties_json : "{}");
-    if (!s->source_qn || !s->target_qn || !s->type || !s->props) {
-        free(s->source_qn);
-        free(s->target_qn);
-        free(s->type);
-        free(s->props);
-        return;
+    bool stands = !standing.empty();
+    if (stands && standing.size() < yyjson_arr_size(names)) {
+        yyjson_mut_doc *copy = yyjson_doc_mut_copy(doc, NULL);
+        yyjson_mut_val *root = yyjson_mut_doc_get_root(copy);
+        yyjson_mut_obj_remove_str(root, INCR_WRITTEN_BY);
+        /* The source's own file alone is what no property says. */
+        if (standing.size() > SKIP_ONE || strcmp(standing[0], own) != 0) {
+            yyjson_mut_val *arr = yyjson_mut_arr(copy);
+            for (const char *path : standing) {
+                yyjson_mut_arr_add_strcpy(copy, arr, path);
+            }
+            yyjson_mut_obj_add_val(copy, root, INCR_WRITTEN_BY, arr);
+        }
+        char *json = yyjson_mut_write(copy, 0, NULL);
+        if (json) {
+            *out = json;
+            free(json);
+        }
+        yyjson_mut_doc_free(copy);
     }
-    cap->count++;
+    yyjson_doc_free(doc);
+    return stands;
 }
 
-/* Re-link snapshotted inbound edges to the freshly re-created target nodes.
- * Returns the number of edges re-linked. */
-static int incr_restore_inbound_edges(cbm_gbuf_t *gbuf, cbm_edge_capture_t *cap) {
-    int restored = 0;
-    for (int i = 0; i < cap->count; i++) {
-        cbm_saved_edge_t *s = &cap->items[i];
-        const cbm_gbuf_node_t *src = cbm_gbuf_find_by_qn(gbuf, s->source_qn);
-        const cbm_gbuf_node_t *tgt = cbm_gbuf_find_by_qn(gbuf, s->target_qn);
+/* cbm_gbuf_delete_edges_if predicate; see the section comment. */
+static bool incr_edge_leaves(cbm_gbuf_edge_t *edge, void *userdata) {
+    incr_edges_t *st = (incr_edges_t *)userdata;
+    const cbm_gbuf_node_t *src = cbm_gbuf_find_by_id(st->gbuf, edge->source_id);
+    const cbm_gbuf_node_t *tgt = cbm_gbuf_find_by_id(st->gbuf, edge->target_id);
+    if (!src || !tgt || !src->qualified_name || !tgt->qualified_name) {
+        return true;
+    }
+    const char *src_file = src->file_path ? src->file_path : "";
+    const char *tgt_file = tgt->file_path ? tgt->file_path : "";
+    bool touches = cbm_ht_get(st->gone, src_file) || cbm_ht_get(st->gone, tgt_file);
+    const char *props = edge->properties_json ? edge->properties_json : "{}";
+
+    bool drop = false;
+    std::string standing_props;
+    if (incr_edge_is_derived(st, edge, src, tgt)) {
+        drop = true;
+    } else if (incr_is_similarity_edge(edge->type)) {
+        drop = touches; /* a score of the old text */
+    } else if (strstr(props, "\"written_by\":[")) {
+        drop = !incr_standing_writers(st, props, src_file, &standing_props);
+    } else if (!incr_edge_has_no_writer(edge, src)) {
+        const char *writer = strcmp(edge->type, "DEFINES_METHOD") == 0 ? tgt_file : src_file;
+        drop = cbm_ht_get(st->gone, writer) != NULL;
+    }
+    if (drop || touches) {
+        if (!src_file[0]) {
+            st->lost.insert(src->id);
+        }
+        if (!tgt_file[0]) {
+            st->lost.insert(tgt->id);
+        }
+    }
+    if (drop) {
+        return true;
+    }
+    if (!touches) {
+        if (!standing_props.empty()) {
+            (void)cbm_gbuf_edge_set_properties_json(edge, standing_props.c_str());
+        }
+        return false;
+    }
+    incr_saved_edge_t saved = {src->qualified_name,
+                               tgt->qualified_name,
+                               edge->type,
+                               standing_props.empty() ? props : standing_props,
+                               {},
+                               {},
+                               {}};
+    const cbm_gbuf_node_t *route = strcmp(tgt->label, "Route") == 0   ? tgt
+                                   : strcmp(src->label, "Route") == 0 ? src
+                                                                      : NULL;
+    if (route) {
+        saved.route_qn = route->qualified_name;
+        saved.route_name = route->name ? route->name : "";
+        saved.route_props = route->properties_json ? route->properties_json : "{}";
+    }
+    st->saved.push_back(std::move(saved));
+    return true;
+}
+
+/* Link the saved edges whose endpoints exist; the others stay saved. With
+ * `last`, a Route that did not come back is created first, and what still has
+ * no endpoint is given up. Returns the number of edges linked. */
+static int incr_relink_edges(incr_edges_t *st, bool last) {
+    int linked = 0;
+    size_t kept = 0;
+    for (size_t i = 0; i < st->saved.size(); i++) {
+        incr_saved_edge_t &s = st->saved[i];
+        if (last && !s.route_qn.empty() && !cbm_gbuf_find_by_qn(st->gbuf, s.route_qn.c_str())) {
+            const std::string &other = s.route_qn == s.target_qn ? s.source_qn : s.target_qn;
+            if (cbm_gbuf_find_by_qn(st->gbuf, other.c_str())) {
+                cbm_gbuf_upsert_node(st->gbuf, "Route", s.route_name.c_str(), s.route_qn.c_str(),
+                                     "", 0, 0, s.route_props.c_str());
+            }
+        }
+        const cbm_gbuf_node_t *src = cbm_gbuf_find_by_qn(st->gbuf, s.source_qn.c_str());
+        const cbm_gbuf_node_t *tgt = cbm_gbuf_find_by_qn(st->gbuf, s.target_qn.c_str());
         if (src && tgt) {
-            cbm_gbuf_insert_edge(gbuf, src->id, tgt->id, s->type, s->props);
-            restored++;
+            cbm_gbuf_insert_edge(st->gbuf, src->id, tgt->id, s.type.c_str(), s.props.c_str());
+            linked++;
+        } else {
+            if (kept != i) {
+                st->saved[kept] = std::move(s);
+            }
+            kept++;
         }
     }
-    return restored;
+    st->saved.resize(kept);
+    return linked;
 }
 
-static void incr_free_edge_capture(cbm_edge_capture_t *cap) {
-    for (int i = 0; i < cap->count; i++) {
-        free(cap->items[i].source_qn);
-        free(cap->items[i].target_qn);
-        free(cap->items[i].type);
-        free(cap->items[i].props);
+/* ── Nodes that stand on edges alone ─────────────────────────────── */
+
+static void incr_keep_linked(const cbm_gbuf_edge_t *edge, void *userdata) {
+    std::unordered_set<int64_t> *candidates = (std::unordered_set<int64_t> *)userdata;
+    candidates->erase(edge->source_id);
+    candidates->erase(edge->target_id);
+}
+
+static bool incr_is_candidate(const cbm_gbuf_node_t *node, void *userdata) {
+    return ((const std::unordered_set<int64_t> *)userdata)->count(node->id) > 0;
+}
+
+/* cbm_gbuf_foreach_node visitor: every folder on the path to a File. */
+static void incr_collect_folders(const cbm_gbuf_node_t *node, void *userdata) {
+    if (strcmp(node->label, "File") != 0 || !node->file_path) {
+        return;
     }
-    free(cap->items);
-    cap->items = NULL;
-    cap->count = 0;
-    cap->cap = 0;
+    std::unordered_set<std::string> *folders = (std::unordered_set<std::string> *)userdata;
+    std::string path = node->file_path;
+    for (size_t slash = path.rfind('/'); slash != std::string::npos; slash = path.rfind('/')) {
+        path.resize(slash);
+        if (!folders->insert(path).second) {
+            break; /* the ones above are in as well */
+        }
+    }
+}
+
+static bool incr_is_empty_folder(const cbm_gbuf_node_t *node, void *userdata) {
+    return strcmp(node->label, "Folder") == 0 && node->file_path &&
+           ((const std::unordered_set<std::string> *)userdata)->count(node->file_path) == 0;
+}
+
+/* Drop the Route, Decorator, EnvVar and Channel nodes this run took the last
+ * edge from, and the folders the deleted files leave empty. */
+static void incr_drop_orphans(incr_edges_t *st, bool files_deleted) {
+    static const char *const synthetic[] = {"Route", "Decorator", "EnvVar", "Channel"};
+    for (auto it = st->lost.begin(); it != st->lost.end();) {
+        const cbm_gbuf_node_t *n = cbm_gbuf_find_by_id(st->gbuf, *it);
+        bool keep = n && std::any_of(std::begin(synthetic), std::end(synthetic),
+                                     [n](const char *label) { return !strcmp(n->label, label); });
+        it = keep ? std::next(it) : st->lost.erase(it);
+    }
+    int dropped = 0;
+    if (!st->lost.empty()) {
+        cbm_gbuf_foreach_edge(st->gbuf, incr_keep_linked, &st->lost);
+        dropped = cbm_gbuf_delete_nodes_if(st->gbuf, incr_is_candidate, &st->lost);
+    }
+    if (files_deleted) {
+        std::unordered_set<std::string> folders;
+        cbm_gbuf_foreach_node(st->gbuf, incr_collect_folders, &folders);
+        dropped += cbm_gbuf_delete_nodes_if(st->gbuf, incr_is_empty_folder, &folders);
+    }
+    if (dropped > 0) {
+        cbm_log_info("incremental.orphans", "deleted", itoa_buf(dropped));
+    }
+}
+
+/* ── Files that must be read again with a changed one ─────────────── */
+
+typedef struct {
+    const cbm_gbuf_t *gbuf;
+    CBMHashTable *gone;    /* rel_path -> non-NULL: changed or deleted */
+    CBMHashTable *deleted; /* rel_path -> non-NULL */
+    std::unordered_set<std::string> partners;
+} incr_partners_t;
+
+/* A node two files define (build-tag twins, a method declared in a header and
+ * defined in its source file) is stored once, under one of them. When that
+ * file changes, the node goes with it, and only the other file can bring back
+ * its own version. A Module node is different: every file of the stem writes
+ * it, so it is lost only with a deleted file.
+ *
+ * The two ends of a k8s selector link are partners as well: the pass matches
+ * the manifests it reads with each other only. */
+static void incr_find_partner(const cbm_gbuf_edge_t *edge, void *userdata) {
+    incr_partners_t *st = (incr_partners_t *)userdata;
+    bool selector = strcmp(edge->type, "INFRA_MAPS") == 0;
+    if (!selector && strcmp(edge->type, "DEFINES") != 0) {
+        return;
+    }
+    const cbm_gbuf_node_t *src = cbm_gbuf_find_by_id(st->gbuf, edge->source_id);
+    const cbm_gbuf_node_t *tgt = cbm_gbuf_find_by_id(st->gbuf, edge->target_id);
+    if (!src || !tgt || !src->file_path || !tgt->file_path) {
+        return;
+    }
+    bool src_gone = cbm_ht_get(st->gone, src->file_path) != NULL;
+    bool tgt_gone = cbm_ht_get(st->gone, tgt->file_path) != NULL;
+    if (selector) {
+        if (src_gone != tgt_gone && strcmp(src->label, "Resource") == 0 &&
+            strcmp(tgt->label, "Resource") == 0) {
+            st->partners.insert(src_gone ? tgt->file_path : src->file_path);
+        }
+        return;
+    }
+    if (src_gone || !tgt_gone) {
+        return;
+    }
+    if (strcmp(tgt->label, "Module") != 0 || cbm_ht_get(st->deleted, tgt->file_path)) {
+        st->partners.insert(src->file_path);
+    }
+}
+
+/* Mark the partners of the changed and deleted files as changed too. Returns the number of files
+ * added. */
+static int incr_add_partners(const cbm_gbuf_t *gbuf, const cbm_file_info_t *files, int file_count,
+                             bool *is_changed, char *const *deleted, int deleted_count) {
+    int added = 0;
+    incr_partners_t st = {gbuf, cbm_ht_create(CBM_SZ_256), cbm_ht_create(CBM_SZ_64), {}};
+    for (int i = 0; st.gone && st.deleted && i < deleted_count; i++) {
+        if (deleted[i]) {
+            cbm_ht_set(st.gone, deleted[i], deleted[i]);
+            cbm_ht_set(st.deleted, deleted[i], deleted[i]);
+        }
+    }
+    for (int i = 0; st.gone && i < file_count; i++) {
+        if (is_changed[i]) {
+            cbm_ht_set(st.gone, files[i].rel_path, files[i].rel_path);
+        }
+    }
+    /* A partner's own definitions can have a third file. */
+    bool more = st.gone && st.deleted;
+    while (more) {
+        more = false;
+        st.partners.clear();
+        cbm_gbuf_foreach_edge(gbuf, incr_find_partner, &st);
+        for (int i = 0; !st.partners.empty() && i < file_count; i++) {
+            if (!is_changed[i] && st.partners.count(files[i].rel_path)) {
+                is_changed[i] = true;
+                cbm_ht_set(st.gone, files[i].rel_path, files[i].rel_path);
+                added++;
+                more = true;
+            }
+        }
+    }
+    cbm_ht_free(st.gone);
+    cbm_ht_free(st.deleted);
+    return added;
+}
+
+/* ── File nodes of the changed files ─────────────────────────────── */
+
+typedef struct {
+    std::string qn;
+    std::string props;
+} incr_file_history_t;
+
+/* The git history a File node carries (cbm_pipeline_githistory_apply), in the
+ * same form; the history pass does not run on an update. */
+static std::vector<incr_file_history_t> incr_file_history(const cbm_gbuf_t *gbuf,
+                                                          const char *project,
+                                                          const cbm_file_info_t *files, int count) {
+    std::vector<incr_file_history_t> out;
+    for (int i = 0; i < count; i++) {
+        char *qn = cbm_pipeline_fqn_compute(project, files[i].rel_path, "__file__");
+        const cbm_gbuf_node_t *node = qn ? cbm_gbuf_find_by_qn(gbuf, qn) : NULL;
+        const char *props = node ? node->properties_json : NULL;
+        if (props && strstr(props, "\"change_count\"")) {
+            yyjson_doc *doc = yyjson_read(props, strlen(props), 0);
+            yyjson_val *root = yyjson_doc_get_root(doc);
+            yyjson_val *modified = yyjson_obj_get(root, "last_modified");
+            yyjson_val *changes = yyjson_obj_get(root, "change_count");
+            if (yyjson_is_int(modified) && yyjson_is_int(changes)) {
+                char ext[CBM_SZ_64];
+                const char *stored = yyjson_get_str(yyjson_obj_get(root, "extension"));
+                cbm_json_escape(ext, (int)sizeof(ext), stored ? stored : "");
+                char buf[CBM_SZ_256];
+                int n = snprintf(buf, sizeof(buf),
+                                 "{\"extension\":\"%s\",\"last_modified\":%lld,"
+                                 "\"change_count\":%lld}",
+                                 ext, (long long)yyjson_get_sint(modified),
+                                 (long long)yyjson_get_sint(changes));
+                out.push_back({qn, cbm_json_props_checked(buf, n, sizeof(buf))});
+            }
+            yyjson_doc_free(doc);
+        }
+        free(qn);
+    }
+    return out;
+}
+
+/* Create the changed files' File nodes and folders again, history included. */
+static void incr_create_files(cbm_gbuf_t *gbuf, const char *project, const cbm_stem_marks_t *marks,
+                              const cbm_file_info_t *files, int count,
+                              const std::vector<incr_file_history_t> &history) {
+    const cbm_gbuf_node_t **branches = NULL;
+    int branch_count = 0;
+    cbm_gbuf_find_by_label(gbuf, "Branch", &branches, &branch_count);
+    std::string root = branch_count > 0 ? branches[0]->qualified_name : project;
+    cbm_pipeline_structure_files(gbuf, project, root.c_str(), marks, files, count);
+    for (const incr_file_history_t &h : history) {
+        const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(gbuf, h.qn.c_str());
+        if (node) {
+            (void)cbm_gbuf_node_set_properties_json((cbm_gbuf_node_t *)node, h.props.c_str());
+        }
+    }
 }
 
 /* ── Persist file hashes ─────────────────────────────────────────── */
@@ -724,107 +1019,151 @@ static void registry_visitor(const cbm_gbuf_node_t *node, void *userdata) {
                                     prefix_len, is_test);
 }
 
-/* Run parallel or sequential extract+resolve for changed files. */
-static void run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed_files, int ci) {
+/* Extract and resolve the changed files, by the route a full index of the
+ * project takes, and in its pass order. Saved edges are linked as soon as the
+ * definitions are back, before anything is resolved. */
+static void run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed_files, int ci,
+                                const cbm_file_info_t *files, int file_count, incr_edges_t *edges,
+                                int *relinked) {
     struct timespec t;
+
+    if (ci == 0) {
+        /* Deletions only: what stands may implement or override less now. */
+        *relinked += incr_relink_edges(edges, false);
+        (void)cbm_pipeline_implements_go(ctx);
+        (void)cbm_pipeline_override_explicit(ctx);
+        return;
+    }
+    CBMFileResult **cache = (CBMFileResult **)calloc((size_t)ci, sizeof(CBMFileResult *));
+    if (!cache) {
+        cbm_log_error("incremental.err", "phase", "cache_alloc");
+        return;
+    }
 
     /* Per-file LSP always runs (every mode). Cross-file LSP stays disabled in
      * incremental regardless (cbm_parallel_resolve is called with NULL
      * cross_registries below). */
-
-#define MIN_FILES_FOR_PARALLEL_INCR 50
     int worker_count = cbm_default_worker_count(true);
-    bool use_parallel = (worker_count > SKIP_ONE && ci > MIN_FILES_FOR_PARALLEL_INCR);
-
-    if (use_parallel) {
+    if (worker_count > SKIP_ONE && file_count > CBM_PIPELINE_MIN_FILES_FOR_PARALLEL) {
         cbm_log_info("incremental.mode", "mode", "parallel", "workers", itoa_buf(worker_count),
                      "changed", itoa_buf(ci));
 
         std::atomic<int64_t> shared_ids;
         atomic_init(&shared_ids, cbm_gbuf_next_id(ctx->gbuf));
 
-        CBMFileResult **cache = (CBMFileResult **)calloc(ci, sizeof(CBMFileResult *));
-        if (cache) {
-            cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-            cbm_parallel_extract(ctx, changed_files, ci, cache, &shared_ids, worker_count);
-            cbm_pipeline_sync_next_id(ctx->gbuf, &shared_ids);
-            cbm_log_info("pass.timing", "pass", "incr_extract", "elapsed_ms",
-                         itoa_buf((int)elapsed_ms(t)));
+        cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+        cbm_parallel_extract(ctx, changed_files, ci, cache, &shared_ids, worker_count);
+        cbm_pipeline_sync_next_id(ctx->gbuf, &shared_ids);
+        cbm_log_info("pass.timing", "pass", "incr_extract", "elapsed_ms",
+                     itoa_buf((int)elapsed_ms(t)));
 
-            cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-            cbm_build_registry_from_cache(ctx, changed_files, ci, cache);
-            cbm_log_info("pass.timing", "pass", "incr_registry", "elapsed_ms",
-                         itoa_buf((int)elapsed_ms(t)));
+        cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+        cbm_build_registry_from_cache(ctx, changed_files, ci, cache);
+        *relinked += incr_relink_edges(edges, false);
+        /* Both drew ids from the buffer's own counter: resolve workers must
+         * not hand them out again (see run_parallel_pipeline). */
+        atomic_store(&shared_ids, cbm_gbuf_next_id(ctx->gbuf));
+        cbm_log_info("pass.timing", "pass", "incr_registry", "elapsed_ms",
+                     itoa_buf((int)elapsed_ms(t)));
 
-            /* Incremental skips cross-file LSP precondition build — it would need
-             * all_defs from the full project, not just the changed slice. Per-file
-             * LSP (run inside cbm_extract_file) still fires; cross-file resolution
-             * is deferred to the next full re-index. Pass NULL/0/NULL to make the
-             * fused step in resolve_worker a no-op. (Correct incremental cross-file
-             * resolution requires the full-project def set — plan.md WS1B/WS1C.) */
-            cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-            cbm_parallel_resolve(ctx, changed_files, ci, cache, &shared_ids, worker_count, NULL, 0,
-                                 NULL, NULL /* module_def_index */,
-                                 NULL /* cross_registries — incremental skips Tier 2 prebuild */);
-            cbm_pipeline_sync_next_id(ctx->gbuf, &shared_ids);
-            cbm_log_info("pass.timing", "pass", "incr_resolve", "elapsed_ms",
-                         itoa_buf((int)elapsed_ms(t)));
+        /* Incremental skips cross-file LSP precondition build — it would need
+         * all_defs from the full project, not just the changed slice. Per-file
+         * LSP (run inside cbm_extract_file) still fires; cross-file resolution
+         * is deferred to the next full re-index. Pass NULL/0/NULL to make the
+         * fused step in resolve_worker a no-op. (Correct incremental cross-file
+         * resolution requires the full-project def set — plan.md WS1B/WS1C.) */
+        cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+        cbm_parallel_resolve(ctx, changed_files, ci, cache, &shared_ids, worker_count, NULL, 0,
+                             NULL, NULL /* module_def_index */,
+                             NULL /* cross_registries — incremental skips Tier 2 prebuild */);
+        cbm_pipeline_sync_next_id(ctx->gbuf, &shared_ids);
+        cbm_log_info("pass.timing", "pass", "incr_resolve", "elapsed_ms",
+                     itoa_buf((int)elapsed_ms(t)));
 
-            /* FastAPI Depends() edges: the sequential calls pass runs this
-             * itself; the parallel resolve does not (#2945). */
-            CBMFileResult **saved_cache = ctx->result_cache;
-            ctx->result_cache = cache;
-            cbm_pipeline_pass_fastapi_depends(ctx, changed_files, ci);
-            ctx->result_cache = saved_cache;
-
-            for (int j = 0; j < ci; j++) {
-                if (cache[j]) {
-                    cbm_free_result(cache[j]);
-                }
-            }
-            free(cache);
-        }
+        /* FastAPI Depends() edges: the sequential calls pass runs this
+         * itself; the parallel resolve does not (#2945). */
+        ctx->result_cache = cache;
+        cbm_pipeline_pass_fastapi_depends(ctx, changed_files, ci);
+        ctx->result_cache = NULL;
+        cbm_pipeline_infra_routes(ctx->gbuf, changed_files, cache, ci);
+        cbm_pipeline_pass_k8s(ctx, changed_files, ci);
     } else {
         cbm_log_info("incremental.mode", "mode", "sequential", "changed", itoa_buf(ci));
+        cbm_pipeline_set_pkgmap(cbm_pkgmap_build_from_repo(ctx->repo_path, files, file_count,
+                                                           ctx->project_name, ctx->excluded_dirs,
+                                                           ctx->excluded_count));
+        ctx->result_cache = cache;
         cbm_pipeline_pass_definitions(ctx, changed_files, ci);
+        *relinked += incr_relink_edges(edges, false);
+        cbm_pipeline_pass_k8s(ctx, changed_files, ci);
         cbm_pipeline_pass_calls(ctx, changed_files, ci);
         cbm_pipeline_pass_usages(ctx, changed_files, ci);
         cbm_pipeline_pass_semantic(ctx, changed_files, ci);
+        cbm_pipeline_infra_routes(ctx->gbuf, changed_files, cache, ci);
+        ctx->result_cache = NULL;
+    }
+    for (int j = 0; j < ci; j++) {
+        cbm_free_result(cache[j]);
+    }
+    free(cache);
+    if (worker_count <= SKIP_ONE || file_count <= CBM_PIPELINE_MIN_FILES_FOR_PARALLEL) {
+        /* As run_sequential_pipeline: this thread's parser must not outlive
+         * the allocator epoch it was made in (#773). */
+        cbm_destroy_thread_parser();
     }
 }
 
-/* Run post-extraction passes (tests, decorator tags, configlink). */
-static void run_postpasses(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed_files, int ci,
-                           const char *project) {
+static void postpass_decorator_tags(cbm_pipeline_ctx_t *ctx) {
+    cbm_pipeline_pass_decorator_tags(ctx->gbuf, ctx->project_name);
+}
+static void postpass_configlink(cbm_pipeline_ctx_t *ctx) {
+    cbm_pipeline_pass_configlink(ctx);
+}
+static void postpass_route_nodes(cbm_pipeline_ctx_t *ctx) {
+    cbm_pipeline_create_route_nodes(ctx->gbuf);
+}
+static void postpass_similarity(cbm_pipeline_ctx_t *ctx) {
+    cbm_pipeline_pass_similarity(ctx);
+}
+static void postpass_semantic_edges(cbm_pipeline_ctx_t *ctx) {
+    cbm_pipeline_pass_semantic_edges(ctx);
+}
+
+/* The full index's predump passes in its order (run_predump_passes); each
+ * reads the whole graph and settles on the same result when run again. */
+static void run_postpasses(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed_files, int ci) {
     struct timespec t;
 
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     cbm_pipeline_pass_tests(ctx, changed_files, ci);
     cbm_log_info("pass.timing", "pass", "incr_tests", "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
 
-    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-    cbm_pipeline_pass_decorator_tags(ctx->gbuf, project);
-    cbm_log_info("pass.timing", "pass", "incr_decorator_tags", "elapsed_ms",
-                 itoa_buf((int)elapsed_ms(t)));
-
-    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-    cbm_pipeline_pass_configlink(ctx);
-    cbm_log_info("pass.timing", "pass", "incr_configlink", "elapsed_ms",
-                 itoa_buf((int)elapsed_ms(t)));
-
-    /* SIMILAR_TO + SEMANTICALLY_RELATED edges only in moderate/full modes */
-    if (ctx->mode <= CBM_MODE_MODERATE) {
+    static const struct {
+        void (*fn)(cbm_pipeline_ctx_t *ctx);
+        const char *name;
+        bool not_in_fast;
+    } passes[] = {
+        {postpass_decorator_tags, "incr_decorator_tags", false},
+        {postpass_configlink, "incr_configlink", false},
+        {postpass_route_nodes, "incr_route_match", false},
+        {postpass_similarity, "incr_similarity", true},
+        {postpass_semantic_edges, "incr_semantic_edges", true},
+        {cbm_pipeline_pass_complexity, "incr_complexity", false},
+        /* Last: it reads the CALLS, USAGE and TESTS degree of every symbol.
+         * Every symbol is rescored, and a score that did not change leaves
+         * the node's properties untouched. */
+        {cbm_pipeline_pass_importance, "incr_importance", false},
+    };
+    for (const auto &pass : passes) {
+        if (pass.not_in_fast && ctx->mode == CBM_MODE_FAST) {
+            continue;
+        }
         cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-        cbm_pipeline_pass_similarity(ctx);
-        cbm_log_info("pass.timing", "pass", "incr_similarity", "elapsed_ms",
-                     itoa_buf((int)elapsed_ms(t)));
-
-        cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-        cbm_pipeline_pass_semantic_edges(ctx);
-        cbm_log_info("pass.timing", "pass", "incr_semantic_edges", "elapsed_ms",
-                     itoa_buf((int)elapsed_ms(t)));
+        pass.fn(ctx);
+        cbm_log_info("pass.timing", "pass", pass.name, "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
     }
 }
+
 /* Delete old DB and dump merged graph + hashes to disk.
  * Mode-skipped hash rows are preserved across the rebuild so subsequent
  * reindexes can correctly distinguish "never indexed" from "indexed but
@@ -1005,6 +1344,39 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     int old_cov_count = 0;
     (void)cbm_store_coverage_get(store, project, &old_cov, &old_cov_count);
 
+    struct timespec t;
+
+    /* Step 1: Load existing graph into RAM */
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+    cbm_gbuf_t *existing = cbm_gbuf_new(project, cbm_pipeline_repo_path(p));
+    int load_rc = cbm_gbuf_load_from_db(existing, db_path, project);
+    cbm_log_info("incremental.load_db", "rc", itoa_buf(load_rc), "nodes",
+                 itoa_buf(cbm_gbuf_node_count(existing)), "edges",
+                 itoa_buf(cbm_gbuf_edge_count(existing)), "elapsed_ms",
+                 itoa_buf((int)elapsed_ms(t)));
+
+    if (load_rc != 0) {
+        cbm_log_error("incremental.err", "msg", "load_db_failed");
+        cbm_gbuf_free(existing);
+        free(is_changed);
+        for (int i = 0; i < deleted_count; i++) {
+            free(deleted[i]);
+        }
+        free(deleted);
+        free_mode_skipped(mode_skipped, mode_skipped_count);
+        cbm_store_free_coverage(old_cov, old_cov_count);
+        cbm_store_close(store);
+        return CBM_NOT_FOUND;
+    }
+
+    /* See incr_find_partner. */
+    int partner_count =
+        incr_add_partners(existing, files, file_count, is_changed, deleted, deleted_count);
+    n_changed += partner_count;
+    if (partner_count > 0) {
+        cbm_log_info("incremental.partners", "files", itoa_buf(partner_count));
+    }
+
     /* Build list of changed files */
     cbm_file_info_t *changed_files =
         (n_changed > 0) ? (cbm_file_info_t *)malloc((size_t)n_changed * sizeof(cbm_file_info_t))
@@ -1029,70 +1401,48 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     cbm_log_info("incremental.reparse", "files", itoa_buf(ci));
     cbm_pipeline_set_files_reparsed(p, ci);
 
-    struct timespec t;
-
-    /* Step 1: Load existing graph into RAM */
-    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-    cbm_gbuf_t *existing = cbm_gbuf_new(project, cbm_pipeline_repo_path(p));
-    int load_rc = cbm_gbuf_load_from_db(existing, db_path, project);
-    cbm_log_info("incremental.load_db", "rc", itoa_buf(load_rc), "nodes",
-                 itoa_buf(cbm_gbuf_node_count(existing)), "edges",
-                 itoa_buf(cbm_gbuf_edge_count(existing)), "elapsed_ms",
-                 itoa_buf((int)elapsed_ms(t)));
-
-    if (load_rc != 0) {
-        cbm_log_error("incremental.err", "msg", "load_db_failed");
-        cbm_gbuf_free(existing);
-        free(changed_files);
-        for (int i = 0; i < deleted_count; i++) {
-            free(deleted[i]);
-        }
-        free(deleted);
-        free_mode_skipped(mode_skipped, mode_skipped_count);
-        cbm_store_free_coverage(old_cov, old_cov_count);
-        cbm_store_close(store);
-        return CBM_NOT_FOUND;
-    }
-
     cbm_store_close(store);
 
-    /* Snapshot inbound cross-file edges into changed files BEFORE purging, so
-     * the cascade delete doesn't permanently drop edges whose source lives in
-     * an unchanged (never-re-parsed) file. Re-linked after re-resolution. */
-    cbm_edge_capture_t edge_cap = {0};
-    edge_cap.gbuf = existing;
-    {
-        CBMHashTable *changed_paths =
-            cbm_ht_create(ci > 0 ? (size_t)ci * PAIR_LEN : (size_t)CBM_SZ_64);
-        for (int i = 0; i < ci; i++) {
-            cbm_ht_set(changed_paths, changed_files[i].rel_path, &changed_files[i]);
-        }
-        edge_cap.changed_paths = changed_paths;
-        cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-        cbm_gbuf_foreach_edge(existing, incr_capture_inbound_edge, &edge_cap);
-        edge_cap.changed_paths = NULL;
-        cbm_ht_free(changed_paths); /* keys borrowed from changed_files; not freed here */
-    }
-    cbm_log_info("incremental.edge_snapshot", "captured", itoa_buf(edge_cap.count), "elapsed_ms",
-                 itoa_buf((int)elapsed_ms(t)));
-
-    /* Step 2: Purge stale nodes, all files in one pass. Upstream #1300: say
-     * what is about to run, so that a stall here leaves a trace. */
-    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-    cbm_log_info("incremental.purge.start", "changed", itoa_buf(ci), "deleted",
-                 itoa_buf(deleted_count));
+    /* Take the edges the purge would break out of the graph; see the comment
+     * at incr_saved_edge_t. */
     std::vector<const char *> stale;
     for (int i = 0; i < ci; i++) {
         stale.push_back(changed_files[i].rel_path);
     }
     for (int i = 0; i < deleted_count; i++) {
-        stale.push_back(deleted[i]);
+        if (deleted[i]) {
+            stale.push_back(deleted[i]);
+        }
     }
+    std::vector<incr_file_history_t> history =
+        incr_file_history(existing, project, changed_files, ci);
+    incr_edges_t edges = {existing,
+                          cbm_ht_create((uint32_t)stale.size() * PAIR_LEN),
+                          cbm_pipeline_get_mode(p) != CBM_MODE_FAST,
+                          {},
+                          {}};
+    for (const char *path : stale) {
+        cbm_ht_set(edges.gone, path, (void *)path); /* key borrowed */
+    }
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+    int edges_out = cbm_gbuf_delete_edges_if(existing, incr_edge_leaves, &edges);
+    int captured = (int)edges.saved.size();
+    cbm_log_info("incremental.edge_snapshot", "captured", itoa_buf(captured), "dropped",
+                 itoa_buf(edges_out - captured), "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
+
+    /* Step 2: Purge stale nodes. Upstream #1300: say what is about to run, so
+     * that a stall here leaves a trace. */
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+    cbm_log_info("incremental.purge.start", "changed", itoa_buf(ci), "deleted",
+                 itoa_buf(deleted_count));
     int purged = cbm_gbuf_delete_by_files(existing, stale.data(), (int)stale.size());
     cbm_log_info("incremental.purge.progress", "files_done", itoa_buf((int)stale.size()),
                  "files_total", itoa_buf((int)stale.size()));
     cbm_log_info("incremental.purge", "elapsed_ms", itoa_buf((int)elapsed_ms(t)), "nodes",
                  itoa_buf(purged));
+    cbm_ht_free(edges.gone);
+    edges.gone = NULL;
+    stale.clear();
     for (int i = 0; i < deleted_count; i++) {
         free(deleted[i]);
     }
@@ -1148,28 +1498,10 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
         .namespace_map_partial = true, /* maps are built from changed files only */
     };
 
-    for (int i = 0; i < ci; i++) {
-        char *file_qn = cbm_pipeline_fqn_compute(project, changed_files[i].rel_path, "__file__");
-        if (file_qn) {
-            /* #994: the name must be the BASENAME with extension props,
-             * mirroring the full build's File node (pipeline.cpp) — upserts
-             * match by QN, so any other name here renames the node in place
-             * and the incremental graph diverges from a full build. */
-            const char *rel = changed_files[i].rel_path;
-            const char *slash = strrchr(rel, '/');
-            const char *basename = slash ? slash + SKIP_ONE : rel;
-            char props[CBM_SZ_256];
-            const char *ext = strrchr(basename, '.');
-            char ext_escaped[CBM_SZ_64]; /* filename slice: may hold a quote */
-            cbm_json_escape(ext_escaped, (int)sizeof(ext_escaped), ext ? ext : "");
-            int pn = snprintf(props, sizeof(props), "{\"extension\":\"%s\"}", ext_escaped);
-            cbm_gbuf_upsert_node(existing, "File", basename, file_qn, rel, 0, 0,
-                                 cbm_json_props_checked(props, pn, sizeof(props)));
-            free(file_qn);
-        }
-    }
+    incr_create_files(existing, project, &stem_marks, changed_files, ci, history);
 
-    run_extract_resolve(&ctx, changed_files, ci);
+    int relinked = 0;
+    run_extract_resolve(&ctx, changed_files, ci, files, file_count, &edges, &relinked);
     for (int i = 0; i < ci; ++i) {
         const char *digest = changed_digests.empty()
                                  ? nullptr
@@ -1178,8 +1510,13 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
             memcpy(changed_versions[(size_t)i]->sha256, digest, INCR_SOURCE_DIGEST_STRIDE);
         }
     }
-    cbm_pipeline_pass_k8s(&ctx, changed_files, ci);
-    run_postpasses(&ctx, changed_files, ci, project);
+    /* What was not there yet: the k8s resources, and the Routes only a
+     * standing edge needs. */
+    relinked += incr_relink_edges(&edges, true);
+    cbm_log_info("incremental.edge_relink", "relinked", itoa_buf(relinked), "captured",
+                 itoa_buf(captured));
+    run_postpasses(&ctx, changed_files, ci);
+    incr_drop_orphans(&edges, deleted_count > 0);
 
     /* Coverage rows (#963): merge = previous FAILURE rows for files NOT
      * re-extracted this run + this run's fresh entries (changed files replace
@@ -1249,29 +1586,6 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     cbm_pkgmap_free(cbm_pipeline_get_pkgmap());
     cbm_pipeline_set_pkgmap(NULL);
     cbm_pipeline_clear_nsmap();
-
-    /* Re-link inbound cross-file edges that the purge orphaned. Runs after
-     * re-resolution AND post-passes so the freshly re-created target nodes
-     * exist and nothing downstream clobbers the restored edges; insert_edge
-     * dedups, so any edge the resolver already recreated is a no-op. */
-    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-    int relinked = incr_restore_inbound_edges(existing, &edge_cap);
-    cbm_log_info("incremental.edge_relink", "relinked", itoa_buf(relinked), "captured",
-                 itoa_buf(edge_cap.count), "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
-    incr_free_edge_capture(&edge_cap);
-
-    /* Importance LAST — deliberately NOT inside run_postpasses. It reads the
-     * incoming CALLS/USAGE/TESTS degree of every symbol, and until the re-link
-     * above, a re-extracted symbol has lost every caller that lives in an
-     * unchanged file: scored there, a helper with 25 callers persists as 0.
-     * Every symbol is rescored (scores are global), but nodes outside the
-     * changed set already carry the key from the previous run:
-     * cbm_pipeline_importance_append_prop overwrites it in place, and leaves
-     * the properties untouched when the formatted score is unchanged. */
-    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-    cbm_pipeline_pass_importance(&ctx);
-    cbm_log_info("pass.timing", "pass", "incr_importance", "elapsed_ms",
-                 itoa_buf((int)elapsed_ms(t)));
 
     /* Step 7: Dump to disk (preserves mode-skipped hash rows so the next
      * reindex can correctly classify those files instead of seeing them

@@ -754,6 +754,30 @@ int cbm_parallel_resolve(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, 
  * Re-targets these edges to Route nodes for cross-service traversal. */
 void cbm_pipeline_create_route_nodes(cbm_gbuf_t *gb);
 
+/* True for an edge cbm_pipeline_create_route_nodes derives from the rest of
+ * the graph and no file writes: every DATA_FLOWS, and the HANDLES of the
+ * infra match, the prefix bridge, gRPC services and SvelteKit files. An
+ * incremental update drops these and runs the pass again. */
+bool cbm_pipeline_route_edge_is_derived(const cbm_gbuf_edge_t *edge);
+
+/* Above this many project files the parallel resolve runs. A full index and an
+ * update of the same project take the same route: the two resolve names from
+ * different evidence, so an edited file took other USAGE, WRITES and INHERITS
+ * targets from the sequential passes than its full index had. */
+enum { CBM_PIPELINE_MIN_FILES_FOR_PARALLEL = 50 };
+
+/* Create the File node of every listed file with its Folder chain and the
+ * CONTAINS_FOLDER / CONTAINS_FILE edges; what exists already stays. `root_qn`
+ * is the node that holds the top-level entries (Branch, else Project). */
+void cbm_pipeline_structure_files(cbm_gbuf_t *gbuf, const char *project, const char *root_qn,
+                                  const cbm_stem_marks_t *marks, const cbm_file_info_t *files,
+                                  int file_count);
+
+/* Route nodes and INFRA_MAPS edges the config files' extraction results
+ * declare (topic/queue bindings, exposed endpoint URLs). */
+void cbm_pipeline_infra_routes(cbm_gbuf_t *gbuf, const cbm_file_info_t *files,
+                               CBMFileResult **result_cache, int file_count);
+
 /* A client interface method's declared request (Retrofit @GET("v1/x"),
  * CBMDefinition.client_route_path): an HTTP_CALLS edge from func_id to the
  * __route__<METHOD>__<path> Route. Emitted at definition time by both

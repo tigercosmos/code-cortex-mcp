@@ -1064,6 +1064,7 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
         }
 
         /* Resolve each call */
+        cbm_gbuf_set_edge_writer(ctx->gbuf, NULL, rel);
         CBMHashTable *lsp_idx = seq_lsp_idx_build(result);
         for (int c = 0; c < result->calls.count; c++) {
             CBMCall *call = &result->calls.items[c];
@@ -1080,6 +1081,7 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
             }
         }
         seq_lsp_idx_free(lsp_idx);
+        cbm_gbuf_set_edge_writer(ctx->gbuf, NULL, NULL);
         cbm_registry_include_scope_end();
 
         free(module_qn);
