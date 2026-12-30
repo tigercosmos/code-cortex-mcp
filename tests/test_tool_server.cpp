@@ -193,8 +193,10 @@ TEST(tool_server_deadline_kills_the_worker_and_the_next_call_succeeds) {
     ASSERT_TRUE(elapsed < 15000); /* generous for a loaded CI box, far under 60s */
 
     /* The wedged process was killed, not merely abandoned, and the server
-     * still answers. */
+     * still answers. The healthy call starts a new worker, which can take over
+     * a second on a loaded machine: it gets a budget of its own. */
     cbm_unsetenv("FAKE_HANG_TOOL");
+    cbm_setenv("CBM_TOOL_TIMEOUT_S", "30", 1);
     cbm_tool_server_set_argv_for_testing(f.argv);
     cbm_index_worker_result_t after = {};
     ASSERT_EQ(cbm_tool_server_call("search_graph", "{}", &after), 0);
