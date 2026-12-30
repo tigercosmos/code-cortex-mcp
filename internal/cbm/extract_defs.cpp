@@ -7937,6 +7937,43 @@ static const char *go_value_type_text(CBMArena *a, TSNode spec, const char *sour
     return text && pointer ? cbm_arena_sprintf(a, "*%s", text) : text;
 }
 
+/* The Variable of one Go var/const spec. In a const block a spec with neither
+ * type nor value repeats the previous spec's (`A Kind = iota; B; C`). */
+static void extract_go_spec(CBMExtractCtx *ctx, TSNode spec, bool is_const, const char **repeated) {
+    CBMArena *a = ctx->arena;
+    bool bare = is_const && ts_node_is_null(ts_node_child_by_field_name(spec, TS_FIELD("type"))) &&
+                ts_node_is_null(ts_node_child_by_field_name(spec, TS_FIELD("value")));
+    const char *vtype = bare ? *repeated : go_value_type_text(a, spec, ctx->source);
+    *repeated = vtype;
+    TSNode vname = ts_node_child_by_field_name(spec, TS_FIELD("name"));
+    if (ts_node_is_null(vname)) {
+        return;
+    }
+    int before = ctx->result->defs.count;
+    push_var_def(ctx, cbm_node_text(a, vname, ctx->source), spec);
+    /* The value's type reaches other files (pkg.V.Method()), never the graph
+     * (CBMDefinition.value_type). */
+    if (vtype && ctx->result->defs.count == before + 1) {
+        ctx->result->defs.items[before].value_type = vtype;
+    }
+}
+
+/* Go: the specs of a declaration are its children, except that a parenthesized
+ * `var ( a = 1; b = 2 )` nests them under a var_spec_list (there is no
+ * const_spec_list; upstream 375e9e1c). */
+static void extract_go_vars(CBMExtractCtx *ctx, TSNode node, const char **repeated) {
+    uint32_t n = ts_node_named_child_count(node);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode child = ts_node_named_child(node, i);
+        const char *ck = ts_node_type(child);
+        if (strcmp(ck, "var_spec_list") == 0) {
+            extract_go_vars(ctx, child, repeated); /* the grammar nests one level only */
+        } else if (strcmp(ck, "var_spec") == 0 || strcmp(ck, "const_spec") == 0) {
+            extract_go_spec(ctx, child, strcmp(ck, "const_spec") == 0, repeated);
+        }
+    }
+}
+
 static void extract_vars_mainstream(CBMExtractCtx *ctx, TSNode node, CBMArena *a,
                                     const char *kind) {
     (void)kind;
@@ -7949,31 +7986,8 @@ static void extract_vars_mainstream(CBMExtractCtx *ctx, TSNode node, CBMArena *a
         break;
     }
     case CBM_LANG_GO: {
-        uint32_t n = ts_node_named_child_count(node);
-        /* In a const block a spec with neither type nor value repeats the
-         * previous spec's (`A Kind = iota; B; C`). */
         const char *repeated = NULL;
-        for (uint32_t i = 0; i < n; i++) {
-            TSNode child = ts_node_named_child(node, i);
-            const char *ck = ts_node_type(child);
-            if (strcmp(ck, "var_spec") == 0 || strcmp(ck, "const_spec") == 0) {
-                bool bare = strcmp(ck, "const_spec") == 0 &&
-                            ts_node_is_null(ts_node_child_by_field_name(child, TS_FIELD("type"))) &&
-                            ts_node_is_null(ts_node_child_by_field_name(child, TS_FIELD("value")));
-                const char *vtype = bare ? repeated : go_value_type_text(a, child, ctx->source);
-                repeated = vtype;
-                TSNode vname = ts_node_child_by_field_name(child, TS_FIELD("name"));
-                if (!ts_node_is_null(vname)) {
-                    int before = ctx->result->defs.count;
-                    push_var_def(ctx, cbm_node_text(a, vname, ctx->source), child);
-                    /* The value's type reaches other files (pkg.V.Method()),
-                     * never the graph (CBMDefinition.value_type). */
-                    if (vtype && ctx->result->defs.count == before + 1) {
-                        ctx->result->defs.items[before].value_type = vtype;
-                    }
-                }
-            }
-        }
+        extract_go_vars(ctx, node, &repeated);
         break;
     }
     case CBM_LANG_JAVASCRIPT:

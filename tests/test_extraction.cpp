@@ -7054,6 +7054,69 @@ static const CBMCall *find_call_by_callee(CBMFileResult *r, const char *callee) 
     return NULL;
 }
 
+/* Grouped `var ( ... )` nests its specs under var_spec_list; they were skipped,
+ * so only single-spec vars and const groups got a Variable. */
+TEST(go_grouped_var_specs_mint_variables) {
+    CBMFileResult *r = extract("package main\n" /* 1 */
+                               "var (\n"        /* 2 */
+                               "\tA = 1\n"      /* 3 */
+                               "\tB = \"x\"\n"  /* 4 */
+                               ")\n"            /* 5 */
+                               "const (\n"      /* 6 */
+                               "\tC = 1\n"      /* 7 */
+                               "\tD = 2\n"      /* 8 */
+                               ")\n"            /* 9 */
+                               "var E = 3\n",   /* 10 */
+                               CBM_LANG_GO, "t", "vars.go");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    static const struct {
+        const char *name;
+        int line;
+    } want[] = {{"A", 3}, {"B", 4}, {"C", 7}, {"D", 8}, {"E", 10}};
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        const CBMDefinition *d = find_def_by_name(r, want[i].name);
+        ASSERT_NOT_NULL(d);
+        ASSERT_STR_EQ(d->label, "Variable");
+        ASSERT_EQ(d->start_line, want[i].line);
+        ASSERT_EQ(d->end_line, want[i].line);
+    }
+    ASSERT_EQ(count_defs_with_label(r, "Variable"), 5);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Upstream #2539: sarama's NewConsumerGroup takes a consumer group ID, never a topic,
+ * so its string argument must not be offered as the call's topic. */
+TEST(go_sarama_consumer_group_id_is_not_a_topic) {
+    CBMFileResult *r = extract("package main\n\n"
+                               "import (\n"
+                               "\t\"github.com/IBM/sarama\"\n"
+                               "\tsar \"github.com/Shopify/sarama\"\n"
+                               "\t\"example.com/app/other\"\n"
+                               ")\n\n"
+                               "func run() {\n"
+                               "\tsarama.NewConsumerGroup(nil, \"ledger-group\", nil)\n"
+                               "\tsar.NewConsumerGroupFromClient(\"audit-group\", nil)\n"
+                               "\tother.NewConsumerGroup(nil, \"not-sarama\", nil)\n"
+                               "}\n",
+                               CBM_LANG_GO, "t", "main.go");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMCall *own = find_call_by_callee(r, "sarama.NewConsumerGroup");
+    const CBMCall *aliased = find_call_by_callee(r, "sar.NewConsumerGroupFromClient");
+    const CBMCall *other = find_call_by_callee(r, "other.NewConsumerGroup");
+    ASSERT_NOT_NULL(own);
+    ASSERT_NOT_NULL(aliased);
+    ASSERT_NOT_NULL(other);
+    ASSERT_NULL(own->first_string_arg);
+    ASSERT_NULL(aliased->first_string_arg);
+    /* A project package's function of that name keeps its argument. */
+    ASSERT_NOT_NULL(other->first_string_arg);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* tree-sitter lists a comment inside an argument list as a named child; it is
  * not an argument. A Java call whose argument list opened with a slash-star
  * comment handed the comment text to the Route pass as a URL (upstream: three
@@ -14311,6 +14374,8 @@ SUITE(extraction) {
     RUN_TEST(go_function);
     RUN_TEST(go_struct);
     RUN_TEST(go_interface);
+    RUN_TEST(go_grouped_var_specs_mint_variables);
+    RUN_TEST(go_sarama_consumer_group_id_is_not_a_topic);
     RUN_TEST(zig_function);
     RUN_TEST(c_function);
     RUN_TEST(c_function_return_type_preserves_pointer_and_qualifier);

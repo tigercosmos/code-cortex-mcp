@@ -2226,6 +2226,32 @@ static const char *route_path_with_group_prefix(CBMExtractCtx *ctx, TSNode node,
     return (gp && gp[0]) ? route_path_with_prefix(ctx->arena, gp, path) : path;
 }
 
+/* sarama's NewConsumerGroup / NewConsumerGroupFromClient take a consumer group
+ * ID, never a topic (upstream 59a9058b). True for such a call on a package this
+ * file imports from a sarama module, under whatever name. A project package's
+ * function of the same name is another matter. */
+static bool go_consumer_group_id_call(const CBMExtractCtx *ctx, const char *callee) {
+    if (ctx->language != CBM_LANG_GO || !callee) {
+        return false;
+    }
+    const char *dot = strchr(callee, '.');
+    if (!dot || (strcmp(dot, ".NewConsumerGroup") != 0 &&
+                 strcmp(dot, ".NewConsumerGroupFromClient") != 0)) {
+        return false;
+    }
+    size_t root_len = (size_t)(dot - callee);
+    const CBMImportArray *imports = &ctx->result->imports;
+    for (int i = 0; i < imports->count; i++) {
+        const CBMImport *imp = &imports->items[i];
+        if (imp->local_name && imp->module_path && strlen(imp->local_name) == root_len &&
+            strncmp(imp->local_name, callee, root_len) == 0 &&
+            strstr(imp->module_path, "sarama") != NULL) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Extract URL/topic from keyword or positional args.
 static const char *extract_url_or_topic_arg(CBMExtractCtx *ctx, TSNode args) {
     uint32_t nc = ts_node_named_child_count(args);
@@ -2845,8 +2871,11 @@ void handle_calls(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Walk
                 args = swift_call_args(node);
             }
             if (!ts_node_is_null(args)) {
-                call.first_string_arg = route_path_with_group_prefix(
-                    ctx, node, call.callee_name, extract_url_or_topic_arg(ctx, args));
+                call.first_string_arg =
+                    go_consumer_group_id_call(ctx, call.callee_name)
+                        ? NULL
+                        : route_path_with_group_prefix(ctx, node, call.callee_name,
+                                                       extract_url_or_topic_arg(ctx, args));
                 /* A Go ServeMux pattern names its method or host before the
                  * slash ("POST /v1/x", upstream #2537) and keeps its handler. */
                 if (call.first_string_arg &&
