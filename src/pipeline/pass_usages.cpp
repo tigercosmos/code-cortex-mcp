@@ -98,7 +98,7 @@ static int build_import_map_from_cache(cbm_pipeline_ctx_t *ctx, const CBMFileRes
 
     for (int i = 0; i < result->imports.count; i++) {
         const CBMImport *imp = &result->imports.items[i];
-        if (!imp->local_name || !imp->local_name[0] || !imp->module_path) {
+        if (!imp->local_name || !imp->local_name[0] || !imp->module_path || imp->function_scope) {
             continue;
         }
         char *target_qn = cbm_pipeline_fqn_module(ctx->project_name, imp->module_path);

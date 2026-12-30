@@ -22305,12 +22305,50 @@ TEST(pipeline_python_call_through_a_package_is_no_method) {
     PASS();
 }
 
+/* An import inside a def binds in that def and nowhere else (upstream 77e489d3):
+ * it types the constructor result there, it shadows a module-level name, and a
+ * sibling def that imports the name from elsewhere gets its own class. A
+ * decorated function, which the LSP cannot type, keeps its name-based edge
+ * (upstream ab6aa4c4). */
+TEST(pipeline_python_function_local_import_binds_in_its_def) {
+    static const char *const files[] = {"store.py", "other.py", "local.py", "shadow.py", "deco.py"};
+    static const char *const contents[] = {
+        "class Store:\n    def load(self, key):\n        return key\n\n"
+        "    def load_try(self, key):\n        return key\n",
+        "class Other:\n    def load(self, key):\n        return key\n\n\n"
+        "class Store:\n    def load(self, key):\n        return key\n",
+        "def use_local():\n    from store import Store\n\n    s = Store()\n    return s.load(1)\n\n\n"
+        "def use_try():\n    try:\n        from store import Store\n\n        s = Store()\n"
+        "        items = s.load_try(1)\n    except Exception:\n        return None\n"
+        "    return items\n\n\n"
+        "def use_other():\n    from other import Store\n\n    s = Store()\n    return s.load(1)\n\n\n"
+        "def no_import():\n    s = Store()\n    return s.load(1)\n",
+        "from other import Other\n\n\ndef module_level():\n    return Other().load(1)\n\n\n"
+        "def shadowed():\n    from store import Store as Other\n\n    return Other().load(1)\n",
+        "def wrap(fn):\n    return fn\n\n\n@wrap\ndef decorated_job():\n    return 1\n\n\n"
+        "def run():\n    from deco import decorated_job\n\n    return decorated_job()\n"};
+    static const char *const want[][3] = {
+        {"local.use_local", "load", "store.Store.load"},
+        {"local.use_try", "load_try", "store.Store.load_try"},
+        {"local.use_other", "load", "other.Store.load"},
+        {"local.no_import", "load", ""},
+        {"shadow.module_level", "load", "other.Other.load"},
+        {"shadow.shadowed", "load", ""},
+        {"deco.run", "decorated_job", "deco.decorated_job"}};
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        ASSERT_TRUE(py_fixture_expect(files, contents, 5, want[i][0], "CALLS", want[i][1],
+                                      want[i][2]));
+    }
+    PASS();
+}
+
 SUITE(pipeline) {
     RUN_TEST(pipeline_python_bare_call_skips_method_guess);
     RUN_TEST(pipeline_python_class_body_call_keeps_sibling_method);
     RUN_TEST(pipeline_python_bare_reference_never_binds_a_method);
     RUN_TEST(pipeline_python_import_never_binds_a_method);
     RUN_TEST(pipeline_python_call_through_a_package_is_no_method);
+    RUN_TEST(pipeline_python_function_local_import_binds_in_its_def);
     /* end of the Python resolution block */
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound);
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound_parallel);

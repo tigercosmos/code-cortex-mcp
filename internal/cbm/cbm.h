@@ -365,15 +365,18 @@ typedef struct {
      * segment, not a binding the file can call through (#1128). Default false. */
     bool local_name_synthesized;
     bool type_checking_only; // Python: under a module-level `if TYPE_CHECKING:`
+    bool function_scope;     // Python: inside a def body; binds a local of that def only
 } CBMImport;
 
-/* True when an import binds its local name at runtime. A Python import under
- * `if TYPE_CHECKING:` exists for annotations only: a call through that name
- * cannot happen, so no CALLS import map may bind it (an import_map edge
- * through it would be fabricated by construction). THE one rule every CALLS
- * import-map builder applies. */
+/* True when an import binds its local name in the module scope at runtime. A
+ * Python import under `if TYPE_CHECKING:` exists for annotations only: a call
+ * through that name cannot happen. An import inside a def binds a local of
+ * that def: a call elsewhere in the file never goes through it. No CALLS
+ * import map may bind either (an import_map edge through it would be
+ * fabricated by construction); the Python LSP binds both where they stand. THE
+ * one rule every CALLS import-map builder applies. */
 static inline bool cbm_import_binds_runtime_name(const CBMImport *imp) {
-    return imp && !imp->type_checking_only;
+    return imp && !imp->type_checking_only && !imp->function_scope;
 }
 
 typedef struct {

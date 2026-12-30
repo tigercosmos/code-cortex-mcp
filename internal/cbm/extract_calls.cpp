@@ -2741,7 +2741,9 @@ static bool python_receiver_is_exempt(CBMExtractCtx *ctx, TSNode receiver) {
      * corpus, so this stays O(file). */
     for (int i = 0; i < ctx->result->imports.count; i++) {
         const char *local_name = ctx->result->imports.items[i].local_name;
-        if (local_name && node_text_equals(root, ctx->source, local_name)) {
+        /* A def's own import binds no root elsewhere in the file. */
+        if (local_name && !ctx->result->imports.items[i].function_scope &&
+            node_text_equals(root, ctx->source, local_name)) {
             return true;
         }
     }

@@ -92,7 +92,10 @@ static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path,
 
         for (int i = 0; i < result->imports.count; i++) {
             const CBMImport *imp = &result->imports.items[i];
-            if (!imp->local_name || !imp->local_name[0] || !imp->module_path) {
+            /* A def's own import binds no file-wide name; the parallel map
+             * (cbm_import_binds_runtime_name) skips it as well. */
+            if (!imp->local_name || !imp->local_name[0] || !imp->module_path ||
+                imp->function_scope) {
                 continue;
             }
             char *target_qn = cbm_pipeline_fqn_module(ctx->project_name, imp->module_path);

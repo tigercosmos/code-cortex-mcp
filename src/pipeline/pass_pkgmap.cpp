@@ -1970,7 +1970,9 @@ bool cbm_python_import_binding_contradicts(const CBMImportArray *imports, const 
     bool bound = false;
     for (int i = 0; i < imports->count; i++) {
         const CBMImport *imp = &imports->items[i];
-        if (!imp->local_name || !imp->module_path || strlen(imp->local_name) != root_len ||
+        /* A def's own import says nothing about the name elsewhere in the file. */
+        if (!imp->local_name || !imp->module_path || imp->function_scope ||
+            strlen(imp->local_name) != root_len ||
             strncmp(imp->local_name, callee_name, root_len) != 0) {
             continue;
         }

@@ -290,6 +290,42 @@ static void py_bind_dotted_prefixes(PyLSPContext* ctx, const char* qn) {
     }
 }
 
+/* The type an import binds its local name to. */
+static const CBMType* py_import_type(PyLSPContext* ctx, const char* local, const char* qn) {
+    // `from X import Y` binds NAMED(X.Y): attribute resolution upgrades it to
+    // the module, class or function the registry holds. An ALIASED binding
+    // (`from X import Y as Z`, `import a.b as z`) has a dotted path as well,
+    // and the CBMImport shape cannot tell the two apart, but NAMED covers
+    // both. Binding MODULE there lost the CALLS edge of `g()` under `from m
+    // import f as g` (#988).
+    if (import_is_from_style(local, qn) || strchr(qn, '.') != NULL) {
+        return cbm_type_named(ctx->arena, qn);
+    }
+    // `import X` / `import X as Y` (single segment).
+    return cbm_type_module(ctx->arena, qn);
+}
+
+/* True when only imports inside a def bind `local` in this file. */
+static bool py_import_is_function_local(const PyLSPContext* ctx, const char* local) {
+    bool seen = false;
+    for (int i = 0; ctx->file_imports && i < ctx->file_imports->count; i++) {
+        const CBMImport* imp = &ctx->file_imports->items[i];
+        if (!imp->local_name || strcmp(imp->local_name, local) != 0) continue;
+        if (!imp->function_scope) return false;
+        seen = true;
+    }
+    return seen;
+}
+
+/* `qn` ends in the import path (leading dots of a relative one skipped). */
+static bool py_qn_spells_path(const char* qn, const char* path) {
+    while (*path == '.') path++;
+    size_t qn_len = strlen(qn);
+    size_t len = strlen(path);
+    return len > 0 && len <= qn_len && strcmp(qn + qn_len - len, path) == 0 &&
+           (len == qn_len || qn[qn_len - len - 1] == '.');
+}
+
 void py_lsp_bind_imports(PyLSPContext* ctx) {
     if (!ctx || !ctx->current_scope) return;
     CBMScope* runtime_scope = ctx->current_scope;
@@ -302,6 +338,8 @@ void py_lsp_bind_imports(PyLSPContext* ctx) {
         // concrete name — skip the scope insertion. Phase 9 cross-file
         // logic will use the import map directly to find re-exports.
         if (strcmp(local, "*") == 0) continue;
+        // A def's own import binds where it stands (py_bind_local_import).
+        if (py_import_is_function_local(ctx, local)) continue;
 
         /* A name only `if TYPE_CHECKING:` imports (#1277) binds into the
          * annotation-only frame: an annotation resolves through it, a runtime
@@ -315,27 +353,7 @@ void py_lsp_bind_imports(PyLSPContext* ctx) {
             ctx->current_scope = ctx->annotation_scope;
         }
 
-        const CBMType* t;
-        if (import_is_from_style(local, qn)) {
-            // `from X import Y` — bind Y to NAMED(X.Y). Phase 6 attribute
-            // resolution checks the registry to upgrade to MODULE / class
-            // / function as appropriate.
-            t = cbm_type_named(ctx->arena, qn);
-        } else if (strchr(qn, '.') != NULL) {
-            // Dotted path whose tail does NOT match the local name: an
-            // ALIASED binding — `from X import Y as Z` (Z names function/
-            // class X.Y) or `import a.b as z` (z names module a.b). The
-            // CBMImport shape cannot distinguish the two, but NAMED(qn)
-            // covers both: phase 6 upgrades it to the registered function/
-            // class for the from-import and to MODULE for the module alias.
-            // Binding MODULE here made `g()` calls on `from m import f as g`
-            // resolve as calls on a module — lsp=MISS, and the whole CALLS
-            // edge was lost (#988).
-            t = cbm_type_named(ctx->arena, qn);
-        } else {
-            // `import X` / `import X as Y` (single segment) — MODULE(X).
-            t = cbm_type_module(ctx->arena, qn);
-        }
+        const CBMType* t = py_import_type(ctx, local, qn);
         py_scope_bind(ctx, local, t);
         // Always walk the dotted prefix chain. The CBMImport shape
         // can't distinguish `import a.b.c` from `from a.b import c`
@@ -1891,11 +1909,85 @@ const CBMType* cbm_py_lsp_test_eval(PyLSPContext* ctx, TSNode node) {
 }
 #endif
 
+/* Bind one name of an import statement inside a def in the current scope
+ * (upstream #2285). The import map holds what the pipeline resolved each
+ * import to, without the path it was written with. So when the file imports
+ * the name from one path only, its one target is the answer; otherwise the
+ * target has to spell this statement's path. No answer binds UNKNOWN, which
+ * keeps a module-level symbol of the same name out of this def. */
+static void py_bind_local_import_name(PyLSPContext* ctx, const char* local, const char* path) {
+    bool recorded = false;
+    bool one_path = true;
+    for (int i = 0; ctx->file_imports && i < ctx->file_imports->count; i++) {
+        const CBMImport* imp = &ctx->file_imports->items[i];
+        if (!imp->local_name || !imp->module_path || strcmp(imp->local_name, local) != 0) continue;
+        if (strcmp(imp->module_path, path) == 0) recorded = true;
+        else one_path = false;
+    }
+    const char* found = NULL;
+    bool ambiguous = false;
+    for (int i = 0; recorded && i < ctx->import_count; i++) {
+        const char* qn = ctx->import_module_qns[i];
+        if (!qn || strcmp(ctx->import_local_names[i], local) != 0) continue;
+        if (!one_path && !py_qn_spells_path(qn, path)) continue;
+        if (found && strcmp(found, qn) != 0) ambiguous = true;
+        found = qn;
+    }
+    if (!found || ambiguous) {
+        py_scope_bind(ctx, local, cbm_type_unknown());
+        return;
+    }
+    py_scope_bind(ctx, local, py_import_type(ctx, local, found));
+    py_bind_dotted_prefixes(ctx, found);
+}
+
+/* An import statement inside a def. Names and paths are spelled as
+ * extract_imports.cpp records them. */
+static void py_bind_local_import(PyLSPContext* ctx, TSNode stmt) {
+    TSNode module = ts_node_child_by_field_name(stmt, "module_name", 11);
+    const char* prefix = ts_node_is_null(module) ? NULL : py_node_text(ctx, module);
+    PyKids kids = py_kids(ctx->arena, stmt);
+    for (uint32_t i = 0; i < kids.n && !ctx->eval_failure; i++) {
+        TSNode name_node = py_kid(&kids, i);
+        if (!ts_node_is_null(module) && ts_node_eq(name_node, module)) continue;
+        TSNode alias = {};
+        if (strcmp(ts_node_type(name_node), "aliased_import") == 0) {
+            alias = ts_node_child_by_field_name(name_node, "alias", 5);
+            name_node = ts_node_child_by_field_name(name_node, "name", 4);
+            if (ts_node_is_null(name_node)) continue;
+        } else if (strcmp(ts_node_type(name_node), "dotted_name") != 0) {
+            continue;
+        }
+        const char* name = py_node_text(ctx, name_node);
+        if (!name) continue;
+        const char* leaf = strrchr(name, '.');
+        const char* local = !ts_node_is_null(alias) ? py_node_text(ctx, alias)
+                            : leaf                  ? leaf + 1
+                                                    : name;
+        const char* path = name;
+        if (prefix) {
+            size_t len = strlen(prefix);
+            bool dots = len > 0 && prefix[len - 1] == '.';
+            path = cbm_arena_sprintf(ctx->arena, "%s%s%s", prefix, dots ? "" : ".", name);
+        }
+        if (local && path) py_bind_local_import_name(ctx, local, path);
+    }
+}
+
 /* ── statement processing: bind from assignments, for-loops, with-as ──── */
 
 static void py_process_statement(PyLSPContext* ctx, TSNode node) {
     if (!ctx || ctx->eval_failure || ts_node_is_null(node)) return;
     const char* k = ts_node_type(node);
+
+    if (strcmp(k, "import_statement") == 0 || strcmp(k, "import_from_statement") == 0) {
+        /* Module-level imports are bound up front (py_lsp_bind_imports). */
+        if (ctx->enclosing_func_qn && ctx->file_module_qn &&
+            strcmp(ctx->enclosing_func_qn, ctx->file_module_qn) != 0) {
+            py_bind_local_import(ctx, node);
+        }
+        return;
+    }
 
     if (strcmp(k, "assignment") == 0) {
         TSNode left = ts_node_child_by_field_name(node, "left", 4);

@@ -451,6 +451,51 @@ static void process_py_type_checking_block(CBMExtractCtx *ctx, TSNode if_node) {
     py_drop_rebound_imports(&ctx->result->imports, first, mark, star);
 }
 
+/* An import inside a def body binds a local of that def (upstream #2285).
+ * Record every one, at any depth of the body, flagged function_scope: no
+ * module-scope import map binds it, and the Python LSP binds it where the
+ * statement stands. A name a module-level import binds as well stays
+ * unrecorded, because per-name consumers would mix up the two bindings. Each
+ * (name, path) pair is kept once. Iterative: deep nesting must not exhaust the
+ * stack. */
+static void py_record_function_imports(CBMExtractCtx *ctx) {
+    CBMImportArray *imports = &ctx->result->imports;
+    int module_count = imports->count;
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    for (bool walking = true; walking;) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        bool is_def = strcmp(ts_node_type(node), "function_definition") == 0;
+        if (is_def) {
+            TSNode body = ts_node_child_by_field_name(node, TS_FIELD("body"));
+            if (!ts_node_is_null(body)) {
+                (void)py_record_subtree_imports(ctx, body);
+            }
+        }
+        if (!is_def && ts_tree_cursor_goto_first_child(&cursor)) {
+            continue;
+        }
+        while (walking && !ts_tree_cursor_goto_next_sibling(&cursor)) {
+            walking = ts_tree_cursor_goto_parent(&cursor);
+        }
+    }
+    ts_tree_cursor_delete(&cursor);
+    int keep = module_count;
+    for (int i = module_count; i < imports->count; i++) {
+        CBMImport imp = imports->items[i];
+        bool skip = !imp.local_name || !imp.module_path;
+        for (int j = 0; j < keep && !skip; j++) {
+            const CBMImport *seen = &imports->items[j];
+            skip = seen->local_name && strcmp(imp.local_name, seen->local_name) == 0 &&
+                   (j < module_count || strcmp(imp.module_path, seen->module_path) == 0);
+        }
+        if (!skip) {
+            imp.function_scope = true;
+            imports->items[keep++] = imp;
+        }
+    }
+    imports->count = keep;
+}
+
 static void parse_python_imports(CBMExtractCtx *ctx) {
     TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
     if (!ts_tree_cursor_goto_first_child(&cursor)) {
@@ -466,6 +511,7 @@ static void parse_python_imports(CBMExtractCtx *ctx) {
         }
     } while (ts_tree_cursor_goto_next_sibling(&cursor));
     ts_tree_cursor_delete(&cursor);
+    py_record_function_imports(ctx);
 }
 
 // --- ES module imports (JS/TS/TSX) ---
