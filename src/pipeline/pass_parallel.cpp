@@ -548,6 +548,8 @@ static void build_def_props(char *buf, size_t bufsize, const CBMDefinition *def)
     /* A Retrofit client request (upstream a031122a); the route pass turns it
      * into an HTTP_CALLS edge. Early for the same reason. */
     append_json_string(buf, bufsize, &pos, "client_route_path", def->client_route_path);
+    /* A .proto service's full name; the route pass reads it. */
+    append_json_string(buf, bufsize, &pos, CBM_PROP_GRPC_SERVICE, def->grpc_service);
     append_json_string(buf, bufsize, &pos, "signature", def->signature);
     append_json_string(buf, bufsize, &pos, "return_type", def->return_type);
     append_json_string(buf, bufsize, &pos, "parent_class", def->parent_class);
@@ -828,7 +830,8 @@ static char *pp_props_buf(const CBMDefinition *def, char *stack, size_t *size) {
         need += strlen("variants") + strlen(def->variants) + PP_JSON_FIELD_OVERHEAD;
     }
     need += pp_str_field_len(CBM_PROP_GENERATED, def->generated) +
-            pp_str_field_len("client_route_path", def->client_route_path);
+            pp_str_field_len("client_route_path", def->client_route_path) +
+            pp_str_field_len(CBM_PROP_GRPC_SERVICE, def->grpc_service);
     need += pp_str_field_len("signature", def->signature) +
             pp_str_field_len("return_type", def->return_type) +
             pp_str_field_len("parent_class", def->parent_class) +
@@ -2267,20 +2270,16 @@ bool extract_grpc_service_method(const char *callee, char *service, size_t srv_s
     }
     snprintf(method, meth_sz, "%s", last_dot + SKIP_ONE);
 
-    /* Extract service name: everything before the last dot, stripped of prefixes/suffixes */
-    size_t prefix_len = (size_t)(last_dot - callee);
-    char raw[CBM_SZ_256];
-    if (prefix_len >= sizeof(raw)) {
-        prefix_len = sizeof(raw) - SKIP_ONE;
+    /* The service is the segment right before the method: a resolved QN carries
+     * the project and package path in front of it, a callee its import alias
+     * (upstream 35370fa8). */
+    const char *s = last_dot;
+    while (s > callee && s[-SKIP_ONE] != '.') {
+        s--;
     }
-    memcpy(raw, callee, prefix_len);
-    raw[prefix_len] = '\0';
-
-    /* Strip common prefixes: pb.New, New, pb. */
-    const char *s = raw;
-    if (strncmp(s, "pb.New", CBM_SZ_6) == 0) {
-        s += CBM_SZ_6;
-    } else if (strncmp(s, "pb.", CBM_SZ_3) == 0 || strncmp(s, "New", CBM_SZ_3) == 0) {
+    /* Strip the Go constructor prefix, but keep a name that starts with it
+     * (NewCartServiceClient, not NewsServiceClient). */
+    if (strncmp(s, "New", CBM_SZ_3) == 0 && s[CBM_SZ_3] >= 'A' && s[CBM_SZ_3] <= 'Z') {
         s += CBM_SZ_3;
     }
 
@@ -2296,12 +2295,13 @@ bool extract_grpc_service_method(const char *callee, char *service, size_t srv_s
      * when a recognized suffix is actually present. Without this gate the
      * fallback turned ordinary receiver vars (`_provider.GetGroup`,
      * `_builder.AddSomeService`) into phantom `__grpc__provider/...` Routes
-     * that correspond to no .proto anywhere (#294). */
-    snprintf(service, srv_sz, "%s", s);
+     * that correspond to no .proto anywhere (#294). Python's Servicer is no
+     * such suffix: it is the serving side, and what calls it is no client
+     * (upstream d96fdba8). */
+    snprintf(service, srv_sz, "%.*s", (int)(last_dot - s), s);
     size_t slen = strlen(service);
-    static const char *const suffixes[] = {"BlockingStub", "FutureStub", "AsyncStub",
-                                           "AsyncClient",  "Servicer",   "Client",
-                                           "Stub",         "Grpc",       NULL};
+    static const char *const suffixes[] = {"BlockingStub", "FutureStub", "AsyncStub", "AsyncClient",
+                                           "Client",       "Stub",       "Grpc",      NULL};
     bool stripped = false;
     for (const char *const *sfx = suffixes; *sfx; sfx++) {
         size_t flen = strlen(*sfx);
@@ -2315,33 +2315,45 @@ bool extract_grpc_service_method(const char *callee, char *service, size_t srv_s
     return stripped && service[0] && method[0];
 }
 
-/* Emit GRPC_CALLS edge via gRPC Route node. */
-static void emit_grpc_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source, const CBMCall *call,
-                           const cbm_resolution_t *res) {
+/* Emit GRPC_CALLS edge via gRPC Route node. `target_qn` is the resolved QN, or
+ * NULL for a refused guess. False when neither name tells a client and its
+ * method (the constructor NewCartServiceClient). */
+static bool emit_grpc_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source, const CBMCall *call,
+                           const cbm_resolution_t *res, const char *target_qn) {
     char service[CBM_SZ_256];
     char method[CBM_SZ_256];
-    /* Try callee_name first (e.g., "pb.NewCartServiceClient.GetCart") */
-    if (!extract_grpc_service_method(call->callee_name, service, sizeof(service), method,
-                                     sizeof(method))) {
-        /* Fallback: try the resolved QN for Go chained calls.
-         * Go pattern: pb.NewCartServiceClient(conn).GetCart(ctx, req)
-         * callee_name = "GetCart", QN = "...CartServiceClient.GetCart"
-         * The QN contains the full ServiceClient.Method pattern. */
-        if (!res->qualified_name ||
-            !extract_grpc_service_method(res->qualified_name, service, sizeof(service), method,
-                                         sizeof(method))) {
-            return;
-        }
+    /* A language engine knows the client's type, and the type names the service:
+     * h.cartClient.GetCart resolves to "...CartServiceClient.GetCart" (upstream
+     * 3b653d31). A target found by its name alone may be another client's
+     * method, so there the text of the call goes first (e.g.,
+     * "pb.NewCartServiceClient.GetCart"). */
+    bool typed = res->strategy && cbm_str_starts_with(res->strategy, "lsp_");
+    const char *first = typed ? target_qn : call->callee_name;
+    const char *second = typed ? call->callee_name : target_qn;
+    bool named =
+        extract_grpc_service_method(first, service, sizeof(service), method, sizeof(method));
+    if (named && typed && service[0] >= 'a' && service[0] <= 'z') {
+        /* Generated Go's one implementer of the client interface:
+         * cartServiceClient for the service CartService. */
+        service[0] = (char)(service[0] - 'a' + 'A');
+    }
+    if (!named &&
+        !extract_grpc_service_method(second, service, sizeof(service), method, sizeof(method))) {
+        return false;
     }
 
     char route_qn[CBM_SZ_512];
     snprintf(route_qn, sizeof(route_qn), "__grpc__%s/%s", service, method);
 
-    char route_name[CBM_SZ_256];
+    char route_name[CBM_SZ_512];
     snprintf(route_name, sizeof(route_name), "%s/%s", service, method);
 
-    int64_t route_id = cbm_gbuf_upsert_node(gbuf, "Route", route_name, route_qn, "", 0, 0,
-                                            "{\"source\":\"grpc\"}");
+    /* A Route the graph holds already (an update's) may be the .proto's: it
+     * keeps its file and lines. */
+    const cbm_gbuf_node_t *known = cbm_gbuf_find_by_qn(gbuf, route_qn);
+    int64_t route_id = known ? known->id
+                             : cbm_gbuf_upsert_node(gbuf, "Route", route_name, route_qn, "", 0, 0,
+                                                    "{\"source\":\"grpc\"}");
 
     /* service/method are sliced out of the callee name / resolved QN (a member
      * expression can carry quotes, e.g. clients["billing"].BillingServiceClient),
@@ -2358,6 +2370,7 @@ static void emit_grpc_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source, cons
                      esc_c, esc_svc, esc_m, res->confidence);
     cbm_gbuf_insert_edge(gbuf, source->id, route_id, "GRPC_CALLS",
                          cbm_json_props_checked(props, n, sizeof(props)));
+    return true;
 }
 
 /* Emit GRAPHQL_CALLS edge. Extract operation from first string arg if available. */
@@ -2447,6 +2460,42 @@ static void emit_trpc_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source, cons
                          cbm_json_props_checked(props, n, sizeof(props)));
 }
 
+/* Whether a generated handler calls the server it hands the rpc to:
+ * srv.(CartServiceServer).GetCart. That is the serving side of the rpc, also
+ * when only the client's method of the same name was found for it. */
+static bool grpc_callee_is_server(const char *callee) {
+    static const char server[] = "Server)";
+    const char *dot = callee ? strrchr(callee, '.') : NULL;
+    size_t len = sizeof(server) - SKIP_ONE;
+    return dot && (size_t)(dot - callee) > len && strncmp(dot - len, server, len) == 0;
+}
+
+bool cbm_pipeline_emit_rpc_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
+                                const CBMCall *call, const cbm_resolution_t *res,
+                                cbm_svc_kind_t svc, bool refused_guess) {
+    /* Detect gRPC stub method calls by resolved QN.
+     * Go pattern: pb.NewCartServiceClient(conn).GetCart(ctx, req)
+     * Tree-sitter extracts GetCart as the callee, which resolves to the
+     * generated pb interface method (QN contains "ServiceClient"). */
+    if (svc == CBM_SVC_NONE && res->qualified_name && !grpc_callee_is_server(call->callee_name) &&
+        (strstr(res->qualified_name, "ServiceClient") != NULL ||
+         strstr(res->qualified_name, "ServiceGrpc") != NULL)) {
+        svc = CBM_SVC_GRPC;
+    }
+    if (svc == CBM_SVC_GRPC) {
+        return emit_grpc_edge(gbuf, source, call, res, refused_guess ? NULL : res->qualified_name);
+    }
+    if (svc == CBM_SVC_GRAPHQL) {
+        emit_graphql_edge(gbuf, source, call, res);
+        return true;
+    }
+    if (svc == CBM_SVC_TRPC) {
+        emit_trpc_edge(gbuf, source, call, res);
+        return true;
+    }
+    return false;
+}
+
 /* When suppress_plain_calls is true (a TS/JS/TSX weak short-name member-call
  * match, #592/#606), every service classification below still runs — only the
  * plain CALLS fall-through (emit_normal_calls_edge) is skipped. detect_url_in_args
@@ -2476,18 +2525,6 @@ static void emit_service_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
         svc = CBM_SVC_ROUTE_REG;
     }
 
-    /* Detect gRPC stub method calls by resolved QN.
-     * Go pattern: pb.NewCartServiceClient(conn).GetCart(ctx, req)
-     * Tree-sitter extracts GetCart as the callee, which resolves to the
-     * generated pb interface method (QN contains "ServiceClient"). */
-    if (svc == CBM_SVC_NONE && res->qualified_name) {
-        if (strstr(res->qualified_name, "ServiceClient") != NULL ||
-            strstr(res->qualified_name, "ServiceGrpc") != NULL ||
-            strstr(res->qualified_name, "Servicer") != NULL) {
-            svc = CBM_SVC_GRPC;
-        }
-    }
-
     if (svc == CBM_SVC_ROUTE_REG) {
         const char *handler_ref = NULL;
         const char *route_path = find_route_path_in_args(call, &handler_ref, lang);
@@ -2508,15 +2545,10 @@ static void emit_service_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
     if ((svc == CBM_SVC_HTTP || svc == CBM_SVC_ASYNC) && (has_url || has_topic)) {
         emit_http_async_service_edge(gbuf, source, call, res, svc, arg);
         http_edge_emitted = svc == CBM_SVC_HTTP;
-    } else if (svc == CBM_SVC_GRPC) {
-        emit_grpc_edge(gbuf, source, call, res);
-    } else if (svc == CBM_SVC_GRAPHQL) {
-        emit_graphql_edge(gbuf, source, call, res);
-    } else if (svc == CBM_SVC_TRPC) {
-        emit_trpc_edge(gbuf, source, call, res);
     } else if (svc == CBM_SVC_CONFIG) {
         emit_config_edge(gbuf, source, target, call, res, arg);
-    } else if (!suppress_plain_calls) {
+    } else if (!cbm_pipeline_emit_rpc_edge(gbuf, source, call, res, svc, suppress_plain_calls) &&
+               !suppress_plain_calls) {
         emit_normal_calls_edge(gbuf, source, target, call, res);
     }
 

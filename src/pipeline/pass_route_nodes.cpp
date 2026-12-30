@@ -1045,7 +1045,47 @@ static const cbm_gbuf_node_t *find_enclosing_service(const cbm_gbuf_node_t *fn,
     return NULL;
 }
 
-/* Phase 4: Create __grpc__ Route nodes from protobuf service definitions. */
+/* A proto service's full name; one without a package gets a leading dot, as in
+ * protobuf's own notation. */
+static void grpc_full_name(const cbm_gbuf_node_t *svc, char *out, int out_size) {
+    if (!json_extract(svc->properties_json, CBM_PROP_GRPC_SERVICE, out, out_size)) {
+        snprintf(out, (size_t)out_size, ".%s", svc->name);
+    }
+}
+
+/* The names two services of the project have in different proto packages, or
+ * NULL without memory. A copy of the .proto declares the same service. */
+static CBMHashTable *grpc_shared_names(const cbm_gbuf_node_t *const *services, int count) {
+    CBMHashTable *names = cbm_ht_create(CBM_SZ_64);
+    static char shared;
+    for (int i = 0; names && i < count; i++) {
+        void *seen = services[i] ? cbm_ht_get(names, services[i]->name) : &shared;
+        if (!seen) {
+            cbm_ht_set(names, services[i]->name, (void *)services[i]);
+        } else if (seen != &shared) {
+            char a[CBM_SZ_256];
+            char b[CBM_SZ_256];
+            grpc_full_name((const cbm_gbuf_node_t *)seen, a, sizeof(a));
+            grpc_full_name(services[i], b, sizeof(b));
+            if (strcmp(a, b) != 0) {
+                cbm_ht_set(names, services[i]->name, &shared);
+            }
+        }
+    }
+    /* A name one service has is of no interest. */
+    for (int i = 0; names && i < count; i++) {
+        if (services[i] && cbm_ht_get(names, services[i]->name) != &shared) {
+            cbm_ht_delete(names, services[i]->name);
+        }
+    }
+    return names;
+}
+
+/* Phase 4: Create __grpc__ Route nodes from protobuf service definitions. A
+ * client call knows its service by the short name only, so a service has the
+ * key __grpc__<Service>/<Method> when no other one of the project shares its
+ * name, and __grpc__<package>.<Service>/<Method> when one does: no call links
+ * to either then (upstream 6e2b5395, 90549b9a). */
 static void create_grpc_routes(cbm_gbuf_t *gb) {
     const cbm_gbuf_node_t **classes = NULL;
     int class_count = 0;
@@ -1079,21 +1119,39 @@ static void create_grpc_routes(cbm_gbuf_t *gb) {
         return;
     }
 
+    /* The service of each rpc, NULL for every other function. */
+    const cbm_gbuf_node_t **owners =
+        (const cbm_gbuf_node_t **)calloc((size_t)func_count, sizeof(*owners));
+    if (!owners) {
+        free(services);
+        return;
+    }
+    for (int f = 0; f < func_count; f++) {
+        const cbm_gbuf_node_t *fn = funcs[f];
+        if (fn->file_path && strstr(fn->file_path, ".proto") && fn->name) {
+            owners[f] = find_enclosing_service(fn, services, svc_count);
+        }
+    }
+    CBMHashTable *shared = grpc_shared_names(owners, func_count);
+
     int grpc_routes = 0;
     for (int f = 0; f < func_count; f++) {
         const cbm_gbuf_node_t *fn = funcs[f];
-        if (!fn->file_path || !strstr(fn->file_path, ".proto") || !fn->name) {
-            continue;
-        }
-        const cbm_gbuf_node_t *svc = find_enclosing_service(fn, services, svc_count);
+        const cbm_gbuf_node_t *svc = owners[f];
         if (!svc) {
             continue;
         }
+        char service[CBM_SZ_256];
+        if (shared && cbm_ht_has(shared, svc->name)) {
+            grpc_full_name(svc, service, sizeof(service));
+        } else {
+            snprintf(service, sizeof(service), "%s", svc->name);
+        }
         char route_qn[CBM_ROUTE_QN_SIZE];
-        snprintf(route_qn, sizeof(route_qn), "__grpc__%s/%s", svc->name, fn->name);
+        snprintf(route_qn, sizeof(route_qn), "__grpc__%s/%s", service, fn->name);
 
         char esc_svc[CBM_SZ_256]; /* node name: a source slice, escape it */
-        cbm_json_escape(esc_svc, sizeof(esc_svc), svc->name);
+        cbm_json_escape(esc_svc, sizeof(esc_svc), service);
         char props[CBM_SZ_512];
         int pn =
             snprintf(props, sizeof(props), "{\"source\":\"proto\",\"service\":\"%s\"}", esc_svc);
@@ -1104,6 +1162,8 @@ static void create_grpc_routes(cbm_gbuf_t *gb) {
         cbm_gbuf_insert_edge(gb, fn->id, route_id, "HANDLES", "{\"via\":\"proto_rpc\"}");
         grpc_routes++;
     }
+    cbm_ht_free(shared); /* NULL-safe */
+    free(owners);
     free(services);
     if (grpc_routes > 0) {
         char buf[CBM_SZ_16];

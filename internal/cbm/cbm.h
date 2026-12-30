@@ -269,10 +269,18 @@ typedef struct {
      * upstream b8e7c1e4). NULL when none and in every other language. Tail
      * field: zero-init stays valid. */
     const char *go_type_params;
+    /* Protobuf service only: its full name ("shop.v1.Cart"), or NULL when the
+     * .proto states no package. The node carries it as the `grpc_service`
+     * property; it tells services of one name apart (pass_route_nodes.cpp;
+     * upstream 6e2b5395, where it is an extra_props pair this fork does not
+     * have). Tail field: zero-init stays valid. */
+    const char *grpc_service;
 } CBMDefinition;
 
 /* Node-properties key of CBMDefinition.generated. */
 #define CBM_PROP_GENERATED "generated"
+/* Node-properties key of CBMDefinition.grpc_service. */
+#define CBM_PROP_GRPC_SERVICE "grpc_service"
 
 typedef struct {
     uint32_t byte_offset;

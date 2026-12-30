@@ -522,7 +522,7 @@ static void emit_http_async_edge(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
 
 /* Classify a resolved call and emit the appropriate edge. */
 /* When suppress_plain_calls is true (a TS/JS/TSX weak short-name member-call
- * match, #592/#606), the route/HTTP/ASYNC/CONFIG service classifications below
+ * match, #592/#606), the route/HTTP/ASYNC/CONFIG/RPC service classifications below
  * still run — only the plain CALLS fall-through is skipped, so a fabricated
  * project edge is dropped while every service edge stays main-identical. */
 static void emit_classified_edge(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
@@ -563,6 +563,9 @@ static void emit_classified_edge(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
                      esc_c, esc_k, res->confidence);
         calls_emit_edge(ctx->gbuf, source->id, target->id, "CONFIGURES", props, sizeof(props), n,
                         call);
+        return;
+    }
+    if (cbm_pipeline_emit_rpc_edge(ctx->gbuf, source, call, res, svc, suppress_plain_calls)) {
         return;
     }
     if (suppress_plain_calls) {

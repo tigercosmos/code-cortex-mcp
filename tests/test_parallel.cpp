@@ -841,6 +841,18 @@ TEST(grpc_service_name_preserves_service_suffix_issue294) {
     ASSERT_TRUE(extract_grpc_service_method("CartServiceBlockingStub.getCart", svc, sizeof(svc),
                                             meth, sizeof(meth)));
     ASSERT_STR_EQ(svc, "CartService");
+
+    /* A resolved QN keeps its project and package path out of the name
+     * (upstream 35370fa8); "New" is cut off as a constructor's prefix only. */
+    ASSERT_TRUE(extract_grpc_service_method("shop.gen.cartpb.CartServiceClient.GetCart", svc,
+                                            sizeof(svc), meth, sizeof(meth)));
+    ASSERT_STR_EQ(svc, "CartService");
+    ASSERT_TRUE(extract_grpc_service_method("gen.NewsServiceClient.List", svc, sizeof(svc), meth,
+                                            sizeof(meth)));
+    ASSERT_STR_EQ(svc, "NewsService");
+    /* Python's Servicer is the serving side (upstream d96fdba8). */
+    ASSERT_FALSE(extract_grpc_service_method("shop.srv.cart.CartServicer._load", svc, sizeof(svc),
+                                             meth, sizeof(meth)));
     PASS();
 }
 

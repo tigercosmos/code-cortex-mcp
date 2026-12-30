@@ -16,6 +16,7 @@
 #include "cbm.h"
 #include "lsp/go_lsp.h" /* CBMLSPDef for cbm_parallel_resolve cross-LSP inputs */
 #include "foundation/cbm_atomic.h"
+#include "service_patterns.h" /* cbm_svc_kind_t */
 #include <string.h>
 
 #ifdef __cplusplus
@@ -981,6 +982,17 @@ void cbm_pipeline_set_artifact_stale(cbm_pipeline_t *p, bool stale);
  * Exposed for testing. */
 bool extract_grpc_service_method(const char *callee, char *service, size_t srv_sz, char *method,
                                  size_t meth_sz);
+
+/* Emit the GRPC_CALLS, GRAPHQL_CALLS or TRPC_CALLS edge of a call the service
+ * patterns put in `svc`; CBM_SVC_NONE is gRPC too when the resolved name holds
+ * a generated client type. False: no edge, the call is still the caller's to
+ * emit (none of the three, or gRPC code that is no client method, like the
+ * constructor NewCartServiceClient). `refused_guess`: a guard refused the
+ * resolution, so only the text of the call may name the service. Both call
+ * passes ask here (pass_parallel.cpp; upstream bb6a5ce1). */
+bool cbm_pipeline_emit_rpc_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
+                                const CBMCall *call, const cbm_resolution_t *res,
+                                cbm_svc_kind_t svc, bool refused_guess);
 
 /* Extraction back-pressure observability (pass_parallel.c): nap-cycle counter
  * for the over-budget collect+nap gate. Test hook — asserts the gate stops

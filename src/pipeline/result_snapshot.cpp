@@ -170,14 +170,15 @@ template <class A> void fields(A &a, CBMDefinition &v) {
            recursion_in_loop, unguarded_recursion, lines, fingerprint, fingerprint_k, is_exported,
            is_abstract, is_test, is_entry_point, structural_profile, body_tokens, declaration_key,
            definition_offset, variants, alias_target, generated, client_route_path, value_type,
-           go_embedded, go_type_params] = v;
+           go_embedded, go_type_params, grpc_service] = v;
     a(name, qualified_name, label, file_path, start_line, end_line, signature, return_type,
       receiver, docstring, parent_class, decorators, base_classes, param_names, param_types,
       return_types, route_path, route_method, complexity, cognitive, loop_count, loop_depth,
       is_recursive, param_count, max_access_depth, linear_scan_in_loop, alloc_in_loop,
       recursion_in_loop, unguarded_recursion, lines, is_exported, is_abstract, is_test,
       is_entry_point, structural_profile, body_tokens, declaration_key, definition_offset, variants,
-      alias_target, generated, client_route_path, value_type, go_embedded, go_type_params);
+      alias_target, generated, client_route_path, value_type, go_embedded, go_type_params,
+      grpc_service);
     a.array(fingerprint, fingerprint_k);
 }
 template <class A> void fields(A &a, CBMOverload &v) {

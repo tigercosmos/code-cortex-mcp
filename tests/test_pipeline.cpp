@@ -21724,6 +21724,111 @@ TEST(pipeline_go_members_beside_an_unknown_interface) {
     return go_twins("iface_beside", go_iface_beside_files, go_iface_beside_check);
 }
 
+/* gRPC client calls in both call passes (upstream 35370fa8, 3b653d31, bb6a5ce1,
+ * d96fdba8). The Route is the one the .proto declares: named by the client's
+ * type, not by the variable or the package path. PayService stands in two proto
+ * packages and which one a client means is not known, so its call reaches
+ * neither (upstream 6e2b5395); a copy of cart.proto is no second service. */
+#define GRPC_TWIN_PROTO(package, service, rpc)                                 \
+    "syntax = \"proto3\";\npackage " package                                   \
+    ";\n\nmessage Req { string id = 1; }\n\nservice " service " {\n  rpc " rpc \
+    "(Req) returns (Req);\n}\n"
+
+static const GoTwinFile grpc_twin_files[] = {
+    {"go.mod", go_twin_mod},
+    {"proto/v1/cart.proto", GRPC_TWIN_PROTO("cart.v1", "CartService", "GetCart")},
+    {"copy/cart.proto", GRPC_TWIN_PROTO("cart.v1", "CartService", "GetCart")},
+    {"proto/pub/pay.proto", GRPC_TWIN_PROTO("pay.pub.v1", "PayService", "Pay")},
+    {"proto/priv/pay.proto", GRPC_TWIN_PROTO("pay.priv.v1", "PayService", "Pay")},
+    {"gen/cartpb/cart_grpc.pb.go",
+     "package cartpb\n\nimport \"context\"\n\n"
+     "type CartServiceClient interface {\n"
+     "\tGetCart(ctx context.Context, id string) (string, error)\n}\n\n"
+     "type cartServiceClient struct{ cc any }\n\n"
+     "func NewCartServiceClient(cc any) CartServiceClient { return &cartServiceClient{cc} }\n\n"
+     "func (c *cartServiceClient) GetCart(ctx context.Context, id string) (string, error) {\n"
+     "\treturn \"\", nil\n}\n\n"
+     "type CartServiceServer interface {\n"
+     "\tGetCart(ctx context.Context, id string) (string, error)\n}\n\n"
+     "func handleGetCart(srv any, ctx context.Context) (string, error) {\n"
+     "\treturn srv.(CartServiceServer).GetCart(ctx, \"a\")\n}\n"},
+    {"gen/paypb/pay_grpc.pb.go",
+     "package paypb\n\ntype PayServiceClient interface {\n\tPay(id string) error\n}\n\n"
+     "type ReconnectServiceClient interface {\n\tStop() error\n}\n"},
+    {"web/page.go",
+     "package web\n\nimport (\n\t\"context\"\n\t\"time\"\n\n"
+     "\t\"example.com/demo/gen/cartpb\"\n\t\"example.com/demo/gen/paypb\"\n)\n\n"
+     "type Handler struct{ cartClient cartpb.CartServiceClient }\n\n"
+     "func (h *Handler) Show(ctx context.Context) { h.cartClient.GetCart(ctx, \"a\") }\n\n"
+     "func Misnamed(ctx context.Context, wishlistServiceClient cartpb.CartServiceClient) {\n"
+     "\twishlistServiceClient.GetCart(ctx, \"a\")\n}\n\n"
+     "func Construct(conn any) {\n\tc := cartpb.NewCartServiceClient(conn)\n"
+     "\tc.GetCart(context.Background(), \"a\")\n}\n\n"
+     "func PayIt(c paypb.PayServiceClient) { c.Pay(\"a\") }\n\n"
+     "func Tick() {\n\tt := time.NewTicker(1)\n\tt.Stop()\n}\n"},
+    {"srv/__init__.py", ""},
+    {"srv/cart.py", "from gen import cart_pb2_grpc\n\n\n"
+                    "class CartServicer(cart_pb2_grpc.CartServiceServicer):\n"
+                    "    def __init__(self, carts):\n        self._carts = carts\n\n"
+                    "    def GetCart(self, request, context):\n"
+                    "        return self._load(request)\n\n"
+                    "    def _load(self, request):\n        return self._carts[request]\n"},
+    {"graphql/client.py", "def gql(query):\n    return query\n"},
+    {"api/schema.py", "from graphql.client import gql\n\n\n"
+                      "def fetch_user():\n    return gql('query GetUser { user { name } }')\n"},
+    {"trpc/client.ts", "export function createTRPCProxyClient(): any {\n  return {};\n}\n"},
+    {"api/users.ts", "import { createTRPCProxyClient } from '../trpc/client';\n\n"
+                     "export function getUser(): any {\n  return createTRPCProxyClient();\n}\n"},
+    {nullptr, nullptr}};
+
+static int grpc_twin_check(sqlite3 *db, const char *mode) {
+#define GRPC_TWIN_EDGES(from, type, to)                                              \
+    "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON " \
+    "t.id=e.target_id WHERE s.name='" from "' AND e.type='" type                     \
+    "' AND t.qualified_name LIKE '" to "'"
+#define GRPC_TWIN_HANDLED(key)                                                                  \
+    "SELECT count(*) FROM edges e JOIN nodes t ON t.id=e.target_id WHERE e.type='HANDLES' AND " \
+    "t.qualified_name='" key "'"
+    static const struct {
+        const char *what;
+        const char *sql;
+        int want;
+    } checks[] = {
+        {"field", GRPC_TWIN_EDGES("Show", "GRPC_CALLS", "__grpc__CartService/GetCart"), 1},
+        {"variable", GRPC_TWIN_EDGES("Misnamed", "GRPC_CALLS", "__grpc__CartService/GetCart"), 1},
+        {"variable, any", GRPC_TWIN_EDGES("Misnamed", "GRPC_CALLS", "%"), 1},
+        {"client", GRPC_TWIN_EDGES("Construct", "GRPC_CALLS", "__grpc__CartService/GetCart"), 1},
+        {"constructor", GRPC_TWIN_EDGES("Construct", "CALLS", "%.NewCartServiceClient"), 1},
+        {"constructor rpc", GRPC_TWIN_EDGES("Construct", "GRPC_CALLS", "%"), 1},
+        {"server", GRPC_TWIN_EDGES("handleGetCart", "GRPC_CALLS", "%"), 0},
+        {"foreign Stop", GRPC_TWIN_EDGES("Tick", "GRPC_CALLS", "%"), 0},
+        {"two packages", GRPC_TWIN_EDGES("PayIt", "GRPC_CALLS", "__grpc__PayService/Pay"), 1},
+        {"CartService handled", GRPC_TWIN_HANDLED("__grpc__CartService/GetCart"), 2},
+        {"PayService handled", GRPC_TWIN_HANDLED("__grpc__PayService/Pay"), 0},
+        {"public handled", GRPC_TWIN_HANDLED("__grpc__pay.pub.v1.PayService/Pay"), 1},
+        {"private handled", GRPC_TWIN_HANDLED("__grpc__pay.priv.v1.PayService/Pay"), 1},
+        {"Servicer", GRPC_TWIN_EDGES("GetCart", "CALLS", "%.CartServicer._load"), 1},
+        {"Servicer rpc", GRPC_TWIN_EDGES("GetCart", "GRPC_CALLS", "%"), 0},
+        {"graphql", GRPC_TWIN_EDGES("fetch_user", "GRAPHQL_CALLS", "__graphql__GetUser"), 1},
+        {"trpc", GRPC_TWIN_EDGES("getUser", "TRPC_CALLS", "%"), 1},
+    };
+#undef GRPC_TWIN_EDGES
+#undef GRPC_TWIN_HANDLED
+    int wrong = 0;
+    for (const auto &c : checks) {
+        int got = go_twin_count(db, c.sql);
+        if (got != c.want) {
+            printf("  grpc (%s): %s: got=%d want=%d\n", mode, c.what, got, c.want);
+            wrong++;
+        }
+    }
+    return wrong;
+}
+
+TEST(pipeline_grpc_calls_reach_the_declared_service) {
+    return go_twins("grpc", grpc_twin_files, grpc_twin_check);
+}
+
 SUITE(pipeline) {
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound);
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound_parallel);
@@ -22283,6 +22388,7 @@ SUITE(go_pipeline) {
     RUN_TEST(pipeline_go_unexported_variable_stays_in_its_package);
     RUN_TEST(pipeline_go_embedded_interface_methods);
     RUN_TEST(pipeline_go_members_beside_an_unknown_interface);
+    RUN_TEST(pipeline_grpc_calls_reach_the_declared_service);
 }
 
 /* ══════════════════════════════════════════════════════════════════

@@ -6618,6 +6618,13 @@ static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *s
         def.go_embedded = go_embedded_text(a, node, ctx->source);
         def.go_type_params = go_type_param_names(a, node, ctx->source);
     }
+    if (ctx->language == CBM_LANG_PROTOBUF && strcmp(kind, "service") == 0) {
+        TSNode pkg = cbm_find_child_by_kind(ts_node_parent(node), "package");
+        if (!ts_node_is_null(pkg) && ts_node_named_child_count(pkg) > 0) {
+            const char *pkg_name = cbm_node_text(a, ts_node_named_child(pkg, 0), ctx->source);
+            def.grpc_service = cbm_arena_sprintf(a, "%s.%s", pkg_name, name);
+        }
+    }
     def.decorators = extract_decorators(a, node, ctx->source, ctx->language, spec);
     def.docstring = extract_docstring(ctx, node, name);
 
