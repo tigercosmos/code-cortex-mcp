@@ -10860,6 +10860,7 @@ static bool write_scoped_filelist(cbm_mcp_server_t *srv, const char *project, co
     int indexed_count = 0;
     if (cbm_store_list_files(pre_store, project, &indexed_files, &indexed_count) != CBM_STORE_OK ||
         indexed_count == 0) {
+        free(indexed_files); /* an empty list is allocated too */
         return false;
     }
     FILE *fl = fopen(filelist, "wb");

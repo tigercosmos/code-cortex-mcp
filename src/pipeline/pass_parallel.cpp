@@ -4207,6 +4207,7 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
      * never bring their refcount to zero (leak). Retiring them here releases
      * each page as its final chunk returns. */
     cbm_destroy_thread_parser();
+    cbm_kind_in_set_free_cache(); /* the cross-file LSP walks fill it on this thread */
     cbm_slab_destroy_thread();
     cbm_service_pattern_cache_end();
 }
