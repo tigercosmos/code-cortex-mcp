@@ -13723,7 +13723,8 @@ static int calls_into_route_count(cbm_store_t *s, const char *project, const cha
  * the callee names none, and a host is dropped from the path, in both passes
  * alike. Only Go reads that grammar (a Python "GET /py" is still no route),
  * and only for Handle / HandleFunc: `st.Get("users/123")` keeps its CALLS
- * edge and mints no Route, `c.Get("https://...")` mints none either. */
+ * edge and mints no Route, and `c.Get("https://...")` on an http.Client
+ * registers nothing: its Route is the one its HTTP_CALLS request reaches. */
 static const char *const k_go_mux_names[] = {"go.mod", "main.go", "web/site.py"};
 static const char *const k_go_mux_bodies[] = {
     "module example.com/srv\n\ngo 1.22\n",
@@ -13778,13 +13779,15 @@ static int go_servemux_probe(bool parallel) {
         int lookup_reg = calls_into_route_count(s, proj, "lookup");
         int remote_route = route_nodes_containing(s, proj, "//api.example.com");
         int remote_reg = calls_into_route_count(s, proj, "fetchRemote");
+        int remote_call =
+            named_edge_count(s, proj, "HTTP_CALLS", "fetchRemote", "https://api.example.com/v1/x");
         printf("  servemux %s: post=%d get_id=%d any_post=%d host=%d legacy=%d py=%d/%d "
-               "store_calls=%d store_route=%d lookup_reg=%d remote=%d/%d\n",
+               "store_calls=%d store_route=%d lookup_reg=%d remote=%d/%d/%d\n",
                parallel ? "par" : "seq", post, get_id, any_post, host, legacy, py_any, py_get,
-               store_calls, store_route, lookup_reg, remote_route, remote_reg);
+               store_calls, store_route, lookup_reg, remote_route, remote_reg, remote_call);
         rc = (post == 1 && get_id == 1 && any_post == 0 && host == 1 && legacy == 1 &&
               py_any == 0 && py_get == 0 && store_calls == 1 && store_route == 0 &&
-              lookup_reg == 0 && remote_route == 0 && remote_reg == 0)
+              lookup_reg == 0 && remote_route == 1 && remote_reg == 0 && remote_call == 1)
                  ? 0
                  : -1;
         cbm_store_close(s);
@@ -21458,6 +21461,80 @@ TEST(pipeline_go_local_shadows_import) {
     return go_twins("shadow", go_shadow_files, go_shadow_check);
 }
 
+/* Go's net/http client (upstream 6eb6dc28, 62c3002e): `http.Get` names no
+ * service pattern and `.Get` / `.Post` are route-registration verbs too, but
+ * the LSP places the call on that package. Controls: the same spelling on a
+ * project package, on a local, and a call without a literal URL. */
+static const GoTwinFile go_nethttp_files[] = {
+    {"go.mod", go_twin_mod},
+    {"main.go",
+     "package main\n\nimport (\n\t\"net/http\"\n\th \"net/http\"\n)\n\n"
+     "func fetch() { http.Get(\"http://payments:8080/v1/fetch\") }\n\n"
+     "func create() { http.Post(\"http://payments:8080/v1/create\", \"text/plain\", nil) }\n\n"
+     "func probe() { h.Head(\"http://payments:8080/v1/probe\") }\n\n"
+     "func shared() { http.DefaultClient.Get(\"http://payments:8080/v1/shared\") }\n\n"
+     "func client(c *http.Client) { c.Get(\"http://payments:8080/v1/client\") }\n\n"
+     "func joined(base string) { http.Get(base + \"/x\") }\n\n"
+     "func opaque(url string) { http.Get(url) }\n\n"
+     "func serve() { http.Handle(\"/served\", nil) }\n"},
+    {"local/http/http.go", "package http\n\nfunc Get(url string) {}\n"},
+    {"cache/cache.go",
+     "package cache\n\ntype Cache struct{}\n\nfunc (c *Cache) Post(k string) {}\n"},
+    {"other/other.go", "package other\n\nimport "
+                       "(\n\t\"example.com/demo/cache\"\n\t\"example.com/demo/local/http\"\n)\n\n"
+                       "func own() { http.Get(\"http://payments:8080/v1/own\") }\n\n"
+                       "func stored(c *cache.Cache) { c.Post(\"key\") }\n"},
+    {nullptr, nullptr}};
+
+static int go_nethttp_check(sqlite3 *db, const char *mode) {
+    static const struct {
+        const char *from;
+        const char *route; /* the HTTP_CALLS target, NULL: none */
+        const char *bound; /* the one project function it CALLS, NULL: none */
+    } want[] = {{"fetch", "__route__GET__%/v1/fetch", nullptr},
+                {"create", "__route__POST__%/v1/create", nullptr},
+                {"probe", "__route__HEAD__%/v1/probe", nullptr},
+                {"shared", "__route__GET__%/v1/shared", nullptr},
+                {"client", "__route__GET__%/v1/client", nullptr},
+                {"joined", "__route__GET__/x", nullptr},
+                {"opaque", nullptr, nullptr},
+                {"serve", nullptr, nullptr},
+                {"own", nullptr, "%local.http.Get"},
+                {"stored", nullptr, "%cache.Cache.Post"}};
+    int wrong = 0;
+    for (const auto &w : want) {
+        char sql[1024];
+        const char *edges = "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                            "nodes t ON t.id=e.target_id WHERE s.name='%s' AND e.type='%s' AND "
+                            "t.label%s'Route' AND t.qualified_name LIKE '%s'";
+        snprintf(sql, sizeof(sql), edges, w.from, "HTTP_CALLS", "=", "%");
+        int requests = go_twin_count(db, sql);
+        snprintf(sql, sizeof(sql), edges, w.from, "HTTP_CALLS", "=", w.route ? w.route : "%");
+        int routed = go_twin_count(db, sql);
+        snprintf(sql, sizeof(sql), edges, w.from, "CALLS", "<>", "%");
+        int calls = go_twin_count(db, sql);
+        snprintf(sql, sizeof(sql), edges, w.from, "CALLS", "<>", w.bound ? w.bound : "%");
+        int bound = go_twin_count(db, sql);
+        if (requests != (w.route ? 1 : 0) || routed != requests || calls != (w.bound ? 1 : 0) ||
+            bound != calls) {
+            printf("  go net/http (%s): %s requests=%d routed=%d calls=%d bound=%d\n", mode, w.from,
+                   requests, routed, calls, bound);
+            wrong++;
+        }
+    }
+    /* A registration is a CALLS edge to the Route: serve's alone. */
+    int registered = go_twin_count(db, "SELECT count(*) FROM edges e JOIN nodes s ON "
+                                       "s.id=e.source_id JOIN nodes t ON t.id=e.target_id WHERE "
+                                       "e.type='CALLS' AND t.label='Route' AND s.name IN "
+                                       "('fetch','create','probe','shared','client','joined')");
+    printf("  go net/http (%s): client calls read as registrations=%d\n", mode, registered);
+    return wrong + registered;
+}
+
+TEST(pipeline_go_nethttp_client_calls) {
+    return go_twins("nethttp", go_nethttp_files, go_nethttp_check);
+}
+
 SUITE(pipeline) {
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound);
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound_parallel);
@@ -22013,6 +22090,7 @@ SUITE(go_pipeline) {
     RUN_TEST(pipeline_go_non_test_never_calls_test);
     RUN_TEST(pipeline_go_one_implementer_of_project_interfaces_only);
     RUN_TEST(pipeline_go_local_shadows_import);
+    RUN_TEST(pipeline_go_nethttp_client_calls);
 }
 
 /* ══════════════════════════════════════════════════════════════════

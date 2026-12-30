@@ -555,6 +555,10 @@ const CBMType* go_eval_expr_type(GoLSPContext* ctx, TSNode node) {
                         cbm_registry_lookup_symbol(ctx->registry, pkg_qn, field_name));
                     if (st)
                         return st;
+                    // The stdlib registry has functions and types, no values
+                    if (strcmp(pkg_qn, "net/http") == 0 && strcmp(field_name, "DefaultClient") == 0)
+                        return cbm_type_pointer(ctx->arena,
+                                                cbm_type_named(ctx->arena, "net/http.Client"));
                     // Check if it's a type
                     char* type_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", pkg_qn, field_name);
                     const CBMRegisteredType* rt = cbm_registry_lookup_type(ctx->registry, type_qn);

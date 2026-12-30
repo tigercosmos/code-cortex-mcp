@@ -427,6 +427,26 @@ static inline bool cbm_pipeline_lsp_external_receiver(const CBMResolvedCall *res
            strcmp(resolved->strategy, "php_external_receiver") == 0;
 }
 
+/* Go: a client request the LSP placed on net/http, `http.Get(url)` on the
+ * package (under whatever import name) or on an http.Client. `.Get` and
+ * `.Post` are route-registration verbs too, but this package registers routes
+ * with Handle / HandleFunc only (upstream 6eb6dc28, 62c3002e). */
+static inline bool cbm_pipeline_go_http_request(const CBMResolvedCall *resolved) {
+    static const char *const verbs[] = {"Get", "Head", "Post", "PostForm"};
+    static const char package[] = "net/http.";
+    static const char client[] = "Client.";
+    if (!resolved || !resolved->callee_qn ||
+        strncmp(resolved->callee_qn, package, sizeof(package) - 1) != 0) {
+        return false;
+    }
+    const char *name = resolved->callee_qn + sizeof(package) - 1;
+    if (strncmp(name, client, sizeof(client) - 1) == 0) {
+        name += sizeof(client) - 1;
+    }
+    return std::any_of(std::begin(verbs), std::end(verbs),
+                       [name](const char *verb) { return strcmp(name, verb) == 0; });
+}
+
 /* registry.cpp (declared in pipeline.h too): a project class-like symbol
  * with this simple name exists. Declared here so this header stays free of
  * pipeline.h. */
@@ -487,7 +507,8 @@ static inline const char *cbm_pipeline_service_name(const CBMCall *call,
                                                     const CBMResolvedCall *external,
                                                     cbm_svc_kind_t *kind) {
     *kind = cbm_service_pattern_match(call->callee_name);
-    if (*kind == CBM_SVC_NONE && cbm_pipeline_lsp_external_receiver(external) &&
+    if (*kind == CBM_SVC_NONE &&
+        (cbm_pipeline_lsp_external_receiver(external) || cbm_pipeline_go_http_request(external)) &&
         external->callee_qn && external->callee_qn[0]) {
         *kind = cbm_service_pattern_match(external->callee_qn);
         if (*kind != CBM_SVC_NONE) {
