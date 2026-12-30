@@ -56,7 +56,7 @@ static void c_process_function(CLSPContext* ctx, TSNode func_node);
 static void c_process_namespace(CLSPContext* ctx, TSNode ns_node);
 static void c_process_class(CLSPContext* ctx, TSNode class_node);
 static void c_process_body_child(CLSPContext* ctx, TSNode child);
-static void c_process_flattened_body(CLSPContext* ctx, TSNode body);
+static void c_process_flattened_body(CLSPContext* ctx, TSNode body, uint32_t from, uint32_t until);
 static const char* type_to_qn(const CBMType* t);
 
 // Structured-binding decomposition indexes a registered type's field list by
@@ -5250,16 +5250,19 @@ static void c_process_body_child(CLSPContext* ctx, TSNode child) {
         ctx->template_param_count = saved_tpc;
     } else if (cbm_kind_in_set(child, cbm_conditional_block_types(CBM_LANG_CPP))) {
         // Definitions under #if/#ifdef are processed like their neighbours.
-        c_process_flattened_body(ctx, child);
+        c_process_flattened_body(ctx, child, 0, UINT32_MAX);
     } else {
         c_resolve_calls_in_node(ctx, child);
     }
 }
 
-// Walk a body's children, those inside #if/#else blocks included.
-static void c_process_flattened_body(CLSPContext* ctx, TSNode body) {
+// Walk a body's children that start in [from, until), those inside #if/#else
+// blocks included.
+static void c_process_flattened_body(CLSPContext* ctx, TSNode body, uint32_t from, uint32_t until) {
     CBMMemberIter it;
     cbm_member_iter_init(&it, body, CBM_LANG_CPP, true);
+    it.from = from;
+    it.until = until;
     TSNode child = {};
     while (cbm_member_iter_next(&it, &child)) c_process_body_child(ctx, child);
     cbm_member_iter_done(&it);
@@ -5434,13 +5437,16 @@ static void c_process_class(CLSPContext* ctx, TSNode class_node) {
     }
 
     TSNode body = ts_node_child_by_field_name(class_node, "body", 4);
+    uint32_t class_end = UINT32_MAX;
     if (!ts_node_is_null(body)) {
+        class_end = cbm_class_body_end(NULL, body, CBM_LANG_CPP, ctx->source);
         // Pre-pass: register method declarations (no body) as methods in registry.
         // This allows template return type substitution for methods like T& value();
         if (ctx->enclosing_class_qn) {
             // Members inside #if/#else are members too.
             CBMMemberIter it;
             cbm_member_iter_init(&it, body, CBM_LANG_CPP, true);
+            it.until = class_end;
             TSNode child = {};
             while (cbm_member_iter_next(&it, &child)) {
                 const char* ck = ts_node_type(child);
@@ -5553,13 +5559,28 @@ static void c_process_class(CLSPContext* ctx, TSNode class_node) {
             cbm_member_iter_done(&it);
         }
 
-        c_process_flattened_body(ctx, body);
+        c_process_flattened_body(ctx, body, 0, class_end);
     }
 
     ctx->enclosing_class_qn = saved_class;
     ctx->template_param_names = saved_tpn;
     ctx->template_param_defaults = saved_tpd;
     ctx->template_param_count = saved_tpc;
+
+    // The parse left what follows the class in its body: process it as
+    // neighbours of the class, outside its template line.
+    if (!ts_node_is_null(body) && class_end < ts_node_end_byte(body)) {
+        bool saved_template = ctx->in_template;
+        ctx->in_template = false;
+        ctx->template_param_names = NULL;
+        ctx->template_param_defaults = NULL;
+        ctx->template_param_count = 0;
+        c_process_flattened_body(ctx, body, class_end, UINT32_MAX);
+        ctx->in_template = saved_template;
+        ctx->template_param_names = saved_tpn;
+        ctx->template_param_defaults = saved_tpd;
+        ctx->template_param_count = saved_tpc;
+    }
 }
 
 // Need forward declaration since c_process_namespace and c_process_class reference each other

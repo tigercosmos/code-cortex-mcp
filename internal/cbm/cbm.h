@@ -789,6 +789,8 @@ typedef struct {
     int count;
 } CBMStringConstantMap;
 
+enum { CBM_CLASS_END_MEMO = 4 };
+
 typedef struct {
     CBMArena *arena;
     /* Scratch for AST traversal, owned by the cbm_extract_file_impl call that
@@ -855,6 +857,14 @@ typedef struct {
      * preprocessed and projected views take the raw view's list, so that every
      * view names a definition the same way. */
     const char *cpp_namespace_names;
+    /* C/C++/CUDA: the last class bodies with a parse error and where the text
+     * closes them (cbm_class_body_end). */
+    struct {
+        uint32_t start;
+        uint32_t end;
+        uint32_t close;
+    } class_ends[CBM_CLASS_END_MEMO];
+    int class_ends_next;
 } CBMExtractCtx;
 
 // --- Public API ---

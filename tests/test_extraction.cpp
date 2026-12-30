@@ -15039,6 +15039,169 @@ TEST(extract_cpp_runaway_class_takes_no_methods_issue3335) {
     PASS();
 }
 
+/* leveldb util/env_posix.cc: an #if inside a member initializer list keeps the
+ * grammar from closing the class, and with a class of this size after it the
+ * raw parse nests the rest of the file in Limiter. The class ends at its own
+ * `};`: what follows is defined once, outside it, and calls name it so. */
+TEST(cpp_class_left_open_by_conditional_initializer_ends_at_its_brace) {
+    static const char src[] =
+        "namespace leveldb {\n"
+        "namespace {\n"
+        "\n"
+        "class Limiter {\n"
+        " public:\n"
+        "  Limiter(int max_acquires)\n"
+        "      :\n"
+        "#if !defined(NDEBUG)\n"
+        "        max_acquires_(max_acquires),\n"
+        "#endif  // !defined(NDEBUG)\n"
+        "        acquires_allowed_(max_acquires) {\n"
+        "    assert(max_acquires >= 0);\n"
+        "  }\n"
+        "\n"
+        "  Limiter(const Limiter&) = delete;\n"
+        "  Limiter operator=(const Limiter&) = delete;\n"
+        "\n"
+        "  bool Acquire() { return take(1); }\n"
+        "  void Release() { give(1); }\n"
+        "\n"
+        " private:\n"
+        "#if !defined(NDEBUG)\n"
+        "  const int max_acquires_;\n"
+        "#endif  // !defined(NDEBUG)\n"
+        "\n"
+        "  std::atomic<int> allowed_;\n"
+        "};\n"
+        "\n"
+        "class File0 final : public Base {\n"
+        " public:\n"
+        "  File0(std::string name, int fd) : fd_(fd), name_(std::move(name)) {}\n"
+        "  ~File0() override { close(fd_); }\n"
+        "  Status Read(size_t n, char* out) override {\n"
+        "    while (true) {\n"
+        "      if (n < 0) {\n"
+        "        if (errno == EINTR) {\n"
+        "          continue;\n"
+        "        }\n"
+        "        break;\n"
+        "      }\n"
+        "    }\n"
+        "    return Status::OK();\n"
+        "  }\n"
+        "\n"
+        " private:\n"
+        "  const int fd_;\n"
+        "  const std::string name_;\n"
+        "};\n"
+        "\n"
+        "int LockOrUnlock(int fd, bool lock) { return control(fd, lock); }\n"
+        "\n"
+        "class PosixEnv : public Env {\n"
+        " public:\n"
+        "  PosixEnv();\n"
+        "  ~PosixEnv() override = default;\n"
+        "  void Schedule(int work) override;\n"
+        "\n"
+        " private:\n"
+        "  Limiter mmap_limiter_;\n"
+        "};\n"
+        "\n"
+        "int MaxMmaps() { return LockOrUnlock(1, true); }\n"
+        "\n"
+        "}  // namespace\n"
+        "\n"
+        "PosixEnv::PosixEnv() : mmap_limiter_(MaxMmaps()) { boot(); }\n"
+        "\n"
+        "void PosixEnv::Schedule(void (*work)(void* arg), void* arg) {\n"
+        "  if (!started_) {\n"
+        "    started_ = true;\n"
+        "  }\n"
+        "  mmap_limiter_.Acquire();\n"
+        "}\n"
+        "\n"
+        "void Helper::SetLimit(int limit) { g_limit = limit; }\n"
+        "\n"
+        "Env* Env::Default() {\n"
+        "  static PosixEnv env;\n"
+        "  return &env;\n"
+        "}\n"
+        "\n"
+        "}  // namespace leveldb\n";
+    static const want_def_t want[] = {
+        {"Method", "Acquire", 18, "t.m.Limiter.Acquire"},
+        {"Method", "Release", 19, "t.m.Limiter.Release"},
+        {"Field", "max_acquires_", 23, "t.m.Limiter.max_acquires_"},
+        {"Field", "allowed_", 26, "t.m.Limiter.allowed_"},
+        {"Class", "File0", 29, "t.m.File0"},
+        {"Method", "~File0", 32, "t.m.File0.~File0"},
+        {"Method", "Read", 33, "t.m.File0.Read"},
+        {"Function", "LockOrUnlock", 50, "t.m.LockOrUnlock"},
+        {"Class", "PosixEnv", 52, "t.m.PosixEnv"},
+        {"Method", "~PosixEnv", 55, "t.m.PosixEnv.~PosixEnv"},
+        {"Function", "MaxMmaps", 62, "t.m.MaxMmaps"},
+        {"Method", "PosixEnv", 66, "t.m.PosixEnv.PosixEnv"},
+        {"Method", "Schedule", 68, "t.m.PosixEnv.Schedule"},
+        {"Method", "SetLimit", 75, "t.m.Helper.SetLimit"},
+        {"Method", "Default", 77, "t.m.Env.Default"},
+    };
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "t", "m.cpp");
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(defs_are_exactly(r, want, sizeof(want) / sizeof(want[0])));
+    const uint32_t class_end = 27;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (strcmp(d->label, "Class") == 0 && strcmp(d->name, "Limiter") == 0) {
+            ASSERT_EQ(d->end_line, class_end);
+        }
+        ASSERT_FALSE(d->start_line > class_end && strstr(d->qualified_name, "Limiter."));
+        ASSERT_FALSE(strcmp(d->label, "Field") == 0 && d->name[0] == '('); /* an initializer */
+        /* One definition per line of this fixture past the class. */
+        for (int j = 0; j < i; j++) {
+            const CBMDefinition *e = &r->defs.items[j];
+            const bool callables =
+                (strcmp(d->label, "Method") == 0 || strcmp(d->label, "Function") == 0) &&
+                (strcmp(e->label, "Method") == 0 || strcmp(e->label, "Function") == 0);
+            ASSERT_FALSE(callables && d->start_line > class_end && d->start_line == e->start_line);
+        }
+    }
+    int scoped = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        const CBMCall *c = &r->calls.items[i];
+        ASSERT_FALSE(c->start_line > (int)class_end &&
+                     strstr(c->enclosing_func_qn, "Limiter.") != NULL);
+        if (strcmp(c->callee_name, "control") == 0) {
+            ASSERT_STR_EQ(c->enclosing_func_qn, "t.m.LockOrUnlock");
+            scoped++;
+        }
+        if (strcmp(c->callee_name, "mmap_limiter_.Acquire") == 0) {
+            ASSERT_STR_EQ(c->enclosing_func_qn, "t.m.PosixEnv.Schedule");
+            scoped++;
+        }
+        ASSERT_STR_NEQ(c->callee_name, "Schedule"); /* the head is no call */
+    }
+    ASSERT_TRUE(scoped >= 2);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* `MACRO_A MACRO_B Foo(...) : x_(x) {`: the constructor is Foo, not x_ (fmt's
+ * fstring). */
+TEST(cpp_macros_before_a_constructor_keep_its_name) {
+    CBMFileResult *r = extract("template <typename... T> struct Box {\n"
+                               "  int str;\n"
+                               "  template <typename S>\n"
+                               "  MY_CONSTEVAL MY_INLINE Box(const S& s) : str(s) {\n"
+                               "    if (USE_CHECK) check(s);\n"
+                               "  }\n"
+                               "};\n",
+                               CBM_LANG_CPP, "t", "m.cpp");
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(def_at_qn(r, "Method", "t.m.Box.Box"));
+    ASSERT_NULL(def_at_qn(r, "Method", "t.m.Box.str"));
+    cbm_free_result(r);
+    PASS();
+}
+
 /* As above, with templates: a raw ERROR region alone does not put what follows
  * the runaway class into it, and calls name the free function as their scope. */
 TEST(cpp_runaway_class_ends_where_its_braces_close) {
@@ -15771,6 +15934,8 @@ SUITE(extraction) {
     RUN_TEST(extract_cpp_export_macro_collector_trailing_underscore_issue3335);
     RUN_TEST(extract_cpp_runaway_class_takes_no_methods_issue3335);
     RUN_TEST(cpp_runaway_class_ends_where_its_braces_close);
+    RUN_TEST(cpp_class_left_open_by_conditional_initializer_ends_at_its_brace);
+    RUN_TEST(cpp_macros_before_a_constructor_keep_its_name);
     RUN_TEST(cpp_rescued_export_class_keeps_declared_members);
     RUN_TEST(cpp_rescued_class_takes_the_whole_overload_family);
     RUN_TEST(cpp_misread_class_head_names_no_function_after_its_base);

@@ -159,6 +159,7 @@ static void push_scope(WalkState *state, uint8_t kind, uint32_t depth, const cha
     state->scopes[state->scope_top].depth = depth;
     state->scopes[state->scope_top].qn = qn;
     state->scopes[state->scope_top].prev_py_param_stack_count = state->py_param_stack_count;
+    state->scopes[state->scope_top].until = UINT32_MAX;
     state->scope_top++;
 }
 
@@ -410,8 +411,8 @@ bool cbm_walk_amd_dependency_binds(const CBMExtractCtx *ctx, const WalkState *st
     return end > start && cbm_walk_python_param_is_bound(state, ctx->source + start, end - start);
 }
 
-// Recompute state flags from the current scope stack.
-static void recompute_state(WalkState *state, const char *module_qn) {
+// Recompute state flags from the current scope stack, for the node at byte `pos`.
+static void recompute_state(WalkState *state, const char *module_qn, uint32_t pos) {
     state->enclosing_func_qn = module_qn;
     state->enclosing_class_qn = NULL;
     state->inside_call = false;
@@ -425,7 +426,9 @@ static void recompute_state(WalkState *state, const char *module_qn) {
             state->enclosing_func_qn = state->scopes[i].qn;
             break;
         case SCOPE_CLASS:
-            state->enclosing_class_qn = state->scopes[i].qn;
+            if (pos < state->scopes[i].until) {
+                state->enclosing_class_qn = state->scopes[i].qn;
+            }
             break;
         case SCOPE_CALL:
             state->inside_call = true;
@@ -792,6 +795,16 @@ static const char *compute_func_qn(CBMExtractCtx *ctx, TSNode node, const CBMLan
      * push_boundary_scopes never pushed a SCOPE_FUNC and the calls inside were
      * mis-attributed to the enclosing Module (QUALITY_ANALYSIS gap #3). */
     TSNode name_node = cbm_resolve_func_name(node, ctx->language);
+    TSNode qualifier = {};
+    if (ts_node_is_null(name_node) &&
+        (ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA) &&
+        strcmp(ts_node_type(node), "function_definition") == 0 &&
+        cbm_c_misread_qualified_head(node, &qualifier, &name_node) && !ts_node_is_null(name_node)) {
+        return cbm_arena_sprintf(ctx->arena, "%s.%s",
+                                 cbm_fqn_compute(ctx->arena, ctx->project, ctx->rel_path,
+                                                 cbm_node_text(ctx->arena, qualifier, ctx->source)),
+                                 cbm_node_text(ctx->arena, name_node, ctx->source));
+    }
     if (ts_node_is_null(name_node)) {
         return NULL;
     }
@@ -1930,7 +1943,13 @@ static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangS
     } else if (spec->class_node_types && cbm_kind_in_set(node, spec->class_node_types)) {
         const char *cqn = compute_class_qn(ctx, node, state);
         if (cqn) {
+            const int top = state->scope_top;
             push_scope(state, SCOPE_CLASS, depth, cqn);
+            TSNode body = ts_node_child_by_field_name(node, TS_FIELD("body"));
+            if (state->scope_top > top && !ts_node_is_null(body)) {
+                state->scopes[top].until =
+                    cbm_class_body_end(ctx, body, ctx->language, ctx->source);
+            }
         }
     } else if (ctx->language == CBM_LANG_NIX && strcmp(ts_node_type(node), "binding") == 0 &&
                cbm_nix_binding_is_attrset_scope(node)) {
@@ -2062,7 +2081,7 @@ void cbm_extract_unified(CBMExtractCtx *ctx) {
         state.parent_known = ancestors != NULL;
 
         pop_expired_scopes(&state, depth);
-        recompute_state(&state, ctx->module_qn);
+        recompute_state(&state, ctx->module_qn, ts_node_start_byte(node));
 
         handle_string_constants(ctx, node, &state);
         handle_url_builders(ctx, node, &state);

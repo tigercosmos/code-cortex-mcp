@@ -2782,7 +2782,13 @@ void handle_calls(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Walk
     // call to `value`, even though the expression never invokes that symbol.
     bool cpp_binary = (ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA) &&
                       strcmp(ts_node_type(node), "binary_expression") == 0;
-    if (!cpp_binary && cbm_kind_in_set(node, spec->call_node_types)) {
+    /* The `f(...)` of a misread `void K::f(...) {` is the head, not a call
+     * (cbm_c_misread_qualified_head). */
+    bool cpp_head = (ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA) &&
+                    state->parent_known && !ts_node_is_null(state->parent) &&
+                    strcmp(ts_node_type(state->parent), "bitfield_clause") == 0 &&
+                    strcmp(ts_node_type(ts_node_parent(state->parent)), "ERROR") == 0;
+    if (!cpp_binary && !cpp_head && cbm_kind_in_set(node, spec->call_node_types)) {
         char *callee = extract_callee_name(ctx->arena, node, ctx->source, ctx->language);
         // Keyword-filter callees, but keep builtins we mint a node for (len, str,
         // ...) so the LSP-resolved builtin call still forms a CALLS edge.

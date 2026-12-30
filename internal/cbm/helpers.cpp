@@ -613,12 +613,146 @@ bool cbm_kind_in_set(TSNode node, const char **types) {
     return kind_in_set_strcmp(node, (const char *const *)types);
 }
 
+/* Index just past a preprocessor directive starting at `i` (its continuation
+ * lines included), and the lines it spans added to *line. */
+static int cbm_skip_directive(const char *src, int len, int i, uint32_t *line) {
+    while (i < len) {
+        if (src[i] != '\n') {
+            i++;
+            continue;
+        }
+        int b = i - 1;
+        if (b >= 0 && src[b] == '\r') {
+            b--;
+        }
+        (*line)++;
+        i++;
+        if (b < 0 || src[b] != '\\') {
+            break;
+        }
+    }
+    return i;
+}
+
+/* Index just past a comment or a string/character literal starting at `i`
+ * (lines it spans added to *line), or `i` when none starts there. */
+static int cbm_skip_comment_or_literal(const char *src, int len, int i, uint32_t *line) {
+    if (src[i] == '/' && i + 1 < len && src[i + 1] == '/') {
+        while (i < len && src[i] != '\n') {
+            i++;
+        }
+        return i;
+    }
+    if (src[i] == '/' && i + 1 < len && src[i + 1] == '*') {
+        for (i += 2; i < len && !(src[i] == '*' && i + 1 < len && src[i + 1] == '/'); i++) {
+            *line += src[i] == '\n';
+        }
+        return i + 2;
+    }
+    if (src[i] == '"' || src[i] == '\'') {
+        char quote = src[i];
+        for (i++; i < len && src[i] != quote && src[i] != '\n'; i++) {
+            i += src[i] == '\\';
+        }
+        return i + 1;
+    }
+    return i;
+}
+
+int cbm_closing_brace(const char *src, int len, int i, uint32_t *line, uint32_t end_line) {
+    int depth = 0;
+    bool line_start = true;
+    while (i < len && *line <= end_line) {
+        if (line_start) {
+            int k = i;
+            while (k < len && (src[k] == ' ' || src[k] == '\t')) {
+                k++;
+            }
+            if (k < len && src[k] == '#') {
+                i = cbm_skip_directive(src, len, k, line);
+                continue;
+            }
+            line_start = false;
+        }
+        int next = cbm_skip_comment_or_literal(src, len, i, line);
+        if (next != i) {
+            i = next;
+            continue;
+        }
+        if (src[i] == '\n') {
+            (*line)++;
+            line_start = true;
+        } else if (src[i] == '{') {
+            depth++;
+        } else if (src[i] == '}' && --depth <= 0) {
+            return depth == 0 ? i : -1;
+        }
+        i++;
+    }
+    return -1;
+}
+
+/* Byte just past the '}' at which the text closes `body`, or its parsed end. */
+static uint32_t class_body_end_scan(TSNode body, const char *source) {
+    const uint32_t start = ts_node_start_byte(body);
+    const uint32_t end = ts_node_end_byte(body);
+    uint32_t line = 0;
+    int close = cbm_closing_brace(source, (int)end, (int)start, &line, UINT32_MAX);
+    if (close < 0) {
+        return end;
+    }
+    int i = close + 1;
+    while (i < (int)end) {
+        int next = cbm_skip_comment_or_literal(source, (int)end, i, &line);
+        if (next == i && !isspace((unsigned char)source[i])) {
+            break;
+        }
+        i = next == i ? i + 1 : next;
+    }
+    /* Only `};` ends a class: an #if/#else that closes one block twice makes
+     * the count reach zero early, but no semicolon follows it there. */
+    return i < (int)end && source[i] == ';' ? (uint32_t)close + 1 : end;
+}
+
+uint32_t cbm_class_body_end(CBMExtractCtx *ctx, TSNode body, CBMLanguage lang, const char *source) {
+    if (ts_node_is_null(body)) {
+        return UINT32_MAX;
+    }
+    const uint32_t start = ts_node_start_byte(body);
+    const uint32_t end = ts_node_end_byte(body);
+    if (!source || (lang != CBM_LANG_C && lang != CBM_LANG_CPP && lang != CBM_LANG_CUDA) ||
+        !ts_node_has_error(body) || source[start] != '{') {
+        return end;
+    }
+    if (!ctx) {
+        return class_body_end_scan(body, source);
+    }
+    for (const auto &known : ctx->class_ends) {
+        if (known.end == end && known.start == start) {
+            return known.close;
+        }
+    }
+    const uint32_t close = class_body_end_scan(body, source);
+    ctx->class_ends[ctx->class_ends_next] = {start, end, close};
+    ctx->class_ends_next = (ctx->class_ends_next + 1) % CBM_CLASS_END_MEMO;
+    return close;
+}
+
+bool cbm_outside_class_text(CBMExtractCtx *ctx, TSNode class_node, TSNode inner, CBMLanguage lang,
+                            const char *source) {
+    TSNode body = ts_node_child_by_field_name(class_node, TS_FIELD("body"));
+    return !ts_node_is_null(body) &&
+           ts_node_start_byte(inner) >= cbm_class_body_end(ctx, body, lang, source);
+}
+
 void cbm_member_iter_init(CBMMemberIter *it, TSNode body, CBMLanguage lang, bool named) {
     it->cursor = ts_tree_cursor_new(body);
     it->conditional = cbm_conditional_block_types(lang);
     it->depth = 0;
     it->started = false;
     it->named = named;
+    it->from = 0;
+    it->until = UINT32_MAX;
 }
 
 void cbm_member_iter_done(CBMMemberIter *it) {
@@ -650,6 +784,12 @@ bool cbm_member_iter_next(CBMMemberIter *it, TSNode *out) {
         }
         if (cbm_kind_in_set(node, it->conditional) || (it->named && !ts_node_is_named(node))) {
             continue; /* an empty conditional block, or a token */
+        }
+        if (ts_node_start_byte(node) >= it->until) {
+            return false;
+        }
+        if (ts_node_start_byte(node) < it->from) {
+            continue;
         }
         *out = node;
         return true;
@@ -1177,12 +1317,60 @@ static bool cbm_c_declarator_misreads_base(TSNode func_node, TSNode decl) {
             !ts_node_is_null(cbm_find_child_by_kind(func_node, "ERROR")));
 }
 
+bool cbm_c_misread_qualified_head(TSNode func_node, TSNode *qualifier, TSNode *name) {
+    TSNode decl = ts_node_child_by_field_name(func_node, TS_FIELD("declarator"));
+    const char *dk = ts_node_is_null(decl) ? "" : ts_node_type(decl);
+    while (strcmp(dk, "pointer_declarator") == 0 || strcmp(dk, "reference_declarator") == 0) {
+        TSNode inner = ts_node_child_by_field_name(decl, TS_FIELD("declarator"));
+        if (ts_node_is_null(inner) && ts_node_named_child_count(decl) > 0) {
+            inner = ts_node_named_child(decl, ts_node_named_child_count(decl) - 1);
+        }
+        decl = inner;
+        dk = ts_node_is_null(decl) ? "" : ts_node_type(decl);
+    }
+    if (strcmp(dk, "field_identifier") != 0) {
+        return false;
+    }
+    TSNode error = cbm_find_child_by_kind(func_node, "ERROR");
+    TSNode clause =
+        ts_node_is_null(error) ? error : cbm_find_child_by_kind(error, "bitfield_clause");
+    if (ts_node_is_null(clause)) {
+        return false;
+    }
+    TSNode call = cbm_find_child_by_kind(clause, "call_expression");
+    *qualifier = decl;
+    *name = ts_node_is_null(call) ? call : ts_node_child_by_field_name(call, TS_FIELD("function"));
+    return true;
+}
+
+/* `MACRO_A MACRO_B Foo(int x) : x_(x) {` with macros the parse does not know
+ * reads as a function named after the first initializer, its real head in an
+ * ERROR that ends with the ':' (fmt's fstring): the name in that head. */
+static TSNode cbm_c_name_before_initializer(TSNode func_node) {
+    TSNode error = cbm_find_child_by_kind(func_node, "ERROR");
+    uint32_t count = ts_node_is_null(error) ? 0 : ts_node_child_count(error);
+    if (count < 2 || strcmp(ts_node_type(ts_node_child(error, count - 1)), ":") != 0) {
+        return TSNode{};
+    }
+    TSNode head = cbm_find_child_by_kind(error, "function_declarator");
+    TSNode name =
+        ts_node_is_null(head) ? head : ts_node_child_by_field_name(head, TS_FIELD("declarator"));
+    return !ts_node_is_null(name) && is_c_terminal_name(ts_node_type(name)) ? name : TSNode{};
+}
+
 // Resolve function name from C/C++/CUDA/GLSL declarator chain. Shared canonical
 // implementation — see the header for the full rationale (#438).
 TSNode cbm_resolve_c_declarator_name_node(TSNode func_node) {
     TSNode decl = ts_node_child_by_field_name(func_node, TS_FIELD("declarator"));
-    if (cbm_c_declarator_misreads_base(func_node, decl)) {
+    TSNode qualifier = {};
+    TSNode member = {};
+    if (cbm_c_declarator_misreads_base(func_node, decl) ||
+        cbm_c_misread_qualified_head(func_node, &qualifier, &member)) {
         return TSNode{};
+    }
+    TSNode before_initializer = cbm_c_name_before_initializer(func_node);
+    if (!ts_node_is_null(before_initializer)) {
+        return before_initializer;
     }
     /* Set once a recovered `RetT::name` qualifier was stepped through: on that
      * path the C++ grammar names the function with a type_identifier. */
@@ -1601,7 +1789,7 @@ static const char *func_node_name(CBMArena *a, TSNode func_node, const char *sou
 
 const char *cbm_enclosing_func_qn(CBMArena *a, TSNode node, CBMLanguage lang, const char *source,
                                   const char *project, const char *rel_path, const char *module_qn,
-                                  const CBMTestSpanMap *pp_test_spans) {
+                                  const CBMTestSpanMap *pp_test_spans, CBMExtractCtx *ctx) {
     TSNode func_node = cbm_find_enclosing_func(node, lang);
     if (ts_node_is_null(func_node)) {
         return module_qn;
@@ -1637,7 +1825,8 @@ const char *cbm_enclosing_func_qn(CBMArena *a, TSNode node, CBMLanguage lang, co
         const char *class_chain = NULL;
         for (TSNode cur = ts_node_parent(func_node); !ts_node_is_null(cur);
              cur = ts_node_parent(cur)) {
-            if (!cbm_kind_in_set(cur, spec->class_node_types)) {
+            if (!cbm_kind_in_set(cur, spec->class_node_types) ||
+                cbm_outside_class_text(ctx, cur, func_node, lang, source)) {
                 continue;
             }
             TSNode class_name = ts_node_child_by_field_name(cur, TS_FIELD("name"));
@@ -1676,7 +1865,7 @@ const char *cbm_enclosing_func_qn_cached(CBMExtractCtx *ctx, TSNode node) {
     // Cache miss: compute via parent walk
     const char *qn =
         cbm_enclosing_func_qn(ctx->arena, node, ctx->language, ctx->source, ctx->project,
-                              ctx->rel_path, ctx->module_qn, ctx->pp_test_spans);
+                              ctx->rel_path, ctx->module_qn, ctx->pp_test_spans, ctx);
 
     // Cache the result: find the enclosing function's byte range
     TSNode func_node = cbm_find_enclosing_func(node, ctx->language);

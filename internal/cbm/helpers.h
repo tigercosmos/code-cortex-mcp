@@ -60,7 +60,7 @@ TSNode cbm_find_enclosing_func(TSNode node, CBMLanguage lang);
 // (cbm_test_span_owner_qn), NULL in a raw view.
 const char *cbm_enclosing_func_qn(CBMArena *a, TSNode node, CBMLanguage lang, const char *source,
                                   const char *project, const char *rel_path, const char *module_qn,
-                                  const CBMTestSpanMap *pp_test_spans);
+                                  const CBMTestSpanMap *pp_test_spans, CBMExtractCtx *ctx);
 
 // Cached version: uses ctx->ef_cache to avoid repeated parent-chain walks.
 const char *cbm_enclosing_func_qn_cached(CBMExtractCtx *ctx, TSNode node);
@@ -78,6 +78,13 @@ const char *cbm_enclosing_func_qn_cached(CBMExtractCtx *ctx, TSNode node);
 // found. Shared by the defs, calls, and unified extractors so all three agree on
 // enclosing-function attribution — drift between private copies caused #438.
 TSNode cbm_resolve_c_declarator_name_node(TSNode func_node);
+
+/* An out-of-line definition the parse left inside a class body (see
+ * cbm_class_body_end): `void K::f(...) {` reads there as a bit-field `K`
+ * followed by an ERROR that holds `f(...)`. True for such a node, with
+ * *qualifier the node of K and *name that of f (may be null). K names no
+ * function; the expanded parse gives the definition. */
+bool cbm_c_misread_qualified_head(TSNode func_node, TSNode *qualifier, TSNode *name);
 
 // tree-sitter error recovery around an unknown leading macro: `API RetT name(...)`
 // (`XXH_PUBLIC_API XXH64_hash_t XXH64(...)`, `JEMALLOC_ALWAYS_INLINE T *f(...)`)
@@ -249,6 +256,22 @@ bool cbm_kind_in_set(TSNode node, const char **types);
 // teardown so the thread-local cache is not reported as a leak).
 void cbm_kind_in_set_free_cache(void);
 
+/* Index of the '}' that closes the first '{' at or after `i`, or -1 when a '}'
+ * comes first or none closes it by `end_line`. *line is the line of `i` and
+ * follows the scan. Comments, literals and directive lines are skipped. */
+int cbm_closing_brace(const char *src, int len, int i, uint32_t *line, uint32_t end_line);
+
+/* C/C++/CUDA: the byte at which a class body really ends. An #if inside a
+ * member initializer list keeps the grammar from closing the class, and its
+ * body then runs to the end of the file (leveldb's Limiter): with an error in
+ * the body, the text's own `};` decides. Otherwise, and for every other
+ * language, the parsed end. `ctx` (may be NULL) memoizes the scan. */
+uint32_t cbm_class_body_end(CBMExtractCtx *ctx, TSNode body, CBMLanguage lang, const char *source);
+
+/* `inner` lies in class_node's parse, but starts after the class's real end. */
+bool cbm_outside_class_text(CBMExtractCtx *ctx, TSNode class_node, TSNode inner, CBMLanguage lang,
+                            const char *source);
+
 /* The members of a class body (or any block), flattened through conditional
  * blocks: a method, field or nested class inside #if/#ifdef/#else/#elif
  * (cbm_conditional_block_types) is still a member of its class (upstream
@@ -261,6 +284,10 @@ typedef struct {
     int depth; /* conditional blocks entered below the body */
     bool started;
     bool named; /* yield named nodes only */
+    /* Only members that start in [from, until); set after init to stop at, or
+     * to resume from, the text's own end of the class (cbm_class_body_end). */
+    uint32_t from;
+    uint32_t until;
 } CBMMemberIter;
 
 void cbm_member_iter_init(CBMMemberIter *it, TSNode body, CBMLanguage lang, bool named);

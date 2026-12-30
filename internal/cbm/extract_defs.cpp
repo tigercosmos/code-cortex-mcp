@@ -5348,6 +5348,9 @@ static const char *c_declaration_key(CBMExtractCtx *ctx, TSNode node, TSNode dec
         bool class_scope = strcmp(kind, "class_specifier") == 0 ||
                            strcmp(kind, "struct_specifier") == 0 ||
                            strcmp(kind, "union_specifier") == 0;
+        if (class_scope && cbm_outside_class_text(ctx, parent, node, ctx->language, ctx->source)) {
+            continue;
+        }
         if (class_scope || strcmp(kind, "namespace_definition") == 0) {
             member = member || class_scope;
             TSNode scope = ts_node_child_by_field_name(parent, TS_FIELD("name"));
@@ -6832,6 +6835,14 @@ static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *s
     def.file_path = ctx->rel_path;
     def.start_line = ts_node_start_point(node).row + TS_LINE_OFFSET;
     def.end_line = ts_node_end_point(node).row + TS_LINE_OFFSET;
+    TSNode body = find_class_body(node, ctx->language);
+    const uint32_t body_end = cbm_class_body_end(ctx, body, ctx->language, ctx->source);
+    if (!ts_node_is_null(body) && body_end < ts_node_end_byte(body)) {
+        def.end_line = ts_node_start_point(body).row + TS_LINE_OFFSET;
+        for (uint32_t i = ts_node_start_byte(body); i < body_end; i++) {
+            def.end_line += ctx->source[i] == '\n';
+        }
+    }
     def.is_exported = cbm_is_exported(name, ctx->language);
     def.base_classes = extract_base_classes(a, node, ctx->source, ctx->language);
     // Go identity alias `type A = B` (upstream #2033): keep the aliased type
@@ -7426,6 +7437,7 @@ static void extract_class_methods(CBMExtractCtx *ctx, TSNode class_node, const c
 
     CBMMemberIter it;
     cbm_member_iter_init(&it, body, ctx->language, false);
+    it.until = cbm_class_body_end(ctx, body, ctx->language, ctx->source);
     TSNode child = {};
     while (cbm_member_iter_next(&it, &child)) {
         /* C# 14 extension block: emit the members it holds as methods of the
@@ -9185,6 +9197,18 @@ static TSNode resolve_field_name_node(TSNode child) {
     return name_node;
 }
 
+/* `x_(x), y_(y) { ... }` after an #if in a constructor's initializer list reads
+ * as a field of type `x_` named `(x)`, the constructor's body as its value. */
+static bool is_misread_initializer(TSNode field, CBMLanguage lang) {
+    if ((lang != CBM_LANG_CPP && lang != CBM_LANG_CUDA) || !ts_node_has_error(field) ||
+        ts_node_is_null(ts_node_child_by_field_name(field, TS_FIELD("default_value")))) {
+        return false;
+    }
+    TSNode declarator = ts_node_child_by_field_name(field, TS_FIELD("declarator"));
+    return !ts_node_is_null(declarator) &&
+           strcmp(ts_node_type(declarator), "parenthesized_declarator") == 0;
+}
+
 static void extract_class_fields(CBMExtractCtx *ctx, TSNode class_node, const char *class_qn,
                                  const CBMLangSpec *spec) {
     if (!spec->field_node_types || !spec->field_node_types[0]) {
@@ -9199,13 +9223,14 @@ static void extract_class_fields(CBMExtractCtx *ctx, TSNode class_node, const ch
     CBMArena *a = ctx->arena;
     CBMMemberIter it;
     cbm_member_iter_init(&it, body, ctx->language, true);
+    it.until = cbm_class_body_end(ctx, body, ctx->language, ctx->source);
     TSNode child = {};
     while (cbm_member_iter_next(&it, &child)) {
         if (!cbm_kind_in_set(child, spec->field_node_types)) {
             continue;
         }
 
-        if (is_func_ptr_field(child)) {
+        if (is_func_ptr_field(child) || is_misread_initializer(child, ctx->language)) {
             continue;
         }
 
@@ -9321,6 +9346,7 @@ static void extract_class_variables(CBMExtractCtx *ctx, TSNode class_node,
 
     CBMMemberIter it;
     cbm_member_iter_init(&it, body, ctx->language, true);
+    it.until = cbm_class_body_end(ctx, body, ctx->language, ctx->source);
     TSNode child = {};
     while (cbm_member_iter_next(&it, &child)) {
         if (cbm_kind_in_set(child, spec->variable_node_types)) {
@@ -9677,7 +9703,8 @@ static void recover_c_error_tag_heads(CBMExtractCtx *ctx, TSNode error_node) {
 // pushed segment is reversed, which pops them in the same order as the old
 // per-index reverse loop without its O(N^2) ts_node_child cost on wide bodies.
 static void push_nested_class_nodes(TSNode body, const CBMLangSpec *spec, wd_stack_t *s,
-                                    const char *enclosing_qn, const CBMExtractCtx *ctx) {
+                                    const char *enclosing_qn, CBMExtractCtx *ctx) {
+    const uint32_t until = cbm_class_body_end(ctx, body, ctx->language, ctx->source);
     TSNodeStack nc_stack;
     ts_nstack_init(&nc_stack, ctx, NESTED_CLASS_STACK_CAP);
     ts_nstack_push(&nc_stack, body);
@@ -9690,6 +9717,9 @@ static void push_nested_class_nodes(TSNode body, const CBMLangSpec *spec, wd_sta
         if (ts_tree_cursor_goto_first_child(&s->cursor)) {
             do {
                 TSNode child = ts_tree_cursor_current_node(&s->cursor);
+                if (ts_node_start_byte(child) >= until) {
+                    break; /* push_after_class_text walks the rest */
+                }
                 if (cbm_kind_in_set(child, spec->class_node_types)) {
                     wd_push(s, child, enclosing_qn);
                 } else {
@@ -9852,8 +9882,52 @@ static void push_dart_unnamed_extension_members(TSNode node, wd_stack_t *s,
     }
 }
 
+/* Inside a class body `class X {...};` reads as a field declaration of type
+ * `class X {...}`, under a template line as a templated declaration of it. The
+ * walk takes both for functions and does not enter them: the class node when
+ * `node` is one of these, else `node`. */
+static TSNode class_declared_by(TSNode node, CBMLanguage lang) {
+    TSNode decl = node;
+    if (strcmp(ts_node_type(node), "template_declaration") == 0) {
+        uint32_t count = ts_node_named_child_count(node);
+        decl = count > 0 ? ts_node_named_child(node, count - 1) : node;
+    }
+    const char *kind = ts_node_type(decl);
+    if (strcmp(kind, "field_declaration") != 0 && strcmp(kind, "declaration") != 0) {
+        return node;
+    }
+    TSNode type = ts_node_child_by_field_name(decl, TS_FIELD("type"));
+    return !ts_node_is_null(type) && cbm_kind_in_set(type, cbm_lang_spec(lang)->class_node_types) &&
+                   !ts_node_is_null(ts_node_child_by_field_name(type, TS_FIELD("body")))
+               ? type
+               : node;
+}
+
+/* What the parse left in the class body after the class's real end belongs to
+ * the scope around the class: walk it there. */
+static void push_after_class_text(TSNode node, wd_stack_t *s, const char *enclosing_qn,
+                                  CBMExtractCtx *ctx) {
+    TSNode body = find_class_body(node, ctx->language);
+    const uint32_t end = cbm_class_body_end(ctx, body, ctx->language, ctx->source);
+    if (ts_node_is_null(body) || end >= ts_node_end_byte(body)) {
+        return;
+    }
+    const int base = s->top;
+    CBMMemberIter it;
+    cbm_member_iter_init(&it, body, ctx->language, true);
+    it.from = end;
+    TSNode child = {};
+    while (cbm_member_iter_next(&it, &child)) {
+        wd_push(s, class_declared_by(child, ctx->language), enclosing_qn);
+    }
+    cbm_member_iter_done(&it);
+    if (!s->failed) {
+        wd_reverse(s->data, base, s->top - 1);
+    }
+}
+
 static void push_class_body_children(TSNode node, const CBMLangSpec *spec, wd_stack_t *s,
-                                     const char *new_enclosing, const CBMExtractCtx *ctx) {
+                                     const char *new_enclosing, CBMExtractCtx *ctx) {
     uint32_t nc = ts_node_child_count(node);
     for (uint32_t ci = 0; ci < nc; ci++) {
         TSNode child = ts_node_child(node, ci);
@@ -10395,6 +10469,7 @@ static void walk_defs(CBMExtractCtx *ctx, TSNode root, const CBMLangSpec *spec, 
         if (cbm_kind_in_set(node, spec->class_node_types)) {
             extract_class_def(ctx, node, spec);
             const char *new_enclosing = compute_class_qn(ctx, node, frame.enclosing_class_qn);
+            push_after_class_text(node, &s, frame.enclosing_class_qn, ctx);
             push_class_body_children(node, spec, &s, new_enclosing, ctx);
             if (ctx->language == CBM_LANG_PYTHON && new_enclosing != frame.enclosing_class_qn) {
                 py_push_method_bodies(ctx, node, new_enclosing, &s);

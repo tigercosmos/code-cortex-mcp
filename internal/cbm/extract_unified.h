@@ -54,6 +54,7 @@ typedef struct {
         uint32_t depth;
         uint8_t kind;
         int prev_py_param_stack_count; // py_param_stack height on push; pop unwinds to it
+        uint32_t until;                // SCOPE_CLASS: byte the class really ends at
     } scopes[MAX_SCOPES];
     int scope_top;
 
