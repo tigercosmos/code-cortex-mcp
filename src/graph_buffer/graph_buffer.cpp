@@ -1620,6 +1620,21 @@ static double edge_props_confidence(const char *props_json) {
     return conf;
 }
 
+/* Read "line":<int> out of an edge property blob, -1 when absent or
+ * unreadable. A "line" key inside an args string is escaped (\"line\"), so the
+ * first unescaped match is the blob's own key. */
+static long edge_props_line(const char *props_json) {
+    static const char line_key[] = "\"line\":";
+    const char *p = props_json ? strstr(props_json, line_key) : NULL;
+    if (!p) {
+        return CBM_NOT_FOUND;
+    }
+    const char *value = p + sizeof(line_key) - SKIP_ONE;
+    char *end = NULL;
+    long line = strtol(value, &end, 10);
+    return (end == value || line < 0) ? CBM_NOT_FOUND : line;
+}
+
 /* Decide whether an incoming property blob replaces the stored one on a
  * duplicate edge key.
  *
@@ -1635,10 +1650,16 @@ static double edge_props_confidence(const char *props_json) {
  * associative — the outcome is independent of arrival order:
  *   1. higher "confidence" wins, which also enforces the intended precedence
  *      that an LSP-resolved call outranks a textual match;
- *   2. on equal confidence, the lexicographically greater blob wins, giving a
+ *   2. for CALLS, on equal confidence, the earliest call site (smallest
+ *      "line") wins, and a blob with a line beats one without. The blob also
+ *      holds that site's "args". Step 3 alone compared "line":12 below
+ *      "line":9 as text, and the sequential and parallel routes write "line"
+ *      and "args" in a different order, so the kept site was arbitrary;
+ *   3. otherwise the lexicographically greater blob wins, giving a
  *      deterministic choice between otherwise equal candidates.
  * An empty or absent incoming blob never displaces stored properties. */
-static bool edge_props_should_replace(const char *existing_json, const char *incoming_json) {
+static bool edge_props_should_replace(const char *type, const char *existing_json,
+                                      const char *incoming_json) {
     if (!incoming_json || strcmp(incoming_json, "{}") == 0) {
         return false;
     }
@@ -1649,6 +1670,16 @@ static bool edge_props_should_replace(const char *existing_json, const char *inc
     double cur = edge_props_confidence(existing_json);
     if (inc != cur) {
         return inc > cur;
+    }
+    if (strcmp(type, "CALLS") == 0) {
+        long inc_line = edge_props_line(incoming_json);
+        long cur_line = edge_props_line(existing_json);
+        if (inc_line != cur_line) {
+            if (inc_line < 0 || cur_line < 0) {
+                return inc_line >= 0;
+            }
+            return inc_line < cur_line;
+        }
     }
     return strcmp(incoming_json, existing_json) > 0;
 }
@@ -1692,7 +1723,7 @@ static char *merge_call_props(const char *existing, const char *incoming) {
     }
     char *result = nullptr;
     if (base[0] && base[1]) {
-        int winner = edge_props_should_replace(base[0], base[1]) ? 1 : 0;
+        int winner = edge_props_should_replace("CALLS", base[0], base[1]) ? 1 : 0;
         std::sort(lines.begin(), lines.end());
         lines.erase(std::unique(lines.begin(), lines.end()), lines.end());
         if (!lines.empty()) {
@@ -1754,7 +1785,7 @@ int64_t cbm_gbuf_insert_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_i
                 return existing->id;
             }
         }
-        if (edge_props_should_replace(existing->properties_json, properties_json)) {
+        if (edge_props_should_replace(type, existing->properties_json, properties_json)) {
             /* strdup BEFORE freeing the old blob: on OOM the edge keeps its
              * existing properties instead of being left with NULL. */
             char *new_props = heap_strdup(properties_json);
