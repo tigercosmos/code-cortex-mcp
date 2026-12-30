@@ -55,8 +55,10 @@ static inline int th_write_file(const char *path, const char *content) {
     }
 
     /* Binary: on Windows text mode would turn every \n into \r\n, and a test
-     * hashing the string it wrote would no longer match the file. */
-    FILE *f = fopen(path, "wb");
+     * hashing the string it wrote would no longer match the file. cbm_fopen:
+     * there plain fopen reads a UTF-8 path in the ANSI code page and names the
+     * file something else. */
+    FILE *f = cbm_fopen(path, "wb");
     if (!f) {
         return -1;
     }
@@ -69,7 +71,7 @@ static inline int th_write_file(const char *path, const char *content) {
 
 /* Append content to a file. */
 static inline int th_append_file(const char *path, const char *content) {
-    FILE *f = fopen(path, "a");
+    FILE *f = cbm_fopen(path, "a");
     if (!f) {
         return -1;
     }
@@ -91,8 +93,8 @@ static inline int th_mkdir_p(const char *path) {
 
 /* Remove a file or directory tree recursively. Cross-platform rm -rf. */
 static inline int th_rmtree(const char *path) {
-    struct stat st;
-    if (stat(path, &st) != 0) {
+    cbm_stat_t st;
+    if (cbm_stat(path, &st) != 0) {
         return 0; /* doesn't exist — success */
     }
 
