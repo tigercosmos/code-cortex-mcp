@@ -1748,14 +1748,36 @@ static cbm_resolution_t resolve_import_map(const cbm_registry_t *r, const char *
         if (arr) {
             size_t rd_len = strlen(resolved_dot);
             size_t ds_len = strlen(dot_suffix);
+            /* Of several, take the module the import names inside the package
+             * (`from pkg import mod`, mod.f -> pkg.mod.f), else the one nearest
+             * the package itself, else the first. The first alone is only the
+             * first in file order. */
+            const char *best = NULL;
+            int best_depth = 0;
             for (int i = 0; i < arr->count; i++) {
                 const char *qn = arr->items[i];
                 size_t klen = strlen(qn);
-                if (klen >= rd_len + ds_len && strncmp(qn, resolved_dot, rd_len) == 0 &&
-                    strcmp(qn + klen - ds_len, dot_suffix) == 0) {
-                    return (cbm_resolution_t){qn, "import_map_suffix", CONF_IMPORT_MAP_SUFFIX,
-                                              REG_RESOLVED};
+                if (klen < rd_len + ds_len || strncmp(qn, resolved_dot, rd_len) != 0 ||
+                    strcmp(qn + klen - ds_len, dot_suffix) != 0) {
+                    continue;
                 }
+                size_t inner = klen - rd_len - ds_len;
+                if (inner == strlen(prefix) && strncmp(qn + rd_len, prefix, inner) == 0) {
+                    best = qn;
+                    break;
+                }
+                int depth = 0;
+                for (size_t c = rd_len; c < rd_len + inner; c++) {
+                    depth += qn[c] == '.';
+                }
+                if (!best || depth < best_depth) {
+                    best = qn;
+                    best_depth = depth;
+                }
+            }
+            if (best) {
+                return (cbm_resolution_t){best, "import_map_suffix", CONF_IMPORT_MAP_SUFFIX,
+                                          REG_RESOLVED};
             }
         }
     }

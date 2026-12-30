@@ -1006,6 +1006,34 @@ TEST(resolve_import_map_suffix) {
     PASS();
 }
 
+/* `from django.db import transaction` binds `transaction` to the package, so
+ * several definitions below it can end in the called name. The module of that
+ * name wins, else the definition nearest the package, whichever file was read
+ * first. */
+TEST(resolve_import_map_suffix_prefers_the_named_module) {
+    static const char *const qns[] = {
+        "p.db.backends.base.Wrapper.rollback", "p.db.transaction.rollback",
+        "p.db.migrations.operations.Operation.allow", "p.db.utils.Router.allow"};
+    static const char *const names[] = {"rollback", "rollback", "allow", "allow"};
+    const char *keys[] = {"transaction", "router"};
+    const char *vals[] = {"p.db", "p.db"};
+    for (int reverse = 0; reverse < 2; reverse++) {
+        cbm_registry_t *r = cbm_registry_new();
+        for (int i = 0; i < 4; i++) {
+            int at = reverse ? 3 - i : i;
+            cbm_registry_add(r, names[at], qns[at], "Function");
+        }
+        cbm_resolution_t named =
+            cbm_registry_resolve(r, "transaction.rollback", "p.app", keys, vals, 2);
+        ASSERT_STR_EQ(named.qualified_name, "p.db.transaction.rollback");
+        ASSERT_STR_EQ(named.strategy, "import_map_suffix");
+        cbm_resolution_t nearest = cbm_registry_resolve(r, "router.allow", "p.app", keys, vals, 2);
+        ASSERT_STR_EQ(nearest.qualified_name, "p.db.utils.Router.allow");
+        cbm_registry_free(r);
+    }
+    PASS();
+}
+
 /* ── Import reachability tests ────────────────────────────────── */
 
 TEST(resolve_is_import_reachable) {
@@ -2900,6 +2928,7 @@ SUITE(registry) {
     RUN_TEST(call_target_guard_matches_its_parts);
     RUN_TEST(resolve_import_map_aliased_from_import);
     RUN_TEST(resolve_import_map_suffix);
+    RUN_TEST(resolve_import_map_suffix_prefers_the_named_module);
     /* Import reachability */
     RUN_TEST(resolve_is_import_reachable);
     RUN_TEST(resolve_import_reachable_prefix);
