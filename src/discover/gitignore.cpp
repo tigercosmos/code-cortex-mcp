@@ -4,9 +4,11 @@
  *
  * Implements the core gitignore pattern matching algorithm:
  *   - * matches anything except /
- *   - ** matches any number of path components
+ *   - ** as a whole path component matches any number of components; inside
+ *     a component it is an ordinary *
  *   - ? matches any single character except /
  *   - [abc] and [a-z] character classes
+ *   - a backslash makes the next character literal
  *   - ! prefix for negation
  *   - trailing / for directory-only matching
  *   - patterns with / are rooted (anchored to base)
@@ -14,7 +16,7 @@
 #include "foundation/constants.h"
 #include "foundation/compat_fs.h"
 
-enum { GI_INIT_CAP = 16, GI_CHAR_IDX1 = 1, GI_CHAR_IDX2 = 2, GI_SKIP3 = 3 };
+enum { GI_INIT_CAP = 16, GI_CHAR_IDX1 = 1 };
 #include "discover/discover.h"
 
 #include <ctype.h>
@@ -92,24 +94,26 @@ static bool glob_match_charclass(const char *pat, char ch, const char **pat_out)
     bool matched = false;
     char prev = 0;
     while (*pat && *pat != ']') {
-        if (*pat == '-' && prev && pat[GI_CHAR_IDX1] && pat[GI_CHAR_IDX1] != ']') {
-            pat++;
-            if (ch >= prev && ch <= *pat) {
-                matched = true;
-            }
-            prev = *pat;
-            pat++;
-        } else {
-            if (ch == *pat) {
-                matched = true;
-            }
-            prev = *pat;
+        bool range = *pat == '-' && prev && pat[GI_CHAR_IDX1] && pat[GI_CHAR_IDX1] != ']';
+        if (range) {
             pat++;
         }
-    }
-    if (*pat == ']') {
+        if (*pat == '\\') { /* the next character is literal, a ']' included */
+            pat++;
+            if (!*pat) {
+                return false;
+            }
+        }
+        if (range ? (ch >= prev && ch <= *pat) : ch == *pat) {
+            matched = true;
+        }
+        prev = *pat;
         pat++;
     }
+    if (*pat != ']') {
+        return false; /* unterminated: the pattern matches nothing, as in git */
+    }
+    pat++;
     *pat_out = pat;
     return negate_class ? !matched : matched;
 }
@@ -118,25 +122,37 @@ static bool glob_match_charclass(const char *pat, char ch, const char **pat_out)
  * Match a glob pattern against a string.
  * Handles: * (non-slash), ** (any path), ? (single non-slash), [class]
  */
-/* Handle ** at current position. Returns match result. */
-static bool glob_match_doublestar(const char *pat, const char *str) { // NOLINT(misc-no-recursion)
-    if (pat[GI_CHAR_IDX2] == '/') {
-        return glob_match_doublestar_slash(pat + GI_SKIP3, str);
+/* pat is at a '*'. As in git, a run of two or more stars crosses '/' only when
+ * it is a whole path component; any other run is an ordinary '*'. Like git, an
+ * escaped '/' also ends the component, but the run then matches at least up to
+ * a '/' and never zero directories. */
+static bool glob_match_stars(const char *pat, const char *str, // NOLINT(misc-no-recursion)
+                             bool component_start) {
+    const char *end = pat;
+    while (*end == '*') {
+        end++;
     }
-    if (pat[GI_CHAR_IDX2] == '\0') {
-        return true;
+    if (component_start && end - pat > 1) {
+        if (*end == '\0') {
+            return true;
+        }
+        if (*end == '/') {
+            return glob_match_doublestar_slash(end + SKIP_ONE, str);
+        }
+        if (*end == '\\' && end[GI_CHAR_IDX1] == '/') {
+            return glob_match_doublestar_any(end, str);
+        }
     }
-    return glob_match_doublestar_any(pat + GI_CHAR_IDX2, str);
+    return glob_match_star(end, str);
 }
 
 static bool glob_match(const char *pat, const char *str) { // NOLINT(misc-no-recursion)
+    const char *start = pat;
     while (*pat && *str) {
-        if (pat[0] == '*' && pat[GI_CHAR_IDX1] == '*') {
-            return glob_match_doublestar(pat, str);
-        }
-
         if (*pat == '*') {
-            return glob_match_star(pat + SKIP_ONE, str);
+            /* A recursive call never starts inside a run of stars, so a run at
+             * `start` follows a '/' or begins the pattern. */
+            return glob_match_stars(pat, str, pat == start || pat[-1] == '/');
         }
 
         if (*pat == '?') {
@@ -150,7 +166,7 @@ static bool glob_match(const char *pat, const char *str) { // NOLINT(misc-no-rec
 
         if (*pat == '[') {
             const char *new_pat = NULL;
-            if (!glob_match_charclass(pat + SKIP_ONE, *str, &new_pat)) {
+            if (*str == '/' || !glob_match_charclass(pat + SKIP_ONE, *str, &new_pat)) {
                 return false;
             }
             pat = new_pat;
@@ -158,6 +174,11 @@ static bool glob_match(const char *pat, const char *str) { // NOLINT(misc-no-rec
             continue;
         }
 
+        /* A backslash makes the next character literal; a trailing one leaves
+         * the NUL here, which matches nothing. */
+        if (*pat == '\\') {
+            pat++;
+        }
         if (*pat != *str) {
             return false;
         }
@@ -173,10 +194,22 @@ static bool glob_match(const char *pat, const char *str) { // NOLINT(misc-no-rec
 
 /* ── Pattern parsing ─────────────────────────────────────────────── */
 
+/* An odd number of backslashes before a character escapes it. */
+static bool gi_escaped(const char *line, int at) {
+    int first = at;
+    while (first > 0 && line[first - SKIP_ONE] == '\\') {
+        first--;
+    }
+    return (at - first) % PAIR_LEN != 0;
+}
+
 static void gi_add_pattern(cbm_gitignore_t *gi, const char *line, int len) {
-    /* Trim trailing whitespace */
+    /* Trim trailing whitespace, but keep a space quoted with a backslash */
     while (len > 0 && (line[len - SKIP_ONE] == ' ' || line[len - SKIP_ONE] == '\t' ||
                        line[len - SKIP_ONE] == '\r')) {
+        if (line[len - SKIP_ONE] == ' ' && gi_escaped(line, len - SKIP_ONE)) {
+            break;
+        }
         len--;
     }
     if (len == 0) {
