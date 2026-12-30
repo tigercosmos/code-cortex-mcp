@@ -5192,6 +5192,53 @@ TEST(githistory_ignores_inherited_repo_env) {
 #endif
 }
 
+/* A File node can carry properties of an earlier pass (a docstring). Applying
+ * git history must add change_count / last_modified next to them. It went
+ * through the same-name collision rule, which keeps the longer blob: a long
+ * docstring kept change_count out, and a short key was replaced. */
+TEST(githistory_apply_keeps_file_props) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("proj", "/tmp/proj");
+    ASSERT_NOT_NULL(gb);
+    char *qn = cbm_pipeline_fqn_compute("proj", "src/a/Owner.java", "__file__");
+    cbm_gbuf_upsert_node(gb, "File", "Owner.java", qn, "src/a/Owner.java", 0, 0,
+                         "{\"extension\":\".java\",\"package\":\"org.example.a\"}");
+
+    cbm_file_temporal_t ft = {};
+    ft.change_count = 4;
+    ft.last_modified = 1790668056;
+    snprintf(ft.file_path, sizeof(ft.file_path), "%s", "src/a/Owner.java");
+    cbm_githistory_result_t result = {};
+    result.file_temporal = &ft;
+    result.file_temporal_count = 1;
+    cbm_pipeline_ctx_t ctx = {};
+    ctx.project_name = "proj";
+    ctx.repo_path = "/tmp/proj";
+    ctx.gbuf = gb;
+
+    cbm_pipeline_githistory_apply(&ctx, &result);
+    ft.change_count = 5; /* a second apply replaces the values, no duplicate keys */
+    cbm_pipeline_githistory_apply(&ctx, &result);
+
+    const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(gb, qn);
+    ASSERT_NOT_NULL(node);
+    ASSERT_STR_EQ(node->properties_json, "{\"extension\":\".java\",\"package\":\"org.example.a\","
+                                         "\"last_modified\":1790668056,\"change_count\":5}");
+
+    std::string doc = "{\"docstring\":\"" + std::string(200, 'd') + "\"}";
+    char *doc_qn = cbm_pipeline_fqn_compute("proj", "conf.json", "__file__");
+    cbm_gbuf_upsert_node(gb, "File", "conf.json", doc_qn, "conf.json", 0, 0, doc.c_str());
+    snprintf(ft.file_path, sizeof(ft.file_path), "%s", "conf.json");
+    cbm_pipeline_githistory_apply(&ctx, &result);
+    const cbm_gbuf_node_t *with_doc = cbm_gbuf_find_by_qn(gb, doc_qn);
+    ASSERT_NOT_NULL(with_doc);
+    ASSERT_TRUE(strstr(with_doc->properties_json, "\"docstring\":\"ddd") != NULL);
+    ASSERT_TRUE(strstr(with_doc->properties_json, "\"change_count\":5") != NULL);
+    free(doc_qn);
+    free(qn);
+    cbm_gbuf_free(gb);
+    PASS();
+}
+
 /* cbm_popen_git / cbm_popen_git_argv drop every variable of
  * `git rev-parse --local-env-vars` from the CHILD only: the parent keeps its
  * environment, unrelated variables pass through, and cbm_pclose keeps
@@ -20809,6 +20856,7 @@ SUITE(pipeline) {
     RUN_TEST(git_context_root_exists_non_ascii_directory);
     RUN_TEST(git_context_ignores_inherited_repo_env);
     RUN_TEST(githistory_ignores_inherited_repo_env);
+    RUN_TEST(githistory_apply_keeps_file_props);
     RUN_TEST(popen_git_strips_repo_env_and_reports_exit_status);
     RUN_TEST(find_git_ignores_relative_path_entries);
     RUN_TEST(pipeline_export_error_snapshot_on_artifact_failure);
