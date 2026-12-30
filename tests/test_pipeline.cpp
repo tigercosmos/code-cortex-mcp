@@ -22266,11 +22266,51 @@ TEST(pipeline_python_import_never_binds_a_method) {
     PASS();
 }
 
+/* `click.command()` is no method of a class inside the package (upstream
+ * 9832e8b7): a module has functions, classes and variables. A name the import
+ * takes FROM the package may be an object with methods (django.db.router), and
+ * a package may export a bound method through a variable
+ * (django.core.checks.register); both keep their link. */
+TEST(pipeline_python_call_through_a_package_is_no_method) {
+    static const char *const files[] = {"click/__init__.py", "click/core.py",
+                                        "click/decorators.py", "examples/app.py"};
+    static const char *const contents[] = {
+        "from .core import Group as Group\nfrom .decorators import command as command\n",
+        "class Group:\n    def command(self, n):\n        return n\n\n"
+        "    def invoke(self):\n        return 1\n",
+        "def command(name=None):\n    return name\n",
+        "import click\n\n\ndef go():\n    click.invoke()\n    return click.command()\n"};
+    ASSERT_TRUE(py_fixture_expect(files, contents, 4, "examples.app.go", "CALLS", "command",
+                                  "click.decorators.command"));
+    ASSERT_TRUE(py_fixture_expect(files, contents, 4, "examples.app.go", "CALLS", "invoke", ""));
+
+    static const char *const obj_files[] = {"db/__init__.py", "checks/__init__.py",
+                                            "checks/registry.py", "app.py", "app/__init__.py",
+                                            "use.py"};
+    static const char *const obj_contents[] = {
+        "class Router:\n    def allow(self):\n        return 1\n\n\nrouter = Router()\n",
+        "from .registry import register\n",
+        "class Registry:\n    def register(self, check):\n        return check\n\n\n"
+        "registry = Registry()\nregister = registry.register\n",
+        "import checks\nfrom db import router\n\n\ndef go():\n    checks.register(go)\n"
+        "    return router.allow()\n",
+        "class App:\n    def start(self):\n        return 1\n\n\napp = App()\n",
+        "from app import app\n\n\ndef boot():\n    return app.start()\n"};
+    ASSERT_TRUE(py_fixture_expect(obj_files, obj_contents, 4, "app.go", "CALLS", "allow",
+                                  "db.Router.allow"));
+    ASSERT_TRUE(py_fixture_expect(obj_files, obj_contents, 4, "app.go", "CALLS", "register",
+                                  "checks.registry.Registry.register"));
+    ASSERT_TRUE(py_fixture_expect(obj_files + 4, obj_contents + 4, 2, "use.boot", "CALLS", "start",
+                                  "app.App.start"));
+    PASS();
+}
+
 SUITE(pipeline) {
     RUN_TEST(pipeline_python_bare_call_skips_method_guess);
     RUN_TEST(pipeline_python_class_body_call_keeps_sibling_method);
     RUN_TEST(pipeline_python_bare_reference_never_binds_a_method);
     RUN_TEST(pipeline_python_import_never_binds_a_method);
+    RUN_TEST(pipeline_python_call_through_a_package_is_no_method);
     /* end of the Python resolution block */
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound);
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound_parallel);

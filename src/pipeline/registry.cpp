@@ -522,10 +522,11 @@ void cbm_registry_import_map_cache_end(void) {
  * are set together with NAME_RULE_PY_BARE (resolve_python_bare). */
 typedef enum : uint8_t {
     NAME_RULE_ANY = 0,
-    NAME_RULE_C_CALL = 1,   /* bare C call: no Field, no Method */
-    NAME_RULE_PY_BARE = 2,  /* bare Python name: no Method */
-    NAME_RULE_PY_OWN = 4,   /* ... except one of a class of this file (class body) */
-    NAME_RULE_PY_WRITE = 8, /* ... and nothing else: an assignment */
+    NAME_RULE_C_CALL = 1,     /* bare C call: no Field, no Method */
+    NAME_RULE_PY_BARE = 2,    /* bare Python name: no Method */
+    NAME_RULE_PY_OWN = 4,     /* ... except one of a class of this file (class body) */
+    NAME_RULE_PY_WRITE = 8,   /* ... and nothing else: an assignment */
+    NAME_RULE_PY_DOTTED = 16, /* dotted Python name: no Method on a module receiver */
 } name_rule_t;
 
 /* ── Per-file full-result cache for cbm_registry_resolve ──────────
@@ -1730,27 +1731,58 @@ static bool label_is_method(const char *label) {
     return label && strcmp(label, "Method") == 0;
 }
 
-/* Strategy 1: Import map lookup (exact → suffix fallback) */
-static cbm_resolution_t resolve_import_map(const cbm_registry_t *r, const char *prefix,
-                                           const char *suffix, const char **keys, const char **vals,
-                                           int map_count) {
+/* The import map's value for the local name `prefix`. Prefers the per-file TLS
+ * hash cache (O(1)) over the linear scan when available. NULL when unmapped. */
+static const char *import_map_lookup(const char *prefix, const char **keys, const char **vals,
+                                     int map_count) {
     if (!keys || !vals || map_count <= 0) {
-        return empty_result();
+        return NULL;
     }
-
-    /* Find prefix in import map keys. Prefer the per-file TLS hash
-     * cache (O(1)) over the linear scan when available. */
-    const char *resolved = NULL;
     if (_import_map_cache) {
-        resolved = (const char *)cbm_ht_get(_import_map_cache, prefix);
-    } else {
-        for (int i = 0; i < map_count; i++) {
-            if (strcmp(keys[i], prefix) == 0) {
-                resolved = vals[i];
-                break;
-            }
+        return (const char *)cbm_ht_get(_import_map_cache, prefix);
+    }
+    for (int i = 0; i < map_count; i++) {
+        if (strcmp(keys[i], prefix) == 0) {
+            return vals[i];
         }
     }
+    return NULL;
+}
+
+/* A Variable `name` is defined below `scope_qn` (`<scope_qn>.....name`). */
+static bool variable_below(const cbm_registry_t *r, const char *scope_qn, const char *name) {
+    size_t len = strlen(scope_qn);
+    const qn_array_t *arr = (const qn_array_t *)cbm_ht_get(r->by_name, name);
+    for (int i = 0; arr && i < arr->count; i++) {
+        const char *label = cbm_registry_label_of(r, arr->items[i]);
+        if (label && strcmp(label, "Variable") == 0 && strncmp(arr->items[i], scope_qn, len) == 0 &&
+            arr->items[i][len] == '.') {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Python: `name.attr` where the import binds `name` to a module or a package,
+ * so `attr` is no method (`click.command()` bound Group.command, a method of a
+ * class inside the package; upstream 9832e8b7). The import map holds the QN
+ * the import resolved to and not its spelling, so `name` counts as a module
+ * when that QN ends in it, is no definition, and holds no variable of that
+ * name (`from django.apps import apps`). One module attribute is a method
+ * after all: a variable that a bound method is assigned to (`register =
+ * registry.register` in django.core.checks), so such an attribute is left
+ * alone. */
+static bool py_module_attribute(const cbm_registry_t *r, const char *name, const char *attr,
+                                const char *resolved) {
+    return resolved && attr && attr[0] && !strchr(attr, '.') &&
+           strcmp(simple_name(resolved), name) == 0 && !cbm_registry_label_of(r, resolved) &&
+           !variable_below(r, resolved, name) && !variable_below(r, resolved, attr);
+}
+
+/* Strategy 1: Import map lookup (exact → suffix fallback) */
+static cbm_resolution_t resolve_import_map(const cbm_registry_t *r, const char *prefix,
+                                           const char *suffix, const char *resolved,
+                                           bool on_module) {
     if (!resolved) {
         return empty_result();
     }
@@ -1813,7 +1845,8 @@ static cbm_resolution_t resolve_import_map(const cbm_registry_t *r, const char *
                 const char *qn = arr->items[i];
                 size_t klen = strlen(qn);
                 if (klen < rd_len + ds_len || strncmp(qn, resolved_dot, rd_len) != 0 ||
-                    strcmp(qn + klen - ds_len, dot_suffix) != 0) {
+                    strcmp(qn + klen - ds_len, dot_suffix) != 0 ||
+                        (on_module && label_is_method(cbm_registry_label_of(r, qn)))) {
                     continue;
                 }
                 size_t inner = klen - rd_len - ds_len;
@@ -3069,16 +3102,24 @@ static cbm_resolution_t registry_resolve_chain(const cbm_registry_t *r, const ch
     }
 
     /* Strategy 1: import map */
-    cbm_resolution_t res =
-        resolve_import_map(r, prefix, suffix, import_map_keys, import_map_vals, import_map_count);
+    const char *imported =
+        import_map_lookup(prefix, import_map_keys, import_map_vals, import_map_count);
+    bool on_module =
+        (rule & NAME_RULE_PY_DOTTED) && py_module_attribute(r, prefix, suffix, imported);
+    cbm_resolution_t res = resolve_import_map(r, prefix, suffix, imported, on_module);
     if (!(res.qualified_name && res.qualified_name[0])) {
         /* Strategy 2: same module */
         res = resolve_same_module(r, callee_name, suffix, module_qn, scope_len);
     }
     if (!(res.qualified_name && res.qualified_name[0])) {
         /* Strategy 3+4: name lookup */
+        bool dotted = (rule & NAME_RULE_PY_DOTTED) != 0;
         res = resolve_name_lookup(r, callee_name, module_qn, import_map_vals, import_map_count,
-                                  scope_len, rule, lang, caller_test);
+                                  scope_len, dotted ? (uint8_t)NAME_RULE_ANY : rule, lang,
+                                  caller_test);
+        if (on_module && label_is_method(cbm_registry_label_of(r, res.qualified_name))) {
+            res = empty_result(); /* a module has no methods */
+        }
     }
 
     return res;
@@ -3186,7 +3227,7 @@ cbm_resolution_t cbm_registry_resolve_lang(const cbm_registry_t *r, const char *
 static uint8_t python_bare_rule(const cbm_registry_t *r, const char *name, const char *scope_qn,
                                 bool is_write) {
     if (!name || strpbrk(name, ".:")) {
-        return NAME_RULE_ANY;
+        return NAME_RULE_PY_DOTTED;
     }
     uint8_t rule = NAME_RULE_PY_BARE;
     const char *label = scope_qn ? cbm_registry_label_of(r, scope_qn) : NULL;
