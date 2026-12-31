@@ -2230,14 +2230,14 @@ void cbm_pxc_run_one(CBMLanguage lang, CBMFileResult *r, const char *source, int
 void cbm_pxc_run_one_ts(CBMFileResult *r, const char *source, int source_len, const char *module_qn,
                         CBMLSPDef *defs, int def_count, const char **imp_names,
                         const char **imp_qns, int imp_count, bool js_mode, bool jsx_mode,
-                        bool dts_mode) {
+                        bool dts_mode, const char *rel_path) {
     CBMArena scratch;
     cbm_arena_init(&scratch);
     CBMResolvedCallArray out;
     memset(&out, 0, sizeof(out));
 
     cbm_run_ts_lsp_cross(&scratch, source, source_len, module_qn, js_mode, jsx_mode, dts_mode, defs,
-                         def_count, imp_names, imp_qns, imp_count, r->cached_tree, &out);
+                         def_count, imp_names, imp_qns, imp_count, r->cached_tree, &out, rel_path);
 
     pxc_append_results(&r->arena, &r->resolved_calls, &out);
     cbm_arena_destroy(&scratch);
@@ -2464,7 +2464,7 @@ void cbm_pxc_dispatch_file(CBMLanguage lang, CBMFileResult *result, const char *
             cbm_run_ts_lsp_cross_with_registry(&result->arena, source, source_len, def_module, js,
                                                jsx, dts, prebuilt, ts_defs, ts_def_count, imp_keys,
                                                imp_vals, imp_count, result->cached_tree,
-                                               &result->resolved_calls);
+                                               &result->resolved_calls, rel);
             free(ts_filtered);
             used_prebuilt = true;
             break;
@@ -2525,7 +2525,7 @@ void cbm_pxc_dispatch_file(CBMLanguage lang, CBMFileResult *result, const char *
         bool dts;
         cbm_pxc_ts_modes(lang, rel, &js, &jsx, &dts);
         cbm_pxc_run_one_ts(result, source, source_len, def_module, file_defs, file_def_count,
-                           imp_keys, imp_vals, imp_count, js, jsx, dts);
+                           imp_keys, imp_vals, imp_count, js, jsx, dts, rel);
     } else {
         cbm_pxc_run_one(lang, result, source, source_len, def_module, rel, file_defs,
                         file_def_count, imp_keys, imp_vals, imp_count);

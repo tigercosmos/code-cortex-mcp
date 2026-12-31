@@ -2392,6 +2392,17 @@ static TSNode unwrap_await_callee(TSNode node) {
     return ts_node_named_child(node, 0);
 }
 
+/* Does a parameter or a variable of the function being walked hide the module's
+ * `name`? A binding in the root scope does not: `const lib = require('./lib')` is
+ * also an import. */
+static bool ts_local_hides(const TSLSPContext *ctx, const char *name) {
+    for (const CBMScope *s = ctx->current_scope; s && s->parent; s = s->parent) {
+        if (cbm_scope_lookup_local(s, name))
+            return true;
+    }
+    return false;
+}
+
 /* Does the file's import table bind `name`? */
 static bool ts_import_binds(TSLSPContext *ctx, const char *name) {
     for (int i = ts_import_first(ctx, name); i >= 0; i = ts_import_next(ctx, name, i)) {
@@ -2505,7 +2516,8 @@ static void resolve_call_at(TSLSPContext* ctx, TSNode call_node) {
          * top level, so a module-local definition of that name is a member or a
          * nested function (`{ merge: (..) => merge(..) }` beside
          * `import { merge }`), not what the call binds (upstream 8854835d). */
-        const bool imported = ts_import_binds(ctx, name);
+        const bool hidden = ts_local_hides(ctx, name);
+        const bool imported = !hidden && ts_import_binds(ctx, name);
 
         // Module-local function: prefer by-types when args are typed.
         if (ctx->module_qn && !imported) {
@@ -2524,7 +2536,7 @@ static void resolve_call_at(TSLSPContext* ctx, TSNode call_node) {
             }
         }
         // Imported default/named function.
-        for (int i = ts_import_first(ctx, name); i >= 0; i = ts_import_next(ctx, name, i)) {
+        for (int i = imported ? ts_import_first(ctx, name) : -1; i >= 0; i = ts_import_next(ctx, name, i)) {
             const char* lname = ctx->import_local_names ? ctx->import_local_names[i] : NULL;
             const char* mqn = ctx->import_module_qns ? ctx->import_module_qns[i] : NULL;
             if (lname && mqn && strcmp(lname, name) == 0) {
@@ -2839,8 +2851,10 @@ static void resolve_jsx_element(TSLSPContext* ctx, TSNode element_node) {
             return;
         }
     }
-    // Try imports.
-    for (int i = ts_import_first(ctx, tag_name); i >= 0; i = ts_import_next(ctx, tag_name, i)) {
+    // Try imports, unless a parameter or variable hides them: `({ Badge }) => <Badge/>`.
+    const bool hidden = ts_local_hides(ctx, tag_name);
+    for (int i = hidden ? -1 : ts_import_first(ctx, tag_name); i >= 0;
+         i = ts_import_next(ctx, tag_name, i)) {
         const char* lname = ctx->import_local_names ? ctx->import_local_names[i] : NULL;
         const char* mqn = ctx->import_module_qns ? ctx->import_module_qns[i] : NULL;
         if (lname && mqn && strcmp(lname, tag_name) == 0) {
@@ -2878,7 +2892,7 @@ static void resolve_jsx_element(TSLSPContext* ctx, TSNode element_node) {
 
 /* The QN of the definition the extractor made for the function `name` names: a
  * function declared inside a function, or a member of an object literal. Both are
- * definitions of their own, `module.name`; NULL when `name` is no plain name or no
+ * definitions of their own, `scope.name`; NULL when `name` is no plain name or no
  * such definition is registered. */
 static const char *ts_nested_def_qn(TSLSPContext *ctx, TSNode name) {
     if (!node_kind_is(name, "identifier") && !node_kind_is(name, "property_identifier"))
@@ -2886,7 +2900,7 @@ static const char *ts_nested_def_qn(TSLSPContext *ctx, TSNode name) {
     char *text = node_text(ctx, name);
     if (!text)
         return NULL;
-    const char *qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, text);
+    const char *qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->caller_scope_qn, text);
     return qn && cbm_registry_lookup_func(ctx->registry, qn) ? qn : NULL;
 }
 
@@ -3211,13 +3225,18 @@ static void process_node(TSLSPContext* ctx, TSNode node) {
     if (strcmp(kind, "class_declaration") == 0) {
         // Find the class name to set enclosing_class_qn for methods.
         TSNode name = ts_node_child_by_field_name(node, "name", TS_LSP_FIELD_LEN("name"));
+        // `this` looks its class up by the Module QN; the methods are named as callers.
         const char* class_qn = NULL;
+        const char* caller_class_qn = NULL;
         if (!ts_node_is_null(name) && ctx->module_qn) {
             char* cn = node_text(ctx, name);
-            if (cn) class_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, cn);
+            if (cn) {
+                class_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, cn);
+                caller_class_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->caller_scope_qn, cn);
+            }
         }
         TSNode body = ts_node_child_by_field_name(node, "body", TS_LSP_FIELD_LEN("body"));
-        if (!ts_node_is_null(body) && class_qn) {
+        if (!ts_node_is_null(body) && class_qn && caller_class_qn) {
             uint32_t nc = ts_node_named_child_count(body);
             for (uint32_t i = 0; i < nc; i++) {
                 TSNode m = ts_node_named_child(body, i);
@@ -3226,9 +3245,7 @@ static void process_node(TSLSPContext* ctx, TSNode node) {
                 if (ts_node_is_null(mname)) continue;
                 char* mn = node_text(ctx, mname);
                 if (!mn) continue;
-                const char* mqn = strcmp(mn, "constructor") == 0
-                    ? cbm_arena_sprintf(ctx->arena, "%s.%s", class_qn, mn)
-                    : cbm_arena_sprintf(ctx->arena, "%s.%s", class_qn, mn);
+                const char* mqn = cbm_arena_sprintf(ctx->arena, "%s.%s", caller_class_qn, mn);
                 process_function_body(ctx, m, mqn, class_qn);
             }
         }
@@ -3348,7 +3365,7 @@ static void process_top_level_variables(TSLSPContext *ctx, TSNode declaration) {
         if (!function_name)
             continue;
         const char *function_qn =
-            cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, function_name);
+            cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->caller_scope_qn, function_name);
         process_function_body(ctx, value, function_qn, NULL);
     }
 }
@@ -3384,7 +3401,7 @@ void ts_lsp_process_file(TSLSPContext* ctx, TSNode root) {
             if (ts_node_is_null(name) || !ctx->module_qn) continue;
             char* fn = node_text(ctx, name);
             if (!fn) continue;
-            const char* fqn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, fn);
+            const char* fqn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->caller_scope_qn, fn);
             process_function_body(ctx, child, fqn, NULL);
         } else if (strcmp(kind, "class_declaration") == 0) {
             process_node(ctx, child);
@@ -3401,7 +3418,7 @@ void ts_lsp_process_file(TSLSPContext* ctx, TSNode root) {
                     if (ts_node_is_null(name) || !ctx->module_qn) continue;
                     char* fn = node_text(ctx, name);
                     if (!fn) continue;
-                    const char* fqn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, fn);
+                    const char* fqn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->caller_scope_qn, fn);
                     process_function_body(ctx, inner, fqn, NULL);
                 } else if (strcmp(ik, "lexical_declaration") == 0 ||
                            strcmp(ik, "variable_declaration") == 0) {
@@ -3433,6 +3450,7 @@ void ts_lsp_init(TSLSPContext* ctx, CBMArena* arena, const char* source, int sou
     ctx->source_len = source_len;
     ctx->registry = registry;
     ctx->module_qn = module_qn;
+    ctx->caller_scope_qn = module_qn;
     ctx->resolved_calls = out;
     ctx->js_mode = js_mode;
     ctx->jsx_mode = jsx_mode;
@@ -3441,6 +3459,20 @@ void ts_lsp_init(TSLSPContext* ctx, CBMArena* arena, const char* source, int sou
 
     const char* debug_env = getenv("CBM_LSP_DEBUG");
     ctx->debug = (debug_env && debug_env[0]);
+}
+
+/* The definitions of `views/index.tsx` are `views.Main`, not `views.index.Main`, and
+ * the calls in them carry that caller: name the callers of an index file the same way,
+ * or no resolution joins its call (upstream c94048a9, cc83cb14). Names this file looks
+ * UP keep the Module QN: `views` is also the scope of `views.tsx` beside the directory,
+ * whose definitions this file does not see. */
+static void ts_lsp_set_caller_scope(TSLSPContext *ctx, const char *rel_path) {
+    size_t len = 0;
+    if (!cbm_fqn_index_scope(rel_path, ctx->module_qn, &len))
+        return;
+    const char *scope = cbm_arena_strndup(ctx->arena, ctx->module_qn, len);
+    if (scope)
+        ctx->caller_scope_qn = scope;
 }
 
 enum { TS_IMPORT_FIRST_CAPACITY = 8, TS_SCRATCH_ARENA_BLOCK = 4096 };
@@ -5139,7 +5171,7 @@ static void ast_sweep_shapes(TSLSPContext* ctx, TSNode root, CBMTypeRegistry* re
 
 void cbm_run_ts_lsp(CBMArena* arena, CBMFileResult* result,
                     const char* source, int source_len, TSNode root,
-                    bool js_mode, bool jsx_mode, bool dts_mode) {
+                    bool js_mode, bool jsx_mode, bool dts_mode, const char* rel_path) {
     if (!arena || !result || !source || ts_node_is_null(root)) return;
     ts_type_budget_reset((size_t)source_len);
 
@@ -5165,6 +5197,7 @@ void cbm_run_ts_lsp(CBMArena* arena, CBMFileResult* result,
     TSLSPContext ctx;
     ts_lsp_init(&ctx, arena, source, source_len, &reg, result->module_qn,
                 js_mode, jsx_mode, dts_mode, &result->resolved_calls);
+    ts_lsp_set_caller_scope(&ctx, rel_path);
 
     // Add imports early so type-resolution passes can rewrite NAMED references that
     // refer to imported symbols. ts_parse_type_node consults these via
@@ -5359,7 +5392,7 @@ void cbm_run_ts_lsp_cross_with_registry(CBMArena* arena,
                                         const char** import_names, const char** import_qns,
                                         int import_count,
                                         TSTree* cached_tree,
-                                        CBMResolvedCallArray* out) {
+                                        CBMResolvedCallArray* out, const char* rel_path) {
     if (!arena || !out || !reg) return;
 
     ts_type_budget_reset((size_t)source_len);
@@ -5404,6 +5437,7 @@ void cbm_run_ts_lsp_cross_with_registry(CBMArena* arena,
     TSLSPContext ctx;
     ts_lsp_init(&ctx, arena, source, source_len, &overlay, module_qn,
                 js_mode, jsx_mode, dts_mode, out);
+    ts_lsp_set_caller_scope(&ctx, rel_path);
     for (int i = 0; i < import_count; i++) {
         if (import_names && import_qns && import_names[i] && import_qns[i]) {
             ts_lsp_add_import(&ctx, import_names[i], import_qns[i]);
@@ -5428,7 +5462,7 @@ void cbm_run_ts_lsp_cross(CBMArena* arena,
                           CBMLSPDef* defs, int def_count,
                           const char** import_names, const char** import_qns, int import_count,
                           TSTree* cached_tree,
-                          CBMResolvedCallArray* out) {
+                          CBMResolvedCallArray* out, const char* rel_path) {
     if (!arena || !out) return;
 
     atomic_fetch_add(&g_ts_full_reg_builds, 1L);
@@ -5598,6 +5632,7 @@ void cbm_run_ts_lsp_cross(CBMArena* arena,
     TSLSPContext ctx;
     ts_lsp_init(&ctx, arena, source, source_len, &reg, module_qn,
                 js_mode, jsx_mode, dts_mode, out);
+    ts_lsp_set_caller_scope(&ctx, rel_path);
 
     // Add imports early so type passes can resolve imported types.
     for (int i = 0; i < import_count; i++) {

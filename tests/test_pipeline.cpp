@@ -17828,6 +17828,101 @@ TEST(python_call_through_a_module_object_parallel) {
     PASS();
 }
 
+/* The exact CALLS edges of a small TypeScript/JavaScript project, `src -> dst` with the
+ * project prefix cut, on the route `pad_files` picks; and the same graph after an update
+ * of each file. Every file lies under `ts1/`. Returns the number of differences. */
+struct TsCallsCase {
+    const std::vector<ParityFile> files;
+    const std::vector<const char *> calls;
+};
+static int ts_calls_failures(const TsCallsCase &c, int pad_files) {
+    ParityRepo repo(pad_files);
+    for (const ParityFile &f : c.files) {
+        repo.put(f.path, f.text);
+    }
+    if (repo.index(repo.base_db) != 0) {
+        return -1;
+    }
+    ParityGraph graph = parity_graph(repo.base_db);
+    std::set<std::string> want(c.calls.begin(), c.calls.end());
+    int bad = 0;
+    for (const auto &item : graph) {
+        size_t arrow = item.first.find(" -> ");
+        if (item.first.rfind("CALLS ", 0) != 0 || arrow == std::string::npos) {
+            continue;
+        }
+        size_t from = item.first.find(".ts1.");
+        size_t to = item.first.find(".ts1.", arrow);
+        if (from == std::string::npos || from > arrow || to == std::string::npos) {
+            continue;
+        }
+        std::string edge = item.first.substr(from + 5, arrow - from - 5) + " -> " +
+                           item.first.substr(to + 5);
+        if (want.erase(edge) == 0) {
+            printf("    unexpected call: %s\n", edge.c_str());
+            bad++;
+        }
+    }
+    for (const std::string &edge : want) {
+        printf("    missing call: %s\n", edge.c_str());
+        bad++;
+    }
+    for (const ParityFile &f : c.files) {
+        repo.put(f.path, std::string(f.text) + "// edited\n");
+        bad += repo.diff(f.path, &graph) != 0;
+        repo.put(f.path, f.text);
+    }
+    return bad;
+}
+
+/* A component or function of an index file is named under its directory
+ * (`views.Main`), and its calls join under that name: functions, arrows, nested
+ * helpers, object-literal and class methods. `views.tsx` beside the directory has the
+ * same scope and a Badge of its own, which the import must beat; `Panel.index.tsx` is no
+ * index file. */
+static const TsCallsCase g_ts_index_calls = {
+    {{"ts1/svc.ts", "export class Svc { ping(): void {} pong(): void {} }\n"
+                    "export class Dup { ping(): void {} pong(): void {} }\n"},
+     {"ts1/Badge.tsx", "export function Badge() { return <span/>; }\n"},
+     {"ts1/views.tsx", "export function Badge() { return <div/>; }\n"},
+     {"ts1/views/index.tsx",
+      "import { Svc } from '../svc';\nimport { Badge } from '../Badge';\n"
+      "export function Main(s: Svc) { s.ping(); return <Badge />; }\n"
+      "export const Compact = (s: Svc) => {\n"
+      "  const inner = () => { s.ping(); };\n  s.pong();\n  return <Badge />;\n};\n"
+      "export class Card { render(s: Svc) { s.ping(); return <Badge />; } }\n"
+      "export const impl = { run(s: Svc) { s.pong(); } };\n"},
+     {"ts1/views/Panel.index.tsx", "import { Svc } from '../svc';\n"
+                                   "export function Dotted(s: Svc) { s.ping(); }\n"}},
+    {"views.Main -> svc.Svc.ping", "views.Main -> Badge.Badge", "views.inner -> svc.Svc.ping",
+     "views.Compact -> svc.Svc.pong", "views.Compact -> Badge.Badge",
+     "views.Card.render -> svc.Svc.ping", "views.Card.render -> Badge.Badge",
+     "views.run -> svc.Svc.pong", "views.Panel.index.Dotted -> svc.Svc.ping"}};
+
+TEST(ts_index_file_calls_join_their_callers) {
+    ASSERT_EQ(ts_calls_failures(g_ts_index_calls, 0), 0);
+    ASSERT_EQ(ts_calls_failures(g_ts_index_calls, 40), 0);
+    PASS();
+}
+
+/* Methods of an imported generic, and calls in nested functions and object literals. */
+static const TsCallsCase g_ts_nested_generic_calls = {
+    {{"ts1/repo.ts", "export class Base { save(): void {} }\n"
+                     "export class Repo<T> extends Base { find(): T { return null as any; } }\n"
+                     "export class Other { find(): void {} save(): void {} }\n"},
+     {"ts1/use.ts", "import { Repo } from './repo';\n"
+                    "export function outer(r: Repo<string>) {\n"
+                    "  function decl() { r.save(); }\n"
+                    "  const api = { runIt: () => r.find() };\n"
+                    "  decl();\n  return api;\n}\n"}},
+    {"use.decl -> repo.Base.save", "use.runIt -> repo.Repo.find", "use.outer -> use.decl"}};
+
+TEST(ts_nested_functions_call_imported_generic_methods) {
+    ASSERT_EQ(ts_calls_failures(g_ts_nested_generic_calls, 0), 0);
+    ASSERT_EQ(ts_calls_failures(g_ts_nested_generic_calls, 40), 0);
+    PASS();
+}
+
 static std::atomic<int> g_defs_full_route{0};
 static void file_defs_route_sink(const char *line) {
     if (line && strstr(line, "path=file_defs_reindex")) {
@@ -23100,6 +23195,8 @@ SUITE(pipeline) {
     RUN_TEST(python_call_on_declared_return_of_another_file_parallel);
     RUN_TEST(python_call_through_a_module_object_sequential);
     RUN_TEST(python_call_through_a_module_object_parallel);
+    RUN_TEST(ts_index_file_calls_join_their_callers);
+    RUN_TEST(ts_nested_functions_call_imported_generic_methods);
     RUN_TEST(incremental_update_without_stored_definitions_rebuilds);
 #ifdef _WIN32
     RUN_TEST(pipeline_lease_windows_ambiguous_missing_and_replaced_names);

@@ -52,6 +52,7 @@ typedef struct {
 
     // File / surrounding context.
     const char *module_qn;          // QN of this file's module
+    const char *caller_scope_qn;    // prefix of this file's definitions (ts_lsp_set_caller_scope)
     const char *enclosing_func_qn;  // current function being walked, NULL at module scope
     const char *enclosing_class_qn; // current class for `this` resolution
 
@@ -137,8 +138,12 @@ void ts_process_statement(TSLSPContext *ctx, TSNode node);
 
 // Single-file LSP. Builds a registry from result->defs + the TS stdlib subset, runs
 // resolution, and writes resolved calls into result->resolved_calls.
+// rel_path (here and below) is the file's path in the repository: an index file names
+// its definitions under its directory (cbm_fqn_index_scope). NULL: the Module QN alone
+// decides.
 void cbm_run_ts_lsp(CBMArena *arena, CBMFileResult *result, const char *source, int source_len,
-                    TSNode root, bool js_mode, bool jsx_mode, bool dts_mode);
+                    TSNode root, bool js_mode, bool jsx_mode, bool dts_mode,
+                    const char *rel_path = NULL);
 
 // Cross-file LSP. Caller passes in cross-file definitions (CBMLSPDef list) and the
 // resolved import → module-QN map. Re-parses source if cached_tree is NULL.
@@ -146,7 +151,7 @@ void cbm_run_ts_lsp_cross(CBMArena *arena, const char *source, int source_len,
                           const char *module_qn, bool js_mode, bool jsx_mode, bool dts_mode,
                           CBMLSPDef *defs, int def_count, const char **import_names,
                           const char **import_qns, int import_count, TSTree *cached_tree,
-                          CBMResolvedCallArray *out);
+                          CBMResolvedCallArray *out, const char *rel_path = NULL);
 
 // Tier 2: build a project-wide TS/JS/TSX registry ONCE from all defs
 // (filters by lang). Shared READ-ONLY base; per-file overlays chain to
@@ -162,7 +167,8 @@ void cbm_run_ts_lsp_cross_with_registry(CBMArena *arena, const char *source, int
                                         bool dts_mode, CBMTypeRegistry *reg, CBMLSPDef *defs,
                                         int def_count, const char **import_names,
                                         const char **import_qns, int import_count,
-                                        TSTree *cached_tree, CBMResolvedCallArray *out);
+                                        TSTree *cached_tree, CBMResolvedCallArray *out,
+                                        const char *rel_path = NULL);
 
 // Register the TypeScript / JavaScript stdlib subset (Promise, Array<T>, Map<K,V>, Set<T>,
 // Object, Function, console, JSON) into a registry. v1 is hand-curated; a generator script

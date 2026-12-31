@@ -203,11 +203,12 @@ void cbm_pxc_run_one(CBMLanguage lang, CBMFileResult *r, const char *source, int
                      const char *module_qn, const char *rel_path, CBMLSPDef *defs, int def_count,
                      const char **imp_names, const char **imp_qns, int imp_count);
 
-/* TS / JS / JSX / TSX variant with explicit dialect flags. */
+/* TS / JS / JSX / TSX variant with explicit dialect flags. rel_path: as in
+ * cbm_run_ts_lsp_cross. */
 void cbm_pxc_run_one_ts(CBMFileResult *r, const char *source, int source_len, const char *module_qn,
                         CBMLSPDef *defs, int def_count, const char **imp_names,
                         const char **imp_qns, int imp_count, bool js_mode, bool jsx_mode,
-                        bool dts_mode);
+                        bool dts_mode, const char *rel_path);
 
 /* Per-file cross-LSP dispatch shared by the parallel resolve worker AND the
  * sequential driver (one path = one semantics): module-def-index filter →
