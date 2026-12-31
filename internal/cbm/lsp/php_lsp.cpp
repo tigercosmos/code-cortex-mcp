@@ -2906,12 +2906,15 @@ static void extract_ctor_assignments(PHPLSPContext *ctx, TSNode ctor_method,
                                       php_class_fields_t *out) {
     TSNode params = ts_node_child_by_field_name(ctor_method, "parameters", 10);
     /* Build a small param-name -> type map for this constructor. */
-    const char *names[32];
-    const CBMType *types[32];
+    const char **names = NULL;
+    const CBMType **types = NULL;
     int pc = 0;
     if (!ts_node_is_null(params)) {
         uint32_t nc = ts_node_child_count(params);
-        for (uint32_t i = 0; i < nc && pc < 32; i++) {
+        names = (const char **)cbm_arena_alloc(ctx->arena, ((size_t)nc + 1) * sizeof(*names));
+        types = (const CBMType **)cbm_arena_alloc(ctx->arena, ((size_t)nc + 1) * sizeof(*types));
+        if (!names || !types) return;
+        for (uint32_t i = 0; i < nc; i++) {
             TSNode p = ts_node_child(params, i);
             if (ts_node_is_null(p) || !ts_node_is_named(p)) continue;
             const char *pk = ts_node_type(p);
@@ -3516,11 +3519,13 @@ static void flatten_trait_into_class(PHPLSPContext *ctx, CBMTypeRegistry *reg,
 static void process_trait_use(PHPLSPContext *ctx, CBMTypeRegistry *reg, const char *class_qn,
                               TSNode use_decl) {
     /* Collect the named traits and any `as` alias clauses. */
-    const char *trait_qns[16];
     int trait_count = 0;
 
     uint32_t nc = ts_node_child_count(use_decl);
-    for (uint32_t i = 0; i < nc && trait_count < 16; i++) {
+    const char **trait_qns =
+        (const char **)cbm_arena_alloc(ctx->arena, ((size_t)nc + 1) * sizeof(*trait_qns));
+    if (!trait_qns) return;
+    for (uint32_t i = 0; i < nc; i++) {
         TSNode c = ts_node_child(use_decl, i);
         if (ts_node_is_null(c) || !ts_node_is_named(c)) continue;
         const char *k = ts_node_type(c);

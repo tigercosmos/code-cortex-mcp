@@ -1136,6 +1136,39 @@ static const char *kt_qn_for_class_decl(KotlinLSPContext *ctx, TSNode class_node
     return kt_join_dot(ctx->arena, ctx->package_qn, short_name);
 }
 
+/* The fields a class registers: grown without a bound, so that a wide class
+ * keeps them all, and NULL-terminated after every addition. */
+typedef struct {
+    const char **names;
+    const CBMType **types;
+    int count;
+    int cap;
+} kt_fields_t;
+
+static void kt_add_field(CBMArena *arena, kt_fields_t *f, const char *name, const CBMType *type) {
+    if (f->count + 1 >= f->cap) {
+        int cap = f->cap ? f->cap * 2 : 16;
+        const char **names = (const char **)cbm_arena_alloc(arena, sizeof(*names) * (size_t)cap);
+        const CBMType **types =
+            (const CBMType **)cbm_arena_alloc(arena, sizeof(*types) * (size_t)cap);
+        if (!names || !types) {
+            return;
+        }
+        if (f->count > 0) {
+            memcpy(names, f->names, sizeof(*names) * (size_t)f->count);
+            memcpy(types, f->types, sizeof(*types) * (size_t)f->count);
+        }
+        f->names = names;
+        f->types = types;
+        f->cap = cap;
+    }
+    f->names[f->count] = name;
+    f->types[f->count] = type;
+    f->count++;
+    f->names[f->count] = NULL;
+    f->types[f->count] = NULL;
+}
+
 static void kt_process_class_decl(KotlinLSPContext *ctx, TSNode node) {
     const char *class_qn = kt_qn_for_class_decl(ctx, node);
     if (!class_qn) {
@@ -1152,10 +1185,11 @@ static void kt_process_class_decl(KotlinLSPContext *ctx, TSNode node) {
     TSNode delegation = kt_child_kind(node, "delegation_specifiers");
     {
         TSNode dcontainer = ts_node_is_null(delegation) ? node : delegation;
-        const char *parents[16];
         int parent_count = 0;
         uint32_t dnc = ts_node_named_child_count(dcontainer);
-        for (uint32_t di = 0; di < dnc && parent_count < 15; di++) {
+        const char **parents = (const char **)cbm_arena_alloc(
+            ctx->arena, sizeof(const char *) * ((size_t)dnc + 1));
+        for (uint32_t di = 0; parents && di < dnc; di++) {
             TSNode dc = ts_node_named_child(dcontainer, di);
             if (kt_node_is(dc, "delegation_specifier")) {
                 /* Find user_type or constructor_invocation */
@@ -1183,15 +1217,8 @@ static void kt_process_class_decl(KotlinLSPContext *ctx, TSNode node) {
             }
         }
         if (parent_count > 0) {
-            const char **embedded = (const char **)cbm_arena_alloc(
-                ctx->arena, sizeof(const char *) * (size_t)(parent_count + 1));
-            if (embedded) {
-                for (int p = 0; p < parent_count; p++) {
-                    embedded[p] = parents[p];
-                }
-                embedded[parent_count] = NULL;
-                rt.embedded_types = embedded;
-            }
+            parents[parent_count] = NULL;
+            rt.embedded_types = parents;
         }
     }
 
@@ -1240,9 +1267,7 @@ static void kt_process_class_decl(KotlinLSPContext *ctx, TSNode node) {
      * constructor val/var parameters. Source 2: class-body val/var
      * `property_declaration` nodes (e.g. `private val data = ...`). Both
      * become accessible via `name`-based scope lookup inside any method. */
-    const char *fnames[64];
-    const CBMType *ftypes[64];
-    int field_count = 0;
+    kt_fields_t fields = {};
 
     TSNode pc = kt_child_kind(node, "primary_constructor");
     if (!ts_node_is_null(pc)) {
@@ -1253,7 +1278,7 @@ static void kt_process_class_decl(KotlinLSPContext *ctx, TSNode node) {
         TSNode pcontainer = ts_node_is_null(params) ? pc : params;
         {
             uint32_t pnc = ts_node_named_child_count(pcontainer);
-            for (uint32_t pi = 0; pi < pnc && field_count < 63; pi++) {
+            for (uint32_t pi = 0; pi < pnc; pi++) {
                 TSNode p = ts_node_named_child(pcontainer, pi);
                 if (!kt_node_is(p, "class_parameter")) {
                     continue;
@@ -1287,9 +1312,7 @@ static void kt_process_class_decl(KotlinLSPContext *ctx, TSNode node) {
                 const CBMType *ft = ts_node_is_null(type_node)
                                         ? cbm_type_unknown()
                                         : kotlin_parse_type_node(ctx, type_node);
-                fnames[field_count] = fname;
-                ftypes[field_count] = ft;
-                field_count++;
+                kt_add_field(ctx->arena, &fields, fname, ft);
             }
         }
     }
@@ -1298,7 +1321,7 @@ static void kt_process_class_decl(KotlinLSPContext *ctx, TSNode node) {
     TSNode body_for_props = kt_child_kind(node, "class_body");
     if (!ts_node_is_null(body_for_props)) {
         uint32_t bnc = ts_node_named_child_count(body_for_props);
-        for (uint32_t i = 0; i < bnc && field_count < 63; i++) {
+        for (uint32_t i = 0; i < bnc; i++) {
             TSNode m = ts_node_named_child(body_for_props, i);
             if (!kt_node_is(m, "property_declaration")) {
                 continue;
@@ -1344,27 +1367,13 @@ static void kt_process_class_decl(KotlinLSPContext *ctx, TSNode node) {
                     }
                 }
             }
-            fnames[field_count] = pname;
-            ftypes[field_count] = pt;
-            field_count++;
+            kt_add_field(ctx->arena, &fields, pname, pt);
         }
     }
 
-    if (field_count > 0) {
-        const char **fn = (const char **)cbm_arena_alloc(ctx->arena, sizeof(const char *) *
-                                                                         (size_t)(field_count + 1));
-        const CBMType **ft = (const CBMType **)cbm_arena_alloc(
-            ctx->arena, sizeof(const CBMType *) * (size_t)(field_count + 1));
-        if (fn && ft) {
-            for (int i = 0; i < field_count; i++) {
-                fn[i] = fnames[i];
-                ft[i] = ftypes[i];
-            }
-            fn[field_count] = NULL;
-            ft[field_count] = NULL;
-            rt.field_names = fn;
-            rt.field_types = ft;
-        }
+    if (fields.count > 0) {
+        rt.field_names = fields.names;
+        rt.field_types = fields.types;
     }
 
     cbm_registry_add_type((CBMTypeRegistry *)ctx->registry, rt);
@@ -1415,10 +1424,11 @@ static void kt_process_object_decl(KotlinLSPContext *ctx, TSNode node, bool is_c
     TSNode delegation = kt_child_kind(node, "delegation_specifiers");
     {
         TSNode dcontainer = ts_node_is_null(delegation) ? node : delegation;
-        const char *parents[16];
         int parent_count = 0;
         uint32_t dnc = ts_node_named_child_count(dcontainer);
-        for (uint32_t di = 0; di < dnc && parent_count < 15; di++) {
+        const char **parents = (const char **)cbm_arena_alloc(
+            ctx->arena, sizeof(const char *) * ((size_t)dnc + 1));
+        for (uint32_t di = 0; parents && di < dnc; di++) {
             TSNode dc = ts_node_named_child(dcontainer, di);
             if (!kt_node_is(dc, "delegation_specifier")) {
                 continue;
@@ -1439,15 +1449,8 @@ static void kt_process_object_decl(KotlinLSPContext *ctx, TSNode node, bool is_c
             }
         }
         if (parent_count > 0) {
-            const char **embedded = (const char **)cbm_arena_alloc(
-                ctx->arena, sizeof(const char *) * (size_t)(parent_count + 1));
-            if (embedded) {
-                for (int p = 0; p < parent_count; p++) {
-                    embedded[p] = parents[p];
-                }
-                embedded[parent_count] = NULL;
-                rt.embedded_types = embedded;
-            }
+            parents[parent_count] = NULL;
+            rt.embedded_types = parents;
         }
     }
 

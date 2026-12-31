@@ -31,6 +31,7 @@
 #include "cbm.h"
 #include "lsp/kotlin_lsp.h"
 #include <string.h>
+#include <string>
 
 /* ── helpers ───────────────────────────────────────────────── */
 
@@ -570,6 +571,28 @@ TEST(ktlsp_constructor_param_property) {
     ASSERT_NOT_NULL(r);
     /* `name.uppercase()` inside describe should resolve via String.uppercase() */
     ASSERT_GTE(require_resolved(r, "describe", "uppercase"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A class kept 63 fields: a constructor parameter or a property past them had
+ * no type, and the calls through it were lost. */
+TEST(ktlsp_wide_class_keeps_the_last_field) {
+    enum { FIELDS = 90 };
+    std::string params = "class B {\n    fun tap(): Int = 1\n}\n\nclass Params(\n";
+    std::string props = "class Props {\n";
+    for (int i = 0; i < FIELDS; i++) {
+        std::string n = std::to_string(i);
+        params += "    val a" + n + ": B,\n";
+        props += "    val b" + n + ": B = B()\n";
+    }
+    std::string last = std::to_string(FIELDS - 1);
+    params += ") {\n    fun useParam(): Int = a" + last + ".tap()\n}\n\n";
+    props += "    fun useProp(): Int = b" + last + ".tap()\n}\n";
+    CBMFileResult *r = extract_kotlin((params + props).c_str());
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "useParam", "B.tap"), 0);
+    ASSERT_GTE(require_resolved(r, "useProp", "B.tap"), 0);
     cbm_free_result(r);
     PASS();
 }
@@ -1143,6 +1166,7 @@ SUITE(kotlin_lsp) {
     RUN_TEST(ktlsp_stdlib_string_chain);
     RUN_TEST(ktlsp_stdlib_collection_pipe);
     RUN_TEST(ktlsp_constructor_param_property);
+    RUN_TEST(ktlsp_wide_class_keeps_the_last_field);
     RUN_TEST(ktlsp_local_function);
     RUN_TEST(ktlsp_factory_pattern);
     RUN_TEST(ktlsp_resolves_more_than_textual);

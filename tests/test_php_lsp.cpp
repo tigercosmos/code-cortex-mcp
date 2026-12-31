@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <string>
 
 /* ── Helpers ───────────────────────────────────────────────────── */
 
@@ -5453,6 +5454,35 @@ TEST(phplsp_long_constructor_keeps_late_field_issue2388) {
     PASS();
 }
 
+/* The constructor's parameters and the traits of one `use` were kept in tables of
+ * 32 and 16: the fields and the methods of the later ones were lost. */
+TEST(phplsp_many_parameters_and_traits_keep_the_last) {
+    enum { PARAMS = 50, TRAITS = 24 };
+    std::string src = "<?php\nclass B { public function tap(): int { return 1; } }\n";
+    for (int i = 0; i < TRAITS; i++) {
+        std::string n = std::to_string(i);
+        src += "trait T" + n + " { public function run" + n + "(): B { return new B(); } }\n";
+    }
+    src += "class Wide {\n    use T0";
+    for (int i = 1; i < TRAITS; i++) {
+        src += ", T" + std::to_string(i);
+    }
+    src += ";\n    public function __construct(B $p0";
+    for (int i = 1; i < PARAMS; i++) {
+        src += ", B $p" + std::to_string(i);
+    }
+    src += ") {\n        $this->late = $p" + std::to_string(PARAMS - 1) + ";\n    }\n";
+    src += "    public function field(): void { $this->late->tap(); }\n";
+    src += "    public function mixin(): void { $this->run" + std::to_string(TRAITS - 1) +
+           "()->tap(); }\n}\n";
+    CBMFileResult *r = extract_php(src.c_str());
+    ASSERT(r);
+    ASSERT(require_resolved(r, "Wide.field", "B.tap") >= 0);
+    ASSERT(require_resolved(r, "Wide.mixin", "B.tap") >= 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* Resolved calls from the method whose QN ends in `caller` to a callee whose QN
  * ends in `callee`. */
 static int count_resolved_suffix(const CBMFileResult *r, const char *caller, const char *callee) {
@@ -5886,6 +5916,7 @@ SUITE(php_lsp) {
     RUN_TEST(phplsp_realistic_carbon_chain_in_method);
     RUN_TEST(phplsp_realistic_eloquent_model);
     RUN_TEST(phplsp_long_constructor_keeps_late_field_issue2388);
+    RUN_TEST(phplsp_many_parameters_and_traits_keep_the_last);
     RUN_TEST(phplsp_class_fields_past_wide_file_issue2388);
     RUN_TEST(phplsp_class_fields_work_linear_issue2388);
 }
