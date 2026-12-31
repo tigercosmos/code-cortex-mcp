@@ -910,6 +910,10 @@ void cbm_pipeline_emit_client_route_call(cbm_gbuf_t *gb, int64_t func_id, const 
 
 int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
                                   int file_count);
+/* Enter a definition in the name registry, as a full index does. False when its
+ * label has no place there. */
+bool cbm_pipeline_register_def(cbm_registry_t *registry, const CBMDefinition *def, const char *rel,
+                               CBMLanguage lang, size_t module_prefix_len);
 /* The extraction of that pass alone, on this thread; see results_ready. */
 void cbm_pipeline_extract_files(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
                                 int file_count, CBMFileResult **cache);

@@ -537,6 +537,38 @@ static void link_def_parent(cbm_pipeline_ctx_t *ctx, const CBMDefinition *def, C
  * the file's own doc (passed with its first def only), goes on the File node.
  * `link_parent` links its DEFINES_METHOD right away; with the result cache the
  * pass links every method once every file is registered. */
+/* Registry membership is defined ONCE by cbm_label_is_registry_symbol
+ * (helpers.cpp): callables + type-like containers (INHERITS/IMPLEMENTS/
+ * method/field resolution), Variable/Field (READS/WRITES resolution), and
+ * Table/View (SQL FROM/JOIN lineage). pipeline_incremental.cpp seeds the nodes
+ * of unchanged files through the SAME predicate.
+ * The registry's test verdict is the extractor's, OR the extractor's own
+ * file rule (cbm_is_test_file) on the node's file and language, OR the
+ * test-double path rule (cbm_registry_test_double_path), there too
+ * (upstream 6519e1a7, 7a0b0d25). The file rule is needed because the
+ * extractor gives a definition the file's verdict only for functions,
+ * methods and the module: a variable, field or class in a test file keeps
+ * is_test=false, and ranked as real code it beat production candidates on
+ * proximity. Ranking only: the stored is_test property is untouched. */
+bool cbm_pipeline_register_def(cbm_registry_t *registry, const CBMDefinition *def, const char *rel,
+                               CBMLanguage lang, size_t module_prefix_len) {
+    if (!def->name || !def->qualified_name || !cbm_label_is_registry_symbol(def->label)) {
+        return false;
+    }
+    /* A generated member (a Java record's implicit accessor) is registered
+     * by qualified name only (upstream 729ce339). */
+    if (cbm_def_generated(def)) {
+        cbm_registry_add_qn_only(registry, def->qualified_name, def->label);
+        return true;
+    }
+    const char *def_rel = def->file_path ? def->file_path : rel;
+    bool is_test =
+        def->is_test || cbm_is_test_file(def_rel, lang) || cbm_registry_test_double_path(def_rel);
+    cbm_registry_add_lang_in_module(registry, def->name, def->qualified_name, def->label, lang,
+                                    module_prefix_len, is_test);
+    return true;
+}
+
 static void process_def(cbm_pipeline_ctx_t *ctx, const CBMDefinition *def, const char *rel,
                         size_t module_prefix_len, CBMLanguage lang, const char *file_doc,
                         bool link_parent) {
@@ -573,32 +605,8 @@ static void process_def(cbm_pipeline_ctx_t *ctx, const CBMDefinition *def, const
     if (node_id > 0) {
         cbm_pipeline_emit_def_route(ctx->gbuf, node_id, def, def_rel);
     }
-    /* Registry membership is defined ONCE by cbm_label_is_registry_symbol
-     * (helpers.cpp): callables + type-like containers (INHERITS/IMPLEMENTS/
-     * method/field resolution), Variable/Field (READS/WRITES resolution), and
-     * Table/View (SQL FROM/JOIN lineage). pass_parallel.cpp and
-     * pipeline_incremental.cpp seed through the SAME predicate, so the three
-     * registries cannot diverge — which is what the old KEEP-IN-SYNC comments
-     * were asking three separate copies to guarantee by hand.
-     * The registry's test verdict is the extractor's, OR the extractor's own
-     * file rule (cbm_is_test_file) on the node's file and language, OR the
-     * test-double path rule (cbm_registry_test_double_path), at all three
-     * (upstream 6519e1a7, 7a0b0d25). The file rule is needed because the
-     * extractor gives a definition the file's verdict only for functions,
-     * methods and the module: a variable, field or class in a test file keeps
-     * is_test=false, and ranked as real code it beat production candidates on
-     * proximity. Ranking only: the stored is_test property is untouched. */
-    if (node_id > 0 && cbm_label_is_registry_symbol(def->label)) {
-        /* A generated member (a Java record's implicit accessor) is registered
-         * by qualified name only, at all three seeding sites (upstream 729ce339). */
-        if (cbm_def_generated(def)) {
-            cbm_registry_add_qn_only(ctx->registry, def->qualified_name, def->label);
-        } else {
-            bool is_test = def->is_test || cbm_is_test_file(def_rel, lang) ||
-                           cbm_registry_test_double_path(def_rel);
-            cbm_registry_add_lang_in_module(ctx->registry, def->name, def->qualified_name,
-                                            def->label, lang, module_prefix_len, is_test);
-        }
+    if (node_id > 0) {
+        (void)cbm_pipeline_register_def(ctx->registry, def, rel, lang, module_prefix_len);
     }
     char *file_qn = cbm_pipeline_fqn_compute(ctx->project_name, rel, "__file__");
     const cbm_gbuf_node_t *file_node = cbm_gbuf_find_by_qn(ctx->gbuf, file_qn);

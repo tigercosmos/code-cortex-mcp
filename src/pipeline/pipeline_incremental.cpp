@@ -1540,45 +1540,43 @@ static bool incr_label_is_registry_symbol(const char *label) {
     return cbm_label_is_registry_symbol(label);
 }
 
-/* Callback for cbm_gbuf_foreach_node: seed the registry with the existing
- * project's definition symbols so the resolver can match cross-file symbols
- * during incremental. Mirrors the full-index registry contents exactly so an
- * incremental re-resolve picks the same nodes a full reindex would. */
+/* Seed the registry with the existing project's definition symbols so the
+ * resolver can match cross-file symbols during incremental. Mirrors the full-index registry
+ * contents exactly so an incremental re-resolve picks the same nodes a full reindex would. */
 typedef struct {
     cbm_registry_t *registry;
-    const char *project;        /* bounds Python function-local detection per file */
-    CBMHashTable *lang_by_path; /* rel_path -> (CBMLanguage + 1) of every discovered file;
-                                 * keys borrowed */
+    const char *project; /* bounds Python function-local detection per file */
+    /* QN -> label, where a file defines one QN as two kinds of symbol (a C++
+     * class whose parse went wrong can leave a function of its name): the graph
+     * keeps the last definition, the registry the first. Borrowed strings. */
+    std::unordered_map<std::string_view, const char *> first_labels;
 } registry_seed_t;
 
-/* The language discovery gave a stored node's file (user extension mappings
- * included), as the full index extracted it with; CBM_LANG_COUNT when the file
- * is not in the current discovery. */
-static CBMLanguage incr_node_language(const registry_seed_t *seed, const cbm_gbuf_node_t *node) {
-    void *v = seed->lang_by_path && node->file_path
-                  ? cbm_ht_get(seed->lang_by_path, node->file_path)
-                  : NULL;
-    return v ? (CBMLanguage)((uintptr_t)v - SKIP_ONE) : CBM_LANG_COUNT;
-}
-
-static void registry_visitor(const cbm_gbuf_node_t *node, void *userdata) {
-    const registry_seed_t *seed = (const registry_seed_t *)userdata;
+/* `file_lang`: the language discovery gave the node's file (user extension
+ * mappings included), as the full index extracted it with; CBM_LANG_COUNT when
+ * the file is not in the current discovery. */
+static void registry_add_node(const registry_seed_t *seed, const cbm_gbuf_node_t *node,
+                              CBMLanguage file_lang) {
     cbm_registry_t *r = seed->registry;
     if (!incr_label_is_registry_symbol(node->label)) {
         return;
+    }
+    const char *label = node->label;
+    if (!seed->first_labels.empty()) {
+        auto it = seed->first_labels.find(node->qualified_name);
+        label = it == seed->first_labels.end() ? label : it->second;
     }
     /* A generated member stays out of the short-name index here as in the
      * full index (pass_definitions.cpp); its stored node carries the mark
      * (the incremental gbuf is loaded with full properties). */
     if (cbm_node_props_generated(node->properties_json)) {
-        cbm_registry_add_qn_only(r, node->qualified_name, node->label);
+        cbm_registry_add_qn_only(r, node->qualified_name, label);
         return;
     }
     /* The registry records each entry's language: a C# reference-assembly
      * stub (a `.ref.` QN) and a Python def's function-local detection (#1548)
      * depend on it, and a test caller's ranking skips other languages. A
      * `.ref.` QN takes its language from the file name. */
-    CBMLanguage file_lang = incr_node_language(seed, node);
     CBMLanguage lang = CBM_LANG_COUNT;
     if (node->qualified_name && strstr(node->qualified_name, ".ref.") && node->file_path) {
         const char *slash = strrchr(node->file_path, '/');
@@ -1599,8 +1597,8 @@ static void registry_visitor(const cbm_gbuf_node_t *node, void *userdata) {
      * the full index extracted it with OR the test-double path rule. */
     bool is_test = cbm_node_is_test(node) || cbm_is_test_file(node->file_path, file_lang) ||
                    cbm_registry_test_double_path(node->file_path);
-    cbm_registry_add_lang_in_module(r, node->name, node->qualified_name, node->label, lang,
-                                    prefix_len, is_test);
+    cbm_registry_add_lang_in_module(r, node->name, node->qualified_name, label, lang, prefix_len,
+                                    is_test);
 }
 
 /* ── The unchanged files' definitions ────────────────────────────── */
@@ -1705,6 +1703,72 @@ static bool incr_load_context(std::vector<cbm::FileDefs> all, const cbm_file_inf
         return false;
     }
     return true;
+}
+
+/* See registry_seed_t.first_labels. */
+static void incr_first_labels(const incr_context_t *context,
+                              std::unordered_map<std::string_view, const char *> *labels) {
+    std::unordered_map<std::string_view, const char *> seen;
+    for (size_t f = 0; f < context->cache.size(); f++) {
+        const CBMFileResult *result = context->stored[f] ? context->cache[f] : NULL;
+        seen.clear();
+        for (int i = 0; result && i < result->defs.count; i++) {
+            const CBMDefinition &def = result->defs.items[i];
+            if (def.qualified_name && incr_label_is_registry_symbol(def.label)) {
+                const char *first = seen.emplace(def.qualified_name, def.label).first->second;
+                if (strcmp(first, def.label) != 0) {
+                    labels->emplace(def.qualified_name, first);
+                }
+            }
+        }
+    }
+}
+
+typedef struct {
+    std::unordered_map<std::string_view, int> index;           /* rel_path -> discovered file */
+    std::vector<std::vector<const cbm_gbuf_node_t *>> by_file; /* and one for the rest */
+} incr_symbols_t;
+
+static void incr_collect_symbol(const cbm_gbuf_node_t *node, void *userdata) {
+    incr_symbols_t *st = (incr_symbols_t *)userdata;
+    if (incr_label_is_registry_symbol(node->label)) {
+        auto it = st->index.find(node->file_path ? node->file_path : "");
+        (it == st->index.end() ? st->by_file.back() : st->by_file[(size_t)it->second])
+            .push_back(node);
+    }
+}
+
+/* Enter every definition file by file, in the order of a full index: of equally
+ * good candidates for a name the resolver takes the first one entered. The
+ * files read are not in the graph at this point. */
+static void incr_seed_registry(const registry_seed_t *seed, const cbm_gbuf_t *gbuf,
+                               const cbm_file_info_t *files, int file_count,
+                               const incr_reads_t *reads) {
+    incr_symbols_t symbols;
+    symbols.by_file.resize((size_t)file_count + SKIP_ONE);
+    for (int i = 0; i < file_count; i++) {
+        symbols.index.emplace(files[i].rel_path, i);
+    }
+    cbm_gbuf_foreach_node(gbuf, incr_collect_symbol, &symbols);
+    size_t read = 0;
+    for (int i = 0; i <= file_count; i++) {
+        CBMLanguage lang = i < file_count ? files[i].language : CBM_LANG_COUNT;
+        for (const cbm_gbuf_node_t *node : symbols.by_file[(size_t)i]) {
+            registry_add_node(seed, node, lang);
+        }
+        if (read == reads->at.size() || reads->at[read] != i) {
+            continue;
+        }
+        const CBMFileResult *result = reads->cache[read++];
+        size_t prefix_len =
+            lang == CBM_LANG_PYTHON
+                ? cbm_pipeline_fqn_symbol_prefix_len(seed->project, files[i].rel_path)
+                : 0;
+        for (int d = 0; result && d < result->defs.count; d++) {
+            (void)cbm_pipeline_register_def(seed->registry, &result->defs.items[d],
+                                            files[i].rel_path, lang, prefix_len);
+        }
+    }
 }
 
 /* Put the changed files' results in their places among the stored ones. */
@@ -2270,17 +2334,9 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
 
     /* Step 5: Registry + resolve */
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-    registry_seed_t seed = {registry, project, cbm_ht_create((uint32_t)file_count * PAIR_LEN)};
-    for (int i = 0; seed.lang_by_path && i < file_count; i++) {
-        if (files[i].rel_path) {
-            cbm_ht_set(seed.lang_by_path, files[i].rel_path,
-                       (void *)((uintptr_t)files[i].language + SKIP_ONE));
-        }
-    }
-    cbm_gbuf_foreach_node(existing, registry_visitor, &seed);
-    if (seed.lang_by_path) {
-        cbm_ht_free(seed.lang_by_path);
-    }
+    registry_seed_t seed = {registry, project, {}};
+    incr_first_labels(&context, &seed.first_labels);
+    incr_seed_registry(&seed, existing, files, file_count, &reads);
     cbm_log_info("incremental.registry_seed", "symbols", itoa_buf(cbm_registry_size(registry)),
                  "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
 

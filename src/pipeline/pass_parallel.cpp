@@ -1420,21 +1420,7 @@ static int register_and_link_def(cbm_pipeline_ctx_t *ctx, const CBMDefinition *d
     if (!def->name || !def->qualified_name || !def->label) {
         return 0;
     }
-    /* Registry membership is defined ONCE by cbm_label_is_registry_symbol
-     * (helpers.cpp) — see pass_definitions.cpp for the per-label rationale,
-     * and for the test verdict (the extractor's, its file rule, the
-     * test-double path rule), judged on the path the def's node stores. */
-    if (cbm_label_is_registry_symbol(def->label)) {
-        /* A generated member: qualified name only (see pass_definitions.cpp). */
-        if (cbm_def_generated(def)) {
-            cbm_registry_add_qn_only(ctx->registry, def->qualified_name, def->label);
-        } else {
-            const char *def_rel = def->file_path ? def->file_path : rel;
-            bool is_test = def->is_test || cbm_is_test_file(def_rel, lang) ||
-                           cbm_registry_test_double_path(def_rel);
-            cbm_registry_add_lang_in_module(ctx->registry, def->name, def->qualified_name,
-                                            def->label, lang, module_prefix_len, is_test);
-        }
+    if (cbm_pipeline_register_def(ctx->registry, def, rel, lang, module_prefix_len)) {
         (*reg_entries)++;
     }
     char *file_qn = cbm_pipeline_fqn_compute(ctx->project_name, rel, "__file__");

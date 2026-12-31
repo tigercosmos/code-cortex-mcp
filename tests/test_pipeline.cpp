@@ -18645,6 +18645,8 @@ static const ParityFile g_reach_files[] = {
                   "void Emit(bool v) {}\n"},
     {"cx/usermsg.cc", "#include \"msg.h\"\nvoid UserMsg(Msg &m) { m << 1; m << true; Emit(1); "
                       "Emit(true); }\n"},
+    {"cx/dual.h", "#pragma once\nstruct Dual { int a; };\nvoid Dual(int v) {}\n"},
+    {"cx/kid.cc", "#include \"dual.h\"\nclass DualKid : public Dual { };\n"},
     {"cx/help.cc", "void HelpOut() {}\nvoid HelpIn() {}\n"},
     {"cx/user.cc", "#include \"store.h\"\nvoid HelpOut();\n"
                    "void UserCx() { OpenStore()->Put(1); Current()->Tick(); HelpOut(); }\n"},
@@ -18719,6 +18721,8 @@ static const ReachEdit g_reach_edits[] = {
      "Msg &Msg::operator<<(bool v) { return *this; }\nvoid Emit(int v) {}\n"
      "void Emit(bool v) {}\n",
      "UserMsg", NULL, NULL},
+    {"C++: comment in a class derived from a name defined twice", "cx/kid.cc",
+     "#include \"dual.h\"\nclass DualKid : public Dual { };\n// x\n", "DualKid", NULL, NULL},
     {"C++: method moved into a base", "cx/store.h",
      "#pragma once\n#include \"one.h\"\nclass Root { public: void Put(int v) {} };\n"
      "class Store : public Root { };\nStore *OpenStore();\n",
@@ -18792,6 +18796,8 @@ static const ParityFile g_package_files[] = {
     {"useloc.py", "import locl\n\n\ndef use_locl():\n    return locl.tr()\n"},
 };
 static const ReachEdit g_package_edits[] = {
+    {"Python: some of the candidates are read again", "mark.py", "def marker2():\n    return 1\n",
+     "Tag", NULL, NULL},
     {"Python: outer package marker deleted", "wrap/__init__.py", NULL, "use_locl", NULL, NULL},
 };
 
