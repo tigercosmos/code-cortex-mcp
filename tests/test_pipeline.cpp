@@ -18570,6 +18570,58 @@ static const std::vector<RustEdge> g_rust_own_crate_edges = {
 RUST_EDGE_TEST(rust_seeded_crate_resolves_in_its_own_repository, g_rust_own_crate_files,
                g_rust_own_crate_edges)
 
+/* A stray brace ends the namespace early and renames every symbol after it. The
+ * callers in the other files follow, and are all there again once it is gone. */
+static int stray_brace_failures(int pad_files) {
+    ParityRepo repo(pad_files);
+    for (const ParityFile &f : g_typed_call_files) {
+        repo.put(f.path, f.text);
+    }
+    if (repo.index(repo.base_db) != 0) {
+        return -1;
+    }
+    const ParityGraph base = parity_graph(repo.base_db);
+    int bad = 0;
+    for (const char *path : {"cc/n.h", "cc/n.cc"}) {
+        std::string text;
+        for (const ParityFile &f : g_typed_call_files) {
+            text = strcmp(f.path, path) == 0 ? f.text : text;
+        }
+        const std::string head = "namespace two {";
+        std::string broken = text;
+        broken.insert(broken.find(head) + head.size(), " }");
+        std::string db = repo.root + "/brace" + std::to_string(repo.runs++) + ".db";
+        std::ofstream(db, std::ios::binary)
+            << std::ifstream(repo.base_db, std::ios::binary).rdbuf();
+        repo.put(path, broken);
+        bad += repo.index(db) != 0;
+        ParityGraph graph = parity_graph(db);
+        const char *renamed = strstr(path, ".cc") ? "UseTwo -> " : "Class ";
+        bad += parity_count(graph, renamed) != parity_count(base, renamed);
+        bad += parity_count(graph, "cc.n.Mem") == 0; /* the brace did rename */
+        repo.put(path, text);
+        bad += repo.index(db) != 0;
+        graph = parity_graph(db);
+        for (const auto &item : base) {
+            if (graph[item.first] != item.second) {
+                printf("    %s: lost: %s\n", path, item.first.c_str());
+                bad++;
+            }
+        }
+    }
+    return bad;
+}
+
+TEST(incremental_update_keeps_callers_over_a_stray_brace_sequential) {
+    ASSERT_EQ(stray_brace_failures(0), 0);
+    PASS();
+}
+
+TEST(incremental_update_keeps_callers_over_a_stray_brace_parallel) {
+    ASSERT_EQ(stray_brace_failures(40), 0);
+    PASS();
+}
+
 static std::atomic<int> g_defs_full_route{0};
 static void file_defs_route_sink(const char *line) {
     if (line && strstr(line, "path=file_defs_reindex")) {
@@ -23920,6 +23972,8 @@ SUITE(pipeline) {
     RUN_TEST(rust_http_client_is_not_a_route_parallel);
     RUN_TEST(rust_seeded_crate_resolves_in_its_own_repository_sequential);
     RUN_TEST(rust_seeded_crate_resolves_in_its_own_repository_parallel);
+    RUN_TEST(incremental_update_keeps_callers_over_a_stray_brace_sequential);
+    RUN_TEST(incremental_update_keeps_callers_over_a_stray_brace_parallel);
     RUN_TEST(incremental_update_without_stored_definitions_rebuilds);
 #ifdef _WIN32
     RUN_TEST(pipeline_lease_windows_ambiguous_missing_and_replaced_names);

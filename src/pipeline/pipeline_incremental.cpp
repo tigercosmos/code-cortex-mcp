@@ -474,7 +474,14 @@ static void free_mode_skipped(cbm_file_hash_t *ms, int count) {
  * Saved edges are linked again as soon as the changed files' definitions are
  * back, before any name is resolved: include closures, interface satisfaction
  * and overrides then read the graph a full index reads. An endpoint that is
- * not back (its definition was removed) drops the edge, as a full index would. */
+ * not back (its definition was removed) drops the edge, as a full index would.
+ *
+ * C++ QNs spell the namespaces, and one stray brace ends or prolongs a
+ * namespace for the rest of the file: every symbol after it comes back under
+ * another QN, and again under the old one once the brace is gone. The callers
+ * did not change, so an endpoint is also back when the file has one new symbol
+ * of its name and label whose QN gained or lost segments only
+ * (incr_find_endpoint). */
 
 typedef struct {
     std::string source_qn;
@@ -489,12 +496,20 @@ typedef struct {
     std::string route_props;
 } incr_saved_edge_t;
 
+struct incr_cpp_node_t {
+    std::string name;
+    std::string label;
+    std::string file;
+};
+
 typedef struct {
     cbm_gbuf_t *gbuf;
     CBMHashTable *gone; /* rel_path of every changed or deleted file; keys borrowed */
     bool similarity;    /* the similarity and semantic passes run again */
     std::vector<incr_saved_edge_t> saved;
-    std::unordered_set<int64_t> lost; /* nodes without a file that lost an edge */
+    std::unordered_set<int64_t> lost;          /* nodes without a file that lost an edge */
+    std::unordered_set<std::string> cpp_files; /* the changed C++ and CUDA files */
+    std::unordered_map<std::string, incr_cpp_node_t> cpp_nodes; /* theirs before, by QN */
 } incr_edges_t;
 
 static const char INCR_WRITTEN_BY[] = "written_by";
@@ -652,6 +667,58 @@ static bool incr_edge_leaves(cbm_gbuf_edge_t *edge, void *userdata) {
     return true;
 }
 
+static void incr_note_cpp_node(const cbm_gbuf_node_t *node, void *userdata) {
+    incr_edges_t *st = (incr_edges_t *)userdata;
+    if (node->file_path && node->qualified_name && node->name && node->label &&
+        st->cpp_files.count(node->file_path)) {
+        st->cpp_nodes[node->qualified_name] = {node->name, node->label, node->file_path};
+    }
+}
+
+/* The dotted segments of `shorter` are those of `longer`, less some. */
+static bool incr_segments_within(const std::string &shorter, const std::string &longer) {
+    size_t at = 0;
+    for (size_t from = 0; at <= shorter.size() && from <= longer.size();) {
+        size_t want = std::min(shorter.find('.', at), shorter.size());
+        size_t have = std::min(longer.find('.', from), longer.size());
+        if (shorter.compare(at, want - at, longer, from, have - from) == 0) {
+            at = want + SKIP_ONE;
+        }
+        from = have + SKIP_ONE;
+    }
+    return at > shorter.size();
+}
+
+/* The node an edge end is now; see the section comment. */
+static const cbm_gbuf_node_t *incr_find_endpoint(const incr_edges_t *st, const std::string &qn) {
+    const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(st->gbuf, qn.c_str());
+    const auto old = node ? st->cpp_nodes.end() : st->cpp_nodes.find(qn);
+    if (old == st->cpp_nodes.end()) {
+        return node;
+    }
+    const cbm_gbuf_node_t **same_name = NULL;
+    int count = 0;
+    if (cbm_gbuf_find_by_name(st->gbuf, old->second.name.c_str(), &same_name, &count) != 0) {
+        return NULL;
+    }
+    for (int i = 0; i < count; i++) {
+        const cbm_gbuf_node_t *n = same_name[i];
+        if (!n->qualified_name || !n->label || !n->file_path || old->second.label != n->label ||
+            old->second.file != n->file_path || st->cpp_nodes.count(n->qualified_name)) {
+            continue;
+        }
+        const std::string now = n->qualified_name;
+        if (now.size() < qn.size() ? incr_segments_within(now, qn)
+                                   : incr_segments_within(qn, now)) {
+            if (node) {
+                return NULL; /* two of them: either may be the one */
+            }
+            node = n;
+        }
+    }
+    return node;
+}
+
 /* Link the saved edges whose endpoints exist; the others stay saved. With
  * `last`, a Route that did not come back is created first, and what still has
  * no endpoint is given up. Returns the number of edges linked. */
@@ -667,8 +734,8 @@ static int incr_relink_edges(incr_edges_t *st, bool last) {
                                      "", 0, 0, s.route_props.c_str());
             }
         }
-        const cbm_gbuf_node_t *src = cbm_gbuf_find_by_qn(st->gbuf, s.source_qn.c_str());
-        const cbm_gbuf_node_t *tgt = cbm_gbuf_find_by_qn(st->gbuf, s.target_qn.c_str());
+        const cbm_gbuf_node_t *src = incr_find_endpoint(st, s.source_qn);
+        const cbm_gbuf_node_t *tgt = src ? incr_find_endpoint(st, s.target_qn) : NULL;
         if (src && tgt) {
             cbm_gbuf_insert_edge(st->gbuf, src->id, tgt->id, s.type.c_str(), s.props.c_str());
             linked++;
@@ -1589,7 +1656,18 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
                           cbm_ht_create((uint32_t)stale.size() * PAIR_LEN),
                           cbm_pipeline_get_mode(p) != CBM_MODE_FAST,
                           {},
+                          {},
+                          {},
                           {}};
+    for (int i = 0; i < ci; i++) {
+        if (changed_files[i].language == CBM_LANG_CPP ||
+            changed_files[i].language == CBM_LANG_CUDA) {
+            edges.cpp_files.insert(changed_files[i].rel_path);
+        }
+    }
+    if (!edges.cpp_files.empty()) {
+        cbm_gbuf_foreach_node(existing, incr_note_cpp_node, &edges);
+    }
     for (const char *path : stale) {
         cbm_ht_set(edges.gone, path, (void *)path); /* key borrowed */
     }
