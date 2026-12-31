@@ -1,11 +1,14 @@
 /*
- * pipeline_incremental.c — Disk-based incremental re-indexing.
+ * pipeline_incremental.c — Incremental re-indexing.
  *
- * Operates on the existing SQLite DB directly (not RAM-first graph buffer).
- * Compares file mtime+size against stored hashes to classify changed/unchanged.
- * Deletes changed files' nodes (edges cascade via ON DELETE CASCADE),
- * re-parses only changed files through passes into a temp graph buffer,
- * then merges new nodes/edges into the disk DB. Persists updated hashes.
+ * Compares file mtime+size (and content) against the stored hashes, loads the
+ * stored graph, and extracts the changed files. Their definitions are compared
+ * with the stored ones: an unchanged file that spells a name whose definition
+ * came, went or changed is read again too (incr_add_affected). Then the nodes
+ * of all these files are replaced, the files are resolved against the stored
+ * definitions of the rest (file_defs.h), and the graph is written back. The
+ * result is the graph a full index gives; when the change reaches most of the
+ * project, the caller runs a full index instead.
  *
  * Called from pipeline.c when a DB with stored hashes already exists.
  */
@@ -42,6 +45,7 @@ enum { INCR_RING_BUF = 4, INCR_RING_MASK = 3, INCR_TS_BUF = 24, INCR_WAL_BUF = 1
 #include <algorithm>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -905,6 +909,499 @@ static int incr_add_partners(const cbm_gbuf_t *gbuf, const cbm_file_info_t *file
     return added;
 }
 
+/* ── The files an update reads ────────────────────────────────────── */
+
+/* The results of the files read so far, in discovery order. They are extracted
+ * before the graph is touched: only their definitions tell which unchanged
+ * files must be resolved again, and whether a full index is the cheaper way. */
+struct incr_reads_t {
+    std::vector<int> at; /* index of each in the discovered files */
+    std::vector<cbm_file_info_t> files;
+    std::vector<CBMFileResult *> cache; /* owned; NULL: gave nothing */
+    std::vector<std::string> digests;
+    /* Parallel route: the nodes they define, until the old ones are gone. */
+    cbm_gbuf_t *nodes = NULL;
+    std::atomic<int64_t> ids{0};
+
+    ~incr_reads_t() {
+        for (CBMFileResult *result : cache) {
+            cbm_free_result(result);
+        }
+        cbm_gbuf_free(nodes);
+    }
+    int count() const {
+        return (int)files.size();
+    }
+};
+
+/* Extract the discovered files marked in `is_changed` that are not read yet. */
+static void incr_read_files(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, int file_count,
+                            const bool *is_changed, int workers, incr_reads_t *reads) {
+    std::vector<int> at;
+    std::vector<cbm_file_info_t> batch;
+    size_t known = 0;
+    for (int i = 0; i < file_count; i++) {
+        if (known < reads->at.size() && reads->at[known] == i) {
+            known++;
+        } else if (is_changed[i]) {
+            at.push_back(i);
+            batch.push_back(files[i]);
+        }
+    }
+    if (batch.empty()) {
+        return;
+    }
+    struct timespec t;
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+    std::vector<CBMFileResult *> cache(batch.size());
+    std::vector<char> digests(batch.size() * INCR_SOURCE_DIGEST_STRIDE);
+    ctx->source_sha256 = digests.data();
+    if (workers > SKIP_ONE) {
+        cbm_gbuf_t *graph = ctx->gbuf;
+        if (!reads->nodes) {
+            atomic_store(&reads->ids, cbm_gbuf_next_id(graph));
+            reads->nodes = cbm_gbuf_new_worker(ctx->project_name, ctx->repo_path, &reads->ids);
+        }
+        ctx->gbuf = reads->nodes;
+        /* Each extract builds a package map of the whole repository. */
+        cbm_pkgmap_free(cbm_pipeline_get_pkgmap());
+        cbm_pipeline_set_pkgmap(NULL);
+        cbm_parallel_extract(ctx, batch.data(), (int)batch.size(), cache.data(), &reads->ids,
+                             workers);
+        ctx->gbuf = graph;
+    } else {
+        cbm_pipeline_extract_files(ctx, batch.data(), (int)batch.size(), cache.data());
+    }
+    ctx->source_sha256 = NULL;
+
+    incr_reads_t all;
+    size_t old = 0;
+    size_t fresh = 0;
+    while (old < reads->at.size() || fresh < at.size()) {
+        bool take_old =
+            fresh == at.size() || (old < reads->at.size() && reads->at[old] < at[fresh]);
+        size_t k = take_old ? old++ : fresh++;
+        all.at.push_back(take_old ? reads->at[k] : at[k]);
+        all.files.push_back(take_old ? reads->files[k] : batch[k]);
+        all.cache.push_back(take_old ? reads->cache[k] : cache[k]);
+        all.digests.push_back(take_old ? reads->digests[k]
+                                       : std::string(&digests[k * INCR_SOURCE_DIGEST_STRIDE]));
+    }
+    std::swap(reads->at, all.at);
+    std::swap(reads->files, all.files);
+    std::swap(reads->cache, all.cache);
+    std::swap(reads->digests, all.digests);
+    all.cache.clear(); /* the results have moved */
+    cbm_log_info("pass.timing", "pass", "incr_extract", "files", itoa_buf((int)batch.size()),
+                 "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
+}
+
+/* ── Unchanged files that resolve differently now ─────────────────── */
+
+typedef std::unordered_map<std::string, const cbm::FileDefs *> incr_records_t;
+
+static std::string incr_owner_of(const char *qn) {
+    std::string owner = qn ? qn : "";
+    size_t cut = owner.rfind('.');
+    return cut == std::string::npos ? "" : cbm::spelled_name(owner.substr(0, cut).c_str());
+}
+
+static bool incr_same_symbol(const cbm_gbuf_node_t *node, const CBMDefinition *def) {
+    return strcmp(node->label, def->label) == 0 && node->name &&
+           strcmp(node->name, def->name) == 0 && cbm_node_is_test(node) == def->is_test &&
+           cbm_node_props_generated(node->properties_json) == cbm_def_generated(def) &&
+           (strstr(node->properties_json ? node->properties_json : "",
+                   "\"" CBM_PROP_UNCERTAIN "\":") != NULL) == (def->uncertain != NULL);
+}
+
+/* The base classes a node's properties list, by name. */
+static std::unordered_set<std::string> incr_node_bases(const cbm_gbuf_node_t *node) {
+    std::unordered_set<std::string> out;
+    const char *props = node ? node->properties_json : NULL;
+    if (props && strstr(props, "\"base_classes\"")) {
+        yyjson_doc *doc = yyjson_read(props, strlen(props), 0);
+        yyjson_val *bases = yyjson_obj_get(yyjson_doc_get_root(doc), "base_classes");
+        size_t idx;
+        size_t max;
+        yyjson_val *base;
+        yyjson_arr_foreach(bases, idx, max, base) {
+            out.insert(cbm::spelled_name(yyjson_get_str(base)));
+        }
+        yyjson_doc_free(doc);
+    }
+    return out;
+}
+
+typedef struct {
+    const CBMHashTable *gone;        /* rel_path of every file read again or deleted */
+    std::vector<std::string> before; /* overloads the graph has in them */
+} incr_overloads_t;
+
+static void incr_collect_overloads(const cbm_gbuf_node_t *node, void *userdata) {
+    incr_overloads_t *st = (incr_overloads_t *)userdata;
+    if (strstr(node->qualified_name, "@overload_") && node->file_path &&
+        cbm_ht_get(st->gone, node->file_path)) {
+        st->before.push_back(node->qualified_name);
+    }
+}
+
+typedef struct {
+    const cbm_gbuf_t *gbuf;
+    const CBMHashTable *gone;
+    const std::unordered_map<std::string, bool> *after; /* QNs the files define now */
+    const cbm::OverloadNames *overloads;
+    cbm::DefinitionChanges *changes;
+} incr_removed_t;
+
+/* As cbm::local_functions, of a node. */
+static bool incr_is_local_function(const cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *node) {
+    const char *slash = strrchr(node->file_path, '/');
+    if (strcmp(node->label, "Function") != 0 ||
+        cbm_language_for_filename(slash ? slash + 1 : node->file_path) != CBM_LANG_PYTHON) {
+        return false;
+    }
+    std::string owner = node->qualified_name;
+    owner.resize(std::min(owner.rfind('.'), owner.size()));
+    const cbm_gbuf_node_t *def = cbm_gbuf_find_by_qn(gbuf, owner.c_str());
+    return def && def->file_path && strcmp(def->file_path, node->file_path) == 0 &&
+           (strcmp(def->label, "Function") == 0 || strcmp(def->label, "Method") == 0);
+}
+
+/* cbm_gbuf_foreach_node visitor: a symbol of a file read again that the file
+ * no longer defines. */
+static void incr_note_removed(const cbm_gbuf_node_t *node, void *userdata) {
+    const incr_removed_t *st = (const incr_removed_t *)userdata;
+    if (!node->file_path || !cbm_label_is_registry_symbol(node->label) ||
+        !cbm_ht_get(st->gone, node->file_path) ||
+        st->after->count(st->overloads->to_new(node->qualified_name)) ||
+        incr_is_local_function(st->gbuf, node)) {
+        return;
+    }
+    st->changes->add(node->file_path, node->name, incr_owner_of(node->qualified_name));
+    for (const std::string &base : incr_node_bases(node)) {
+        st->changes->bases[cbm::spelled_name(node->name)].insert(base);
+    }
+}
+
+/* What the name index of the resolver sees change: the symbols the graph holds
+ * for the files read again, against those the files define now. Every language
+ * has these; the stored records say more, for the languages that have them. */
+static void incr_compare_symbols(const cbm_gbuf_t *gbuf, const incr_reads_t *reads,
+                                 const CBMHashTable *gone, cbm::OverloadNames *overloads,
+                                 cbm::DefinitionChanges *changes) {
+    incr_overloads_t had = {gone, {}};
+    cbm_gbuf_foreach_node(gbuf, incr_collect_overloads, &had);
+    std::vector<std::string> has;
+    for (const CBMFileResult *result : reads->cache) {
+        for (int i = 0; result && !had.before.empty() && i < result->defs.count; i++) {
+            const char *qn = result->defs.items[i].qualified_name;
+            if (qn && strstr(qn, "@overload_")) {
+                has.push_back(qn);
+            }
+        }
+    }
+    overloads->pair(std::move(had.before), std::move(has));
+
+    auto stored = [&](const char *qn) {
+        return cbm_gbuf_find_by_qn(gbuf, overloads->empty() ? qn : overloads->to_old(qn).c_str());
+    };
+    std::unordered_map<std::string, bool> after; /* QN -> as the graph has it */
+    for (const CBMFileResult *result : reads->cache) {
+        for (int i = 0; result && i < result->defs.count; i++) {
+            const CBMDefinition *def = &result->defs.items[i];
+            if (def->name && def->qualified_name && cbm_label_is_registry_symbol(def->label)) {
+                const cbm_gbuf_node_t *node = stored(def->qualified_name);
+                bool &same = after[def->qualified_name];
+                same = same || (node && incr_same_symbol(node, def));
+            }
+        }
+    }
+    for (size_t f = 0; f < reads->cache.size(); f++) {
+        const CBMFileResult *result = reads->cache[f];
+        bool has_record = cbm_pxc_has_cross_lsp(reads->files[f].language);
+        const std::unordered_set<std::string> locals =
+            cbm::local_functions(reads->files[f].language, result);
+        for (int i = 0; result && i < result->defs.count; i++) {
+            const CBMDefinition *def = &result->defs.items[i];
+            auto it = def->qualified_name ? after.find(def->qualified_name) : after.end();
+            if (it == after.end() || !def->name) {
+                continue;
+            }
+            if (!it->second && !locals.count(it->first)) {
+                changes->add(reads->files[f].rel_path, def->name,
+                             cbm::spelled_name(def->parent_class));
+            }
+            if (!has_record && cbm_label_is_type_like(def->label)) {
+                std::unordered_set<std::string> now;
+                for (const char *const *b = def->base_classes; b && *b; b++) {
+                    now.insert(cbm::spelled_name(*b));
+                }
+                std::unordered_set<std::string> before =
+                    incr_node_bases(stored(def->qualified_name));
+                for (const auto *side : {&now, &before}) {
+                    for (const std::string &base : *side) {
+                        if (now.count(base) != before.count(base)) {
+                            changes->bases[cbm::spelled_name(def->name)].insert(base);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    incr_removed_t removed = {gbuf, gone, &after, overloads, changes};
+    cbm_gbuf_foreach_node(gbuf, incr_note_removed, &removed);
+}
+
+/* Every type reached from those named in `from` over inheritance edges, towards
+ * the derived types or towards the bases. */
+static std::unordered_set<const cbm_gbuf_node_t *> incr_type_family(
+    const cbm_gbuf_t *gbuf, const std::unordered_set<std::string> &from, bool derived) {
+    std::unordered_set<const cbm_gbuf_node_t *> seen;
+    std::vector<const cbm_gbuf_node_t *> stack;
+    for (const std::string &name : from) {
+        const cbm_gbuf_node_t **nodes = NULL;
+        int count = 0;
+        if (cbm_gbuf_find_by_name(gbuf, name.c_str(), &nodes, &count) == 0) {
+            for (int i = 0; i < count; i++) {
+                if (cbm_label_is_type_like(nodes[i]->label) && seen.insert(nodes[i]).second) {
+                    stack.push_back(nodes[i]);
+                }
+            }
+        }
+    }
+    while (!stack.empty()) {
+        const cbm_gbuf_node_t *node = stack.back();
+        stack.pop_back();
+        for (const char *type : {"INHERITS", "IMPLEMENTS"}) {
+            const cbm_gbuf_edge_t **edges = NULL;
+            int count = 0;
+            int rc = derived
+                         ? cbm_gbuf_find_edges_by_target_type(gbuf, node->id, type, &edges, &count)
+                         : cbm_gbuf_find_edges_by_source_type(gbuf, node->id, type, &edges, &count);
+            for (int i = 0; rc == 0 && i < count; i++) {
+                const cbm_gbuf_node_t *next =
+                    cbm_gbuf_find_by_id(gbuf, derived ? edges[i]->source_id : edges[i]->target_id);
+                if (next && seen.insert(next).second) {
+                    stack.push_back(next);
+                }
+            }
+        }
+    }
+    return seen;
+}
+
+typedef struct {
+    std::unordered_set<std::string> types; /* QNs */
+    std::unordered_set<std::string> *names;
+} incr_members_t;
+
+static void incr_collect_member(const cbm_gbuf_node_t *node, void *userdata) {
+    const incr_members_t *st = (const incr_members_t *)userdata;
+    const char *cut = strrchr(node->qualified_name, '.');
+    if (cut && cbm_label_is_registry_symbol(node->label) &&
+        st->types.count(std::string(node->qualified_name, (size_t)(cut - node->qualified_name)))) {
+        st->names->insert(cbm::spelled_name(node->name));
+    }
+}
+
+/* Mark every C or C++ file that includes one of `files`, directly or not. */
+static void incr_mark_includers(const cbm_gbuf_t *gbuf, std::vector<std::string> files,
+                                const std::unordered_map<std::string, int> &index,
+                                const cbm_file_info_t *discovered, std::vector<char> *marks) {
+    const cbm_gbuf_edge_t **edges = NULL;
+    int count = 0;
+    std::unordered_map<std::string_view, std::vector<const char *>> includers;
+    if (files.empty() || cbm_gbuf_find_edges_by_type(gbuf, "IMPORTS", &edges, &count) != 0) {
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        const cbm_gbuf_node_t *src = cbm_gbuf_find_by_id(gbuf, edges[i]->source_id);
+        const cbm_gbuf_node_t *tgt = cbm_gbuf_find_by_id(gbuf, edges[i]->target_id);
+        if (src && tgt && src->file_path && tgt->file_path) {
+            includers[tgt->file_path].push_back(src->file_path);
+        }
+    }
+    std::unordered_set<std::string> seen(files.begin(), files.end());
+    while (!files.empty()) {
+        std::string path = std::move(files.back());
+        files.pop_back();
+        auto it = includers.find(path);
+        if (it == includers.end()) {
+            continue;
+        }
+        for (const char *source : it->second) {
+            auto at = index.find(source);
+            if (at != index.end() &&
+                cbm_pxc_same_family(discovered[at->second].language, CBM_LANG_CPP) &&
+                seen.insert(source).second) {
+                (*marks)[(size_t)at->second] = 1;
+                files.push_back(source);
+            }
+        }
+    }
+}
+
+static void incr_collect_files(const cbm_gbuf_node_t *node, void *userdata) {
+    if (strcmp(node->label, "File") == 0 && node->file_path) {
+        ((std::unordered_set<std::string> *)userdata)->insert(node->file_path);
+    }
+}
+
+/* Compare the definitions of the files read (and of the deleted ones) with
+ * those the index holds. */
+static cbm::DefinitionChanges incr_definition_changes(const cbm_gbuf_t *gbuf,
+                                                      const cbm_file_info_t *files, int file_count,
+                                                      const incr_reads_t *reads,
+                                                      char *const *deleted, int deleted_count,
+                                                      const incr_records_t &records,
+                                                      cbm::OverloadNames *overloads) {
+    cbm::DefinitionChanges changes;
+    std::unordered_set<std::string> known;
+    cbm_gbuf_foreach_node(gbuf, incr_collect_files, &known);
+    CBMHashTable *gone = cbm_ht_create(CBM_SZ_256);
+    bool moved = deleted_count > 0;           /* the set of files is another one */
+    std::unordered_set<std::string> packages; /* Python ones that come or go, "a/b/" */
+
+    auto compare = [&](const cbm_file_info_t &file, const CBMFileResult *now, bool stands) {
+        cbm_ht_set(gone, file.rel_path, file.rel_path);
+        bool existed = known.count(file.rel_path) > 0;
+        moved = moved || !existed;
+        bool comes_or_goes = !existed || !stands;
+        if (comes_or_goes && cbm_str_ends_with(file.rel_path, "/__init__.py")) {
+            std::string path = file.rel_path;
+            packages.insert(path.substr(0, path.rfind('/') + 1));
+        }
+        auto it = records.find(file.rel_path);
+        if (!cbm_pxc_has_cross_lsp(file.language)) {
+            cbm::compare_definitions(file, NULL, NULL, comes_or_goes, changes);
+            return;
+        }
+        bool ok = true;
+        CBMFileResult *before =
+            it == records.end() ? NULL : cbm::unpack_file_defs(*it->second, &ok);
+        cbm::compare_definitions(file, before, now, comes_or_goes, changes);
+        cbm_free_result(before);
+    };
+    for (int i = 0; i < reads->count(); i++) {
+        compare(reads->files[(size_t)i], reads->cache[(size_t)i], true);
+    }
+    for (int i = 0; i < deleted_count; i++) {
+        if (deleted[i]) {
+            const char *slash = strrchr(deleted[i], '/');
+            cbm_file_info_t file = {};
+            file.rel_path = deleted[i];
+            file.language = cbm_language_for_filename(slash ? slash + 1 : deleted[i]);
+            compare(file, NULL, false);
+        }
+    }
+    incr_compare_symbols(gbuf, reads, gone, overloads, &changes);
+    cbm_ht_free(gone);
+
+    if (moved) { /* folders that come or go: a package is imported by its folder */
+        std::unordered_set<std::string> folders[2];
+        cbm_gbuf_foreach_node(gbuf, incr_collect_folders, &folders[0]);
+        for (int i = 0; i < file_count; i++) {
+            std::string path = files[i].rel_path;
+            for (size_t cut; (cut = path.rfind('/')) != std::string::npos;) {
+                path.resize(cut);
+                if (!folders[1].insert(path).second) {
+                    break;
+                }
+            }
+        }
+        for (int side = 0; side < 2; side++) {
+            for (const std::string &folder : folders[side]) {
+                if (!folders[1 - side].count(folder)) {
+                    changes.names.insert(
+                        cbm::spelled_name(folder.substr(folder.rfind('/') + 1).c_str()));
+                }
+            }
+        }
+        /* A package in one of them is imported by its bare name when the outer
+         * directory is none (a source root). */
+        for (const std::string &folder : folders[1]) {
+            size_t slash = folder.rfind('/');
+            if (slash != std::string::npos && packages.count(folder.substr(0, slash + 1))) {
+                changes.names.insert(cbm::spelled_name(folder.substr(slash + 1).c_str()));
+            }
+        }
+        changes.names.erase("");
+    }
+    return changes;
+}
+
+/* Mark the unchanged files that can resolve differently now as changed too.
+ * Their own definitions stay as they are, so they affect no further file.
+ * Returns the number of files marked. */
+static int incr_add_affected(const cbm_gbuf_t *gbuf, const cbm_file_info_t *files, int file_count,
+                             const incr_reads_t *reads, char *const *deleted, int deleted_count,
+                             const incr_records_t &records, bool *is_changed,
+                             cbm::OverloadNames *overloads) {
+    struct timespec t;
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+    cbm::DefinitionChanges changes = incr_definition_changes(
+        gbuf, files, file_count, reads, deleted, deleted_count, records, overloads);
+    int added = 0;
+    if (!changes.empty()) {
+        for (const cbm_gbuf_node_t *type : incr_type_family(gbuf, changes.implicit, true)) {
+            changes.names.insert(cbm::spelled_name(type->name));
+        }
+        changes.names.insert(changes.implicit.begin(), changes.implicit.end());
+
+        std::vector<unsigned char> found;
+        std::unordered_set<std::string> types;
+        std::vector<char> marks((size_t)file_count, 0);
+        cbm::find_mentions(files, file_count, is_changed, changes, &found, &types);
+        std::unordered_map<std::string, int> index;
+        std::vector<std::string> headers(changes.headers.begin(), changes.headers.end());
+        for (int i = 0; i < file_count; i++) {
+            index.emplace(files[i].rel_path, i);
+            unsigned char bits = found[(size_t)i];
+            marks[(size_t)i] =
+                (bits & cbm::MENTIONS_NAME) != 0 ||
+                ((bits & cbm::MENTIONS_IMPORT) != 0 && (bits & cbm::MENTIONS_MODULE) != 0);
+            if ((bits & cbm::MENTIONS_HEADER) != 0 &&
+                cbm_pxc_same_family(files[i].language, CBM_LANG_CPP)) {
+                headers.push_back(files[i].rel_path);
+            }
+        }
+        incr_mark_includers(gbuf, std::move(headers), index, files, &marks);
+
+        /* A type in use has other bases: what it inherits is used by name, on
+         * objects whose type the user need not spell. */
+        std::unordered_set<std::string> bases;
+        for (const std::string &type : types) {
+            bases.insert(changes.bases[type].begin(), changes.bases[type].end());
+        }
+        if (!bases.empty()) {
+            cbm::DefinitionChanges inherited;
+            incr_members_t members = {{}, &inherited.names};
+            for (const cbm_gbuf_node_t *type : incr_type_family(gbuf, bases, false)) {
+                members.types.insert(type->qualified_name);
+            }
+            cbm_gbuf_foreach_node(gbuf, incr_collect_member, &members);
+            inherited.names.erase("");
+            std::unique_ptr<bool[]> skip(new bool[(size_t)file_count + 1]());
+            for (int i = 0; i < file_count; i++) {
+                skip[(size_t)i] = is_changed[i] || marks[(size_t)i];
+            }
+            cbm::find_mentions(files, file_count, skip.get(), inherited, &found, &types);
+            for (int i = 0; i < file_count; i++) {
+                marks[(size_t)i] |= found[(size_t)i] != 0;
+            }
+        }
+        for (int i = 0; i < file_count; i++) {
+            if (marks[(size_t)i] && !is_changed[i]) {
+                is_changed[i] = true;
+                added++;
+            }
+        }
+    }
+    cbm_log_info("incremental.affected", "files", itoa_buf(added), "names",
+                 itoa_buf((int)changes.names.size()), "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
+    return added;
+}
+
 /* ── File nodes of the changed files ─────────────────────────────── */
 
 typedef struct {
@@ -1143,17 +1640,13 @@ static void incr_unpack_one(int i, void *userdata) {
     }
 }
 
-/* Load what the changed files are resolved against. False when a record that
+/* Unpack what the changed files are resolved against. False when a record that
  * must be there is missing or damaged. Records of files that are neither
  * changed nor deleted are kept for the new database, those of files this mode
  * skips included. */
-static bool incr_load_context(cbm_store_t *store, const char *project, const cbm_file_info_t *files,
+static bool incr_load_context(std::vector<cbm::FileDefs> all, const cbm_file_info_t *files,
                               int file_count, const bool *is_changed, char *const *deleted,
                               int deleted_count, incr_context_t *out) {
-    std::vector<cbm::FileDefs> all;
-    if (!cbm::load_file_defs(store, project, all)) {
-        return false;
-    }
     std::unordered_set<std::string> gone;
     std::vector<CBMLanguage> languages; /* one of each family that changed */
     for (int i = 0; i < deleted_count; i++) {
@@ -1221,13 +1714,16 @@ static void incr_place_results(incr_context_t *context, CBMFileResult *const *ca
     }
 }
 
-/* Extract and resolve the changed files, by the route a full index of the
- * project takes, and in its pass order. Saved edges are linked as soon as the
- * definitions are back, before anything is resolved. */
-static void run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed_files, int ci,
-                                const cbm_file_info_t *files, int file_count, incr_edges_t *edges,
-                                incr_context_t *context, int *relinked) {
+/* Resolve the files read, by the route a full index of the project takes, and in
+ * its pass order. Saved edges are linked as soon as the definitions are back,
+ * before anything is resolved. */
+static void run_resolve(cbm_pipeline_ctx_t *ctx, incr_reads_t *reads, int workers,
+                        const cbm_file_info_t *files, int file_count, incr_edges_t *edges,
+                        incr_context_t *context, int *relinked) {
     struct timespec t;
+    const cbm_file_info_t *changed_files = reads->files.data();
+    CBMFileResult **cache = reads->cache.data();
+    const int ci = reads->count();
 
     if (ci == 0) {
         /* Deletions only: what stands may implement or override less now. */
@@ -1236,37 +1732,27 @@ static void run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *change
         (void)cbm_pipeline_override_explicit(ctx);
         return;
     }
-    CBMFileResult **cache = (CBMFileResult **)calloc((size_t)ci, sizeof(CBMFileResult *));
-    if (!cache) {
-        cbm_log_error("incremental.err", "phase", "cache_alloc");
-        return;
-    }
 
-    int worker_count = cbm_default_worker_count(true);
-    if (worker_count > SKIP_ONE && file_count > CBM_PIPELINE_MIN_FILES_FOR_PARALLEL) {
-        cbm_log_info("incremental.mode", "mode", "parallel", "workers", itoa_buf(worker_count),
+    incr_place_results(context, cache);
+
+    if (workers > SKIP_ONE) {
+        cbm_log_info("incremental.mode", "mode", "parallel", "workers", itoa_buf(workers),
                      "changed", itoa_buf(ci));
 
-        std::atomic<int64_t> shared_ids;
-        atomic_init(&shared_ids, cbm_gbuf_next_id(ctx->gbuf));
-
         cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-        cbm_parallel_extract(ctx, changed_files, ci, cache, &shared_ids, worker_count);
-        cbm_pipeline_sync_next_id(ctx->gbuf, &shared_ids);
-        cbm_log_info("pass.timing", "pass", "incr_extract", "elapsed_ms",
-                     itoa_buf((int)elapsed_ms(t)));
-
-        cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+        cbm_gbuf_merge(ctx->gbuf, reads->nodes);
+        cbm_gbuf_free(reads->nodes);
+        reads->nodes = NULL;
+        cbm_gbuf_canonicalize(ctx->gbuf);
         cbm_build_registry_from_cache(ctx, changed_files, ci, cache);
         *relinked += incr_relink_edges(edges, false);
         /* Both drew ids from the buffer's own counter: resolve workers must
          * not hand them out again (see run_parallel_pipeline). */
-        atomic_store(&shared_ids, cbm_gbuf_next_id(ctx->gbuf));
+        atomic_store(&reads->ids, cbm_gbuf_next_id(ctx->gbuf));
         cbm_log_info("pass.timing", "pass", "incr_registry", "elapsed_ms",
                      itoa_buf((int)elapsed_ms(t)));
 
         cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-        incr_place_results(context, cache);
         cbm_pxc_project_t cross;
         cbm_pxc_project_build(&cross, ctx, context->files.data(), (int)context->files.size(),
                               context->cache.data());
@@ -1277,11 +1763,11 @@ static void run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *change
         cbm_log_info("pass.timing", "pass", "incr_lsp_cross_prepare", "elapsed_ms",
                      itoa_buf((int)elapsed_ms(t)));
         cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-        cbm_parallel_resolve(ctx, changed_files, ci, cache, &shared_ids, worker_count, cross.defs,
+        cbm_parallel_resolve(ctx, changed_files, ci, cache, &reads->ids, workers, cross.defs,
                              cross.def_count, cross.def_modules ? modules.data() : NULL,
                              cross.index, &cross.registries);
         cbm_pxc_project_free(&cross);
-        cbm_pipeline_sync_next_id(ctx->gbuf, &shared_ids);
+        cbm_pipeline_sync_next_id(ctx->gbuf, &reads->ids);
         cbm_log_info("pass.timing", "pass", "incr_resolve", "elapsed_ms",
                      itoa_buf((int)elapsed_ms(t)));
 
@@ -1298,10 +1784,10 @@ static void run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *change
                                                            ctx->project_name, ctx->excluded_dirs,
                                                            ctx->excluded_count));
         ctx->result_cache = cache;
+        ctx->results_ready = true;
         cbm_pipeline_pass_definitions(ctx, changed_files, ci);
         *relinked += incr_relink_edges(edges, false);
         cbm_pipeline_pass_k8s(ctx, changed_files, ci);
-        incr_place_results(context, cache);
         cbm_pipeline_pass_lsp_cross(ctx, context->files.data(), (int)context->files.size(),
                                     context->cache.data(), context->stored.get());
         cbm_pipeline_pass_calls(ctx, changed_files, ci);
@@ -1309,16 +1795,17 @@ static void run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *change
         cbm_pipeline_pass_semantic(ctx, changed_files, ci);
         cbm_pipeline_infra_routes(ctx->gbuf, changed_files, cache, ci);
         ctx->result_cache = NULL;
+        ctx->results_ready = false;
         cbm_pipeline_release_seq_cross(ctx);
     }
     for (cbm::FileDefs &r : cbm::pack_file_defs(changed_files, ci, cache)) {
         context->records.push_back(std::move(r));
     }
-    for (int j = 0; j < ci; j++) {
-        cbm_free_result(cache[j]);
+    for (CBMFileResult *&result : reads->cache) {
+        cbm_free_result(result);
+        result = NULL;
     }
-    free(cache);
-    if (worker_count <= SKIP_ONE || file_count <= CBM_PIPELINE_MIN_FILES_FOR_PARALLEL) {
+    if (workers <= SKIP_ONE) {
         /* As run_sequential_pipeline: this thread's parser must not outlive
          * the allocator epoch it was made in (#773). */
         cbm_destroy_thread_parser();
@@ -1343,7 +1830,7 @@ static void postpass_semantic_edges(cbm_pipeline_ctx_t *ctx) {
 
 /* The full index's predump passes in its order (run_predump_passes); each
  * reads the whole graph and settles on the same result when run again. */
-static void run_postpasses(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed_files, int ci) {
+static void run_postpasses(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *changed_files, int ci) {
     struct timespec t;
 
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
@@ -1478,6 +1965,14 @@ static void dump_and_persist(cbm_pipeline_t *p, cbm_gbuf_t *gbuf, const char *db
     }
 }
 
+/* Whether a full index costs less than an update that reads `total` files. An
+ * update that reads everything takes a tenth to a third longer than a full
+ * index. On 8 cores the two met at 63% of the files of etcd and at 34% of
+ * those of django; near half of them they are within a tenth of each other. */
+static bool incr_full_is_cheaper(int total, int file_count) {
+    return file_count > CBM_PIPELINE_MIN_FILES_FOR_PARALLEL && total > file_count / PAIR_LEN;
+}
+
 /* ── Incremental pipeline entry point ────────────────────────────── */
 
 int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_file_info_t *files,
@@ -1573,8 +2068,8 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
                  itoa_buf(cbm_gbuf_edge_count(existing)), "elapsed_ms",
                  itoa_buf((int)elapsed_ms(t)));
 
-    if (load_rc != 0) {
-        cbm_log_error("incremental.err", "msg", "load_db_failed");
+    /* Leave with nothing written. */
+    auto give_up = [&](int rc) {
         cbm_gbuf_free(existing);
         free(is_changed);
         for (int i = 0; i < deleted_count; i++) {
@@ -1583,64 +2078,132 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
         free(deleted);
         free_mode_skipped(mode_skipped, mode_skipped_count);
         cbm_store_free_coverage(old_cov, old_cov_count);
-        cbm_store_close(store);
-        return CBM_NOT_FOUND;
+        return rc;
+    };
+    std::vector<cbm::FileDefs> records;
+    bool records_ok = load_rc == 0 && cbm::load_file_defs(store, project, records);
+    cbm_store_close(store);
+    if (load_rc != 0) {
+        cbm_log_error("incremental.err", "msg", "load_db_failed");
+        return give_up(CBM_NOT_FOUND);
+    }
+    if (!records_ok) {
+        return give_up(CBM_INCREMENTAL_NEEDS_FULL);
     }
 
     /* See incr_find_partner. */
     int partner_count =
         incr_add_partners(existing, files, file_count, is_changed, deleted, deleted_count);
-    n_changed += partner_count;
     if (partner_count > 0) {
         cbm_log_info("incremental.partners", "files", itoa_buf(partner_count));
     }
 
+    /* Discovery exclusions (gitignore + skip dirs) captured by the run that
+     * routed here. Borrowed from the pipeline so the auxiliary repo walks
+     * (pkgmap via merge_pkg_entries, path aliases) skip excluded subtrees on
+     * incremental runs too — same borrow as the full path (#792/#804). */
+    char **excluded_dirs = NULL;
+    int excluded_count = 0;
+    cbm_pipeline_get_excluded(p, &excluded_dirs, &excluded_count);
+
+    cbm_stem_marks_t stem_marks;
+    cbm_stem_marks_init(&stem_marks, project, files, file_count);
+    cbm_path_alias_collection_t *path_aliases =
+        cbm_load_path_aliases_excluded(cbm_pipeline_repo_path(p), excluded_dirs, excluded_count);
+    cbm_cc_index_t *cc_index = cbm_cc_index_build(cbm_pipeline_repo_path(p));
+
+    cbm_registry_t *registry = cbm_registry_new();
+    cbm_pipeline_ctx_t ctx = {
+        .project_name = project,
+        .repo_path = cbm_pipeline_repo_path(p),
+        .gbuf = existing,
+        .registry = registry,
+        .cancelled = cbm_pipeline_cancelled_ptr(p),
+        .pipeline = p, /* so passes can record per-file skips (Track B) */
+        .mode = cbm_pipeline_get_mode(p),
+        .path_aliases = path_aliases,
+        .cc_index = cc_index,
+        .excluded_dirs = excluded_dirs,
+        .excluded_count = excluded_count,
+        /* Re-extracted files spell their Module QNs from the stem collisions
+         * of the whole discovered set, as in a full run. */
+        .stem_marks = &stem_marks,
+        .before_imports = incr_restore_imports,
+    };
+    auto release_ctx = [&]() {
+        cbm_registry_free(registry);
+        cbm_stem_marks_free(&stem_marks);
+        cbm_path_alias_collection_free(path_aliases);
+        cbm_cc_index_free(cc_index);
+        /* The parallel extract built a package map (merge_pkg_entries); the full
+         * pipeline frees its own at cleanup, so an incremental run must too. */
+        cbm_pkgmap_free(cbm_pipeline_get_pkgmap());
+        cbm_pipeline_set_pkgmap(NULL);
+        cbm_pipeline_clear_nsmap();
+    };
+
+    /* Step 2: Read the changed files, then the unchanged ones their new
+     * definitions reach. The graph stays as it is until all are known. */
+    int errors_before = 0;
+    cbm_pipeline_get_file_errors(p, NULL, &errors_before);
+    const int cores = cbm_default_worker_count(true);
+    const int workers = file_count > CBM_PIPELINE_MIN_FILES_FOR_PARALLEL ? cores : SKIP_ONE;
+    incr_reads_t reads;
+    incr_read_files(&ctx, files, file_count, is_changed, workers, &reads);
+    cbm::OverloadNames overloads;
+    int affected = 0;
+    if (!cbm_pipeline_check_cancel(&ctx)) {
+        incr_records_t by_path;
+        for (const cbm::FileDefs &r : records) {
+            by_path[r.rel_path] = &r;
+        }
+        affected = incr_add_affected(existing, files, file_count, &reads, deleted, deleted_count,
+                                     by_path, is_changed, &overloads);
+    }
+    if (affected > 0) {
+        (void)incr_add_partners(existing, files, file_count, is_changed, deleted, deleted_count);
+        int total = (int)std::count(is_changed, is_changed + file_count, true);
+        if (incr_full_is_cheaper(total, file_count)) {
+            cbm_log_info("incremental.too_wide", "files", itoa_buf(total), "of",
+                         itoa_buf(file_count));
+            cbm_pipeline_trim_file_errors(p, errors_before);
+            release_ctx();
+            return give_up(CBM_INCREMENTAL_NEEDS_FULL);
+        }
+        incr_read_files(&ctx, files, file_count, is_changed, workers, &reads);
+    }
+    if (cbm_pipeline_check_cancel(&ctx)) {
+        /* Files are missing from what was read: writing it would lose them. */
+        release_ctx();
+        return give_up(CBM_NOT_FOUND);
+    }
+
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     incr_context_t context;
-    if (!incr_load_context(store, project, files, file_count, is_changed, deleted, deleted_count,
-                           &context)) {
-        cbm_gbuf_free(existing);
-        free(is_changed);
-        for (int i = 0; i < deleted_count; i++) {
-            free(deleted[i]);
-        }
-        free(deleted);
-        free_mode_skipped(mode_skipped, mode_skipped_count);
-        cbm_store_free_coverage(old_cov, old_cov_count);
-        cbm_store_close(store);
-        return CBM_INCREMENTAL_NEEDS_FULL;
+    if (!incr_load_context(std::move(records), files, file_count, is_changed, deleted,
+                           deleted_count, &context)) {
+        cbm_pipeline_trim_file_errors(p, errors_before);
+        release_ctx();
+        return give_up(CBM_INCREMENTAL_NEEDS_FULL);
     }
     cbm_log_info("incremental.file_defs", "files", itoa_buf((int)context.files.size()),
                  "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
-
-    /* Build list of changed files */
-    cbm_file_info_t *changed_files =
-        (n_changed > 0) ? (cbm_file_info_t *)malloc((size_t)n_changed * sizeof(cbm_file_info_t))
-                        : NULL;
-    std::vector<classified_version *> changed_versions((size_t)n_changed);
-    std::vector<char> changed_digests;
-    if (n_changed > 0 && (size_t)n_changed <= SIZE_MAX / INCR_SOURCE_DIGEST_STRIDE) {
-        changed_digests.assign((size_t)n_changed * INCR_SOURCE_DIGEST_STRIDE, '\0');
-    } else if (n_changed > 0) {
-        cbm_log_error("incremental.err", "phase", "source_digest_alloc", "reason", "size_overflow");
-    }
-    int ci = 0;
-    for (int i = 0; i < file_count; i++) {
-        if (is_changed[i]) {
-            changed_files[ci] = files[i];
-            changed_versions[(size_t)ci] = &versions[(size_t)i];
-            ci++;
-        }
-    }
     free(is_changed);
 
+    const int ci = reads.count();
+    const cbm_file_info_t *changed_files = reads.files.data();
+    for (int i = 0; i < ci; i++) {
+        const std::string &digest = reads.digests[(size_t)i];
+        if (!digest.empty()) {
+            classified_version &version = versions[(size_t)reads.at[(size_t)i]];
+            snprintf(version.sha256, sizeof(version.sha256), "%s", digest.c_str());
+        }
+    }
     cbm_log_info("incremental.reparse", "files", itoa_buf(ci));
     cbm_pipeline_set_files_reparsed(p, ci);
 
-    cbm_store_close(store);
-
-    /* Take the edges the purge would break out of the graph; see the comment
-     * at incr_saved_edge_t. */
+    /* Step 3: Take the edges the purge would break out of the graph; see the
+     * comment at incr_saved_edge_t. */
     std::vector<const char *> stale;
     for (int i = 0; i < ci; i++) {
         stale.push_back(changed_files[i].rel_path);
@@ -1668,16 +2231,26 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     if (!edges.cpp_files.empty()) {
         cbm_gbuf_foreach_node(existing, incr_note_cpp_node, &edges);
     }
+    ctx.before_imports_data = &edges;
+    /* The stored files of each changed language are in the import maps too. */
+    ctx.namespace_map_partial = context.files.empty();
+    ctx.project_files = context.files.data();
+    ctx.project_results = context.cache.data();
+    ctx.project_file_count = (int)context.files.size();
     for (const char *path : stale) {
         cbm_ht_set(edges.gone, path, (void *)path); /* key borrowed */
     }
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     int edges_out = cbm_gbuf_delete_edges_if(existing, incr_edge_leaves, &edges);
     int captured = (int)edges.saved.size();
+    for (incr_saved_edge_t &edge : edges.saved) {
+        edge.source_qn = overloads.to_new(edge.source_qn);
+        edge.target_qn = overloads.to_new(edge.target_qn);
+    }
     cbm_log_info("incremental.edge_snapshot", "captured", itoa_buf(captured), "dropped",
                  itoa_buf(edges_out - captured), "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
 
-    /* Step 2: Purge stale nodes. Upstream #1300: say what is about to run, so
+    /* Step 4: Purge stale nodes. Upstream #1300: say what is about to run, so
      * that a stall here leaves a trace. */
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     cbm_log_info("incremental.purge.start", "changed", itoa_buf(ci), "deleted",
@@ -1695,8 +2268,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     }
     free(deleted);
 
-    /* Step 3-5: Registry + extract + resolve */
-    cbm_registry_t *registry = cbm_registry_new();
+    /* Step 5: Registry + resolve */
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     registry_seed_t seed = {registry, project, cbm_ht_create((uint32_t)file_count * PAIR_LEN)};
     for (int i = 0; seed.lang_by_path && i < file_count; i++) {
@@ -1712,57 +2284,13 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     cbm_log_info("incremental.registry_seed", "symbols", itoa_buf(cbm_registry_size(registry)),
                  "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
 
-    /* Discovery exclusions (gitignore + skip dirs) captured by the run that
-     * routed here. Borrowed from the pipeline so the auxiliary repo walks
-     * (pkgmap via merge_pkg_entries, path aliases) skip excluded subtrees on
-     * incremental runs too — same borrow as the full path (#792/#804). */
-    char **excluded_dirs = NULL;
-    int excluded_count = 0;
-    cbm_pipeline_get_excluded(p, &excluded_dirs, &excluded_count);
-
-    cbm_stem_marks_t stem_marks;
-    cbm_stem_marks_init(&stem_marks, project, files, file_count);
-    cbm_path_alias_collection_t *path_aliases =
-        cbm_load_path_aliases_excluded(cbm_pipeline_repo_path(p), excluded_dirs, excluded_count);
-    cbm_cc_index_t *cc_index = cbm_cc_index_build(cbm_pipeline_repo_path(p));
-
-    cbm_pipeline_ctx_t ctx = {
-        .project_name = project,
-        .repo_path = cbm_pipeline_repo_path(p),
-        .gbuf = existing,
-        .registry = registry,
-        .cancelled = cbm_pipeline_cancelled_ptr(p),
-        .pipeline = p, /* so passes can record per-file skips (Track B) */
-        .mode = cbm_pipeline_get_mode(p),
-        .source_sha256 = changed_digests.empty() ? nullptr : changed_digests.data(),
-        .path_aliases = path_aliases,
-        .cc_index = cc_index,
-        .excluded_dirs = excluded_dirs,
-        .excluded_count = excluded_count,
-        /* Re-extracted files spell their Module QNs from the stem collisions
-         * of the whole discovered set, as in a full run. */
-        .stem_marks = &stem_marks,
-        /* The stored files of each changed language are in the map too. */
-        .namespace_map_partial = context.files.empty(),
-        .before_imports = incr_restore_imports,
-        .before_imports_data = &edges,
-        .project_files = context.files.data(),
-        .project_results = context.cache.data(),
-        .project_file_count = (int)context.files.size(),
-    };
-
+    if (reads.nodes) { /* the extracted nodes, merged below, hold ids above the graph's */
+        cbm_pipeline_sync_next_id(existing, &reads.ids);
+    }
     incr_create_files(existing, project, &stem_marks, changed_files, ci, history);
 
     int relinked = 0;
-    run_extract_resolve(&ctx, changed_files, ci, files, file_count, &edges, &context, &relinked);
-    for (int i = 0; i < ci; ++i) {
-        const char *digest = changed_digests.empty()
-                                 ? nullptr
-                                 : changed_digests.data() + (size_t)i * INCR_SOURCE_DIGEST_STRIDE;
-        if (changed_versions[(size_t)i] && digest && digest[0] != '\0') {
-            memcpy(changed_versions[(size_t)i]->sha256, digest, INCR_SOURCE_DIGEST_STRIDE);
-        }
-    }
+    run_resolve(&ctx, &reads, workers, files, file_count, &edges, &context, &relinked);
     /* What was not there yet: the k8s resources, and the Routes only a
      * standing edge needs. */
     relinked += incr_relink_edges(&edges, true);
@@ -1799,7 +2327,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
         CBMHashTable *changed_set =
             cbm_ht_create(ci > 0 ? (size_t)ci * PAIR_LEN : (size_t)CBM_SZ_64);
         for (int i = 0; i < ci; i++) {
-            cbm_ht_set(changed_set, changed_files[i].rel_path, &changed_files[i]);
+            cbm_ht_set(changed_set, changed_files[i].rel_path, (void *)&changed_files[i]);
         }
         for (int i = 0; i < old_cov_count; i++) {
             bool by_design = old_cov[i].kind && strncmp(old_cov[i].kind, "not_indexed", 11) == 0;
@@ -1829,16 +2357,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
         }
     }
 
-    free(changed_files);
-    cbm_registry_free(registry);
-    cbm_stem_marks_free(&stem_marks);
-    cbm_path_alias_collection_free(path_aliases);
-    cbm_cc_index_free(cc_index);
-    /* The parallel extract built a package map (merge_pkg_entries); the full
-     * pipeline frees its own at cleanup, so an incremental run must too. */
-    cbm_pkgmap_free(cbm_pipeline_get_pkgmap());
-    cbm_pipeline_set_pkgmap(NULL);
-    cbm_pipeline_clear_nsmap();
+    release_ctx();
 
     /* Step 7: Dump to disk (preserves mode-skipped hash rows so the next
      * reindex can correctly classify those files instead of seeing them

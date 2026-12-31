@@ -17410,9 +17410,8 @@ TEST(pipeline_stem_folder_collision_keeps_both_nodes) {
  *
  * One small project per relation that spans files. Each edit is indexed
  * incrementally on a copy of the base database and compared, edge for edge
- * (type, source, target), node for node, with a fresh full index of the edited
- * tree. CALLS edges are left out: an update resolves the edited file without
- * the cross-file LSP. */
+ * (type, source, target, and the strategy of a call), node for node, with a
+ * fresh full index of the edited tree. */
 struct ParityFile {
     const char *path;
     const char *text;
@@ -17474,15 +17473,16 @@ static const ParityFile g_parity_files[] = {
 
 typedef std::map<std::string, int> ParityGraph;
 
-/* Every node ("label qn") and every edge ("type source -> target") but the
- * similarity scores. */
+/* Every node ("label qn") and every edge ("type source -> target strategy") but
+ * the similarity scores. */
 static ParityGraph parity_graph(const std::string &db_path) {
     ParityGraph graph;
     sqlite3 *db = NULL;
     if (sqlite3_open_v2(db_path.c_str(), &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK) {
         for (const char *sql :
              {"SELECT label || ' ' || qualified_name FROM nodes",
-              "SELECT e.type || ' ' || s.qualified_name || ' -> ' || t.qualified_name FROM edges e "
+              "SELECT e.type || ' ' || s.qualified_name || ' -> ' || t.qualified_name || ' ' || "
+              "COALESCE(json_extract(e.properties, '$.strategy'), '') FROM edges e "
               "JOIN nodes s ON s.id=e.source_id JOIN nodes t ON t.id=e.target_id "
               "WHERE e.type NOT IN ('SIMILAR_TO','SEMANTICALLY_RELATED')",
               "SELECT 'INVALID ' || id FROM edges WHERE NOT json_valid(properties)"}) {
@@ -17520,13 +17520,15 @@ struct ParityRepo {
     std::string base_db;
     int runs = 0;
 
-    explicit ParityRepo(int pad_files) {
+    explicit ParityRepo(int pad_files, bool parity_files = true) {
         char *tmp = th_mktempdir("cbm_parity");
         root = tmp ? tmp : "";
         src = root + "/src";
         base_db = root + "/base.db";
         for (const ParityFile &f : g_parity_files) {
-            put(f.path, f.text);
+            if (parity_files) {
+                put(f.path, f.text);
+            }
         }
         for (int i = 0; i < pad_files; i++) {
             std::string n = std::to_string(i);
@@ -18620,6 +18622,315 @@ TEST(incremental_update_keeps_callers_over_a_stray_brace_sequential) {
 
 TEST(incremental_update_keeps_callers_over_a_stray_brace_parallel) {
     ASSERT_EQ(stray_brace_failures(40), 0);
+    PASS();
+}
+
+/* Edits that change what a file defines, seen from a file that stays as it is:
+ * the user in each folder names something that comes, goes, moves or alters its
+ * type elsewhere. */
+static const ParityFile g_reach_files[] = {
+    /* C++ */
+    {"cx/store.h", "#pragma once\n#include \"one.h\"\n"
+                   "class Store { public: void Put(int v); };\nStore *OpenStore();\n"},
+    {"cx/one.h",
+     "#pragma once\nstruct One { void Tick() {} };\ninline One *Current() { return nullptr; }\n"},
+    {"cx/two.h",
+     "#pragma once\nstruct Two { void Tick() {} };\ninline Two *Current() { return nullptr; }\n"},
+    {"cx/store.cc", "#include \"store.h\"\nvoid Store::Put(int v) {}\n"
+                    "Store *OpenStore() { return nullptr; }\n"},
+    {"cx/msg.h", "#pragma once\nstruct Msg { Msg &operator<<(int v); Msg &operator<<(bool v); };\n"
+                 "void Emit(int v);\nvoid Emit(bool v);\n"},
+    {"cx/msg.cc", "#include \"msg.h\"\nMsg &Msg::operator<<(int v) { return *this; }\n"
+                  "Msg &Msg::operator<<(bool v) { return *this; }\nvoid Emit(int v) {}\n"
+                  "void Emit(bool v) {}\n"},
+    {"cx/usermsg.cc", "#include \"msg.h\"\nvoid UserMsg(Msg &m) { m << 1; m << true; Emit(1); "
+                      "Emit(true); }\n"},
+    {"cx/help.cc", "void HelpOut() {}\nvoid HelpIn() {}\n"},
+    {"cx/user.cc", "#include \"store.h\"\nvoid HelpOut();\n"
+                   "void UserCx() { OpenStore()->Put(1); Current()->Tick(); HelpOut(); }\n"},
+    /* Go */
+    {"gr/go.mod", "module gr\n\ngo 1.21\n"},
+    {"gr/d/d.go", "package d\n\ntype Disk struct{}\n\nfunc (d *Disk) Flush() {}\n\n"
+                  "type Mem struct{}\n\nfunc (m *Mem) Flush() {}\n\n"
+                  "func Open() *Mem { return nil }\n"},
+    {"gr/d/more.go", "package d\n\nfunc Extra() int { return 1 }\n"},
+    {"gr/u/u.go", "package u\n\nimport \"gr/d\"\n\nfunc UserGo() {\n"
+                  "\td.Open().Flush()\n\td.Extra()\n}\n"},
+    /* Python */
+    {"pr/__init__.py", "from .a import thing\n"},
+    {"pr/a.py", "def thing():\n    return 1\n\n\nclass Left:\n    def ping(self):\n"
+                "        return 1\n"},
+    {"pr/b.py", "def thing():\n    return 2\n\n\nclass Right:\n    def ping(self):\n"
+                "        return 2\n"},
+    {"pr/kid.py", "from pr.a import Left\nfrom pr.b import Right\n\n\nclass Kid(Left):\n"
+                  "    pass\n\n\ndef make() -> Left:\n    return Left()\n"},
+    {"pr/lone.py", "def lonely():\n    return 3\n"},
+    {"app/user.py", "from pr import thing\nfrom pr.kid import Kid, make\n"
+                    "from pr.lone import lonely\n\n\ndef user_py():\n    thing()\n"
+                    "    k = Kid()\n    k.ping()\n    m = make()\n    m.ping()\n    lonely()\n"},
+    /* TypeScript */
+    {"tr/index.ts", "export { grab } from './left';\n"},
+    {"tr/left.ts", "export class LBox { shut() { return 1; } }\n"
+                   "export function grab(): LBox { return new LBox(); }\n"},
+    {"tr/right.ts", "export class RBox { shut() { return 2; } }\n"
+                    "export function grab(): RBox { return new RBox(); }\n"},
+    {"tr/user.ts", "import { grab } from './index';\n"
+                   "export function userTs() { const b = grab(); b.shut(); }\n"},
+    /* Java */
+    {"jr/Top.java",
+     "package jr;\npublic class Top { public void tidy() {} public void lift() {} }\n"},
+    {"jr/Alt.java", "package jr;\npublic class Alt { public void tidy() {} }\n"},
+    {"jr/Sub.java", "package jr;\npublic class Sub extends Top { }\n"},
+    {"jr/User.java",
+     "package jr;\npublic class User { void userJava(Sub s, Top t) { s.tidy(); t.lift(); } }\n"},
+    /* C#: resolved by namespace */
+    {"cs/Lib.cs", "namespace Lib.Core;\npublic class Tool { public void Cut() {} }\n"},
+    {"cs/Alt.cs", "namespace Lib.Alt;\npublic class Saw { public void Cut() {} }\n"},
+    {"cs/User.cs", "using Lib.Core;\nnamespace App;\n"
+                   "public class UserCs { public void Go(Tool t) { t.Cut(); } }\n"},
+    /* Rust */
+    {"rr/src/lib.rs", "pub mod left;\npub mod right;\npub mod user;\n"},
+    {"rr/src/left.rs", "pub struct LRow;\nimpl LRow { pub fn seal(&self) {} }\n"
+                       "pub fn row() -> LRow { LRow }\n"},
+    {"rr/src/right.rs", "pub struct RRow;\nimpl RRow { pub fn seal(&self) {} }\n"},
+    {"rr/src/user.rs", "use crate::left::row;\npub fn user_rs() { row().seal(); }\n"},
+};
+
+struct ReachEdit {
+    const char *what;
+    const char *path;
+    const char *text;   /* NULL: delete the file */
+    const char *user;   /* the unchanged function: it has an edge to ... */
+    const char *before; /* ... this in the base index only (NULL: not checked) ... */
+    const char *after;  /* ... and to this after the edit only (NULL: not checked) */
+};
+static const ReachEdit g_reach_edits[] = {
+    {"C++: function removed", "cx/help.cc", "void HelpIn() {}\n", "UserCx", "help.HelpOut", NULL},
+    {"C++: function renamed", "cx/help.cc", "void HelpAway() {}\nvoid HelpIn() {}\n", "UserCx",
+     "help.HelpOut", NULL},
+    {"C++: a second function of the name", "cx/help2.cc", "void HelpOut() {}\n", "UserCx", NULL,
+     NULL},
+    {"C++: another header behind the header", "cx/store.h",
+     "#pragma once\n#include \"two.h\"\nclass Store { public: void Put(int v); };\n"
+     "Store *OpenStore();\n",
+     "UserCx", "one.Current", "two.Current"},
+    {"C++: line above overloads", "cx/msg.cc",
+     "// a new first line\n#include \"msg.h\"\nMsg &Msg::operator<<(int v) { return *this; }\n"
+     "Msg &Msg::operator<<(bool v) { return *this; }\nvoid Emit(int v) {}\n"
+     "void Emit(bool v) {}\n",
+     "UserMsg", NULL, NULL},
+    {"C++: method moved into a base", "cx/store.h",
+     "#pragma once\n#include \"one.h\"\nclass Root { public: void Put(int v) {} };\n"
+     "class Store : public Root { };\nStore *OpenStore();\n",
+     "UserCx", NULL, NULL},
+    {"C++: file deleted", "cx/help.cc", NULL, "UserCx", "help.HelpOut", NULL},
+    {"Go: return type", "gr/d/d.go",
+     "package d\n\ntype Disk struct{}\n\nfunc (d *Disk) Flush() {}\n\n"
+     "type Mem struct{}\n\nfunc (m *Mem) Flush() {}\n\nfunc Open() *Disk { return nil }\n",
+     "UserGo", "Mem.Flush", "Disk.Flush"},
+    {"Go: function renamed", "gr/d/more.go", "package d\n\nfunc Extra2() int { return 1 }\n",
+     "UserGo", "Extra", NULL},
+    {"Python: re-export", "pr/__init__.py", "from .b import thing\n", "user_py", "pr.a.thing",
+     "pr.b.thing"},
+    {"Python: base class", "pr/kid.py",
+     "from pr.a import Left\nfrom pr.b import Right\n\n\nclass Kid(Right):\n    pass\n\n\n"
+     "def make() -> Left:\n    return Left()\n",
+     "user_py", NULL, "Right.ping"},
+    {"Python: return type", "pr/kid.py",
+     "from pr.a import Left\nfrom pr.b import Right\n\n\nclass Kid(Left):\n    pass\n\n\n"
+     "def make() -> Right:\n    return Right()\n",
+     "user_py", NULL, NULL},
+    {"Python: function removed", "pr/lone.py", "def other():\n    return 3\n", "user_py",
+     "lone.lonely", NULL},
+    {"Python: file deleted", "pr/lone.py", NULL, "user_py", "lone.lonely", NULL},
+    {"Python: a second function of the name", "zz/lone2.py", "def lonely():\n    return 4\n",
+     "user_py", NULL, NULL},
+    {"TypeScript: barrel", "tr/index.ts", "export { grab } from './right';\n", "userTs", NULL,
+     NULL},
+    {"TypeScript: return type", "tr/left.ts",
+     "import { RBox } from './right';\nexport class LBox { shut() { return 1; } }\n"
+     "export function grab(): RBox { return new RBox(); }\n",
+     "userTs", NULL, NULL},
+    {"TypeScript: method renamed", "tr/left.ts",
+     "export class LBox { shut2() { return 1; } }\n"
+     "export function grab(): LBox { return new LBox(); }\n",
+     "userTs", NULL, NULL},
+    {"Java: superclass", "jr/Sub.java", "package jr;\npublic class Sub extends Alt { }\n",
+     "userJava", NULL, NULL},
+    {"Java: method removed", "jr/Top.java", "package jr;\npublic class Top { }\n", "userJava",
+     "Top.lift", NULL},
+    {"C#: method renamed", "cs/Lib.cs",
+     "namespace Lib.Core;\npublic class Tool { public void Cut2() {} }\n", "UserCs.Go", "Tool.Cut",
+     NULL},
+    {"C#: namespace renamed", "cs/Lib.cs",
+     "namespace Lib.Moved;\npublic class Tool { public void Cut() {} }\n", "UserCs.Go", NULL, NULL},
+    {"Rust: return type", "rr/src/left.rs",
+     "use crate::right::RRow;\npub struct LRow;\nimpl LRow { pub fn seal(&self) {} }\n"
+     "pub fn row() -> RRow { RRow }\n",
+     "user_rs", NULL, NULL},
+};
+
+/* Python packages, whose re-exports and candidate order depend on every file. */
+static const ParityFile g_package_files[] = {
+    /* pa's `__init__.py` takes a name from pb's, which comes later in the walk. */
+    {"decoy.py", "def shared():\n    return 0\n"},
+    {"pa/__init__.py", "from pb import shared\n\n\ndef use_shared():\n    return shared()\n"},
+    {"pb/__init__.py", "from .impl import shared\n"},
+    {"pb/impl.py", "def shared():\n    return 1\n"},
+    /* Two classes equally far from `template.Nod`; the first file's is taken. */
+    {"mark.py", "def marker():\n    return 1\n"},
+    {"top/__init__.py", "Z = 1\n"},
+    {"top/tags.py", "from top import template\n\n\nclass Tag(template.Nod):\n"
+                    "    def paint(self):\n        return 1\n\n\n# marker\n"},
+    {"top/template/__init__.py", "from .base import Nod\n"},
+    {"top/template/base.py", "class Nod:\n    def paint(self):\n        return 1\n\n\n"
+                             "# marker\n"},
+    {"top/utils/tree.py", "class Nod:\n    def paint(self):\n        return 2\n"},
+    /* Without wrap/__init__.py, wrap/locl is a top-level package. */
+    {"wrap/__init__.py", "W = 1\n"},
+    {"wrap/locl/__init__.py", "def tr():\n    return 1\n"},
+    {"useloc.py", "import locl\n\n\ndef use_locl():\n    return locl.tr()\n"},
+};
+static const ReachEdit g_package_edits[] = {
+    {"Python: outer package marker deleted", "wrap/__init__.py", NULL, "use_locl", NULL, NULL},
+};
+
+static bool reach_has_edge(const ParityGraph &graph, const char *user, const char *target) {
+    std::string from = std::string(user) + " -> ";
+    std::string to = std::string(target) + " ";
+    for (const auto &item : graph) {
+        size_t at = item.first.find(from);
+        if (item.second > 0 && at != std::string::npos &&
+            item.first.find(to, at + from.size()) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+template <size_t FILES, size_t EDITS>
+static int reach_failures(const ParityFile (&files)[FILES], const ReachEdit (&edits)[EDITS],
+                          int pad_files) {
+    static_assert(FILES <= CBM_PIPELINE_MIN_FILES_FOR_PARALLEL, "the sequential route");
+    ParityRepo repo(pad_files, false);
+    for (const ParityFile &f : files) {
+        repo.put(f.path, f.text);
+    }
+    if (repo.index(repo.base_db) != 0) {
+        return -1;
+    }
+    const ParityGraph base = parity_graph(repo.base_db);
+    int bad = 0;
+    for (const ReachEdit &e : edits) {
+        if (e.text) {
+            repo.put(e.path, e.text);
+        } else {
+            cbm_unlink((repo.src + "/" + e.path).c_str());
+        }
+        ParityGraph graph;
+        bad += repo.diff(e.what, &graph) != 0;
+        if (e.before &&
+            (!reach_has_edge(base, e.user, e.before) || reach_has_edge(graph, e.user, e.before))) {
+            printf("    %s: '%s' before: %d, after: %d\n", e.what, e.before,
+                   reach_has_edge(base, e.user, e.before), reach_has_edge(graph, e.user, e.before));
+            bad++;
+        }
+        if (e.after &&
+            (reach_has_edge(base, e.user, e.after) || !reach_has_edge(graph, e.user, e.after))) {
+            printf("    %s: '%s' before: %d, after: %d\n", e.what, e.after,
+                   reach_has_edge(base, e.user, e.after), reach_has_edge(graph, e.user, e.after));
+            bad++;
+        }
+        const char *old = NULL;
+        for (const ParityFile &f : files) {
+            old = strcmp(f.path, e.path) == 0 ? f.text : old;
+        }
+        if (old) {
+            repo.put(e.path, old);
+        } else {
+            cbm_unlink((repo.src + "/" + e.path).c_str());
+        }
+    }
+    return bad;
+}
+
+TEST(incremental_update_reaches_unchanged_files_sequential) {
+    ASSERT_EQ(reach_failures(g_reach_files, g_reach_edits, 0), 0);
+    ASSERT_EQ(reach_failures(g_package_files, g_package_edits, 0), 0);
+    PASS();
+}
+
+TEST(incremental_update_reaches_unchanged_files_parallel) {
+    ASSERT_EQ(reach_failures(g_reach_files, g_reach_edits, 40), 0);
+    ASSERT_EQ(reach_failures(g_package_files, g_package_edits, 40), 0);
+    PASS();
+}
+
+static std::atomic<int> g_reach_read{0};
+static std::atomic<int> g_reach_too_wide{0};
+static void reach_cost_sink(const char *line) {
+    const char *read = line ? strstr(line, "msg=incremental.reparse files=") : NULL;
+    if (read) {
+        g_reach_read.store(atoi(strrchr(read, '=') + 1));
+    }
+    if (line && strstr(line, "msg=incremental.too_wide")) {
+        g_reach_too_wide.fetch_add(1);
+    }
+}
+
+/* What an update reads: one file for an edit that changes no definition, the
+ * users too for one that does, and a full index when most files are users. */
+TEST(incremental_update_reads_what_the_edit_reaches) {
+    ParityRepo repo(0, false);
+    std::string core = "def popular(a):\n    return a\n\n\ndef rare(a):\n    return a\n";
+    repo.put("core.py", core);
+    for (int i = 0; i < 60; i++) {
+        std::string n = std::to_string(i);
+        repo.put("u" + n + ".py", "from core import " + std::string(i < 3 ? "rare" : "popular") +
+                                      "\n\n\ndef u" + n + "():\n    return " +
+                                      (i < 3 ? "rare" : "popular") + "(1)\n");
+    }
+    ASSERT_EQ(repo.index(repo.base_db), 0);
+    const std::string body = "def popular(a):\n    b = a\n    return b\n\n\n"
+                             "def rare(a):\n    return a\n";
+    const std::string local = "def popular(a):\n    def popular():\n        return 1\n"
+                              "    return a\n\n\ndef rare(a):\n    return a\n";
+    const std::string rare = "def popular(a):\n    return a\n\n\ndef rare2(a):\n    return a\n";
+    const std::string popular = "def popular2(a):\n    return a\n\n\ndef rare(a):\n    return a\n";
+    const struct {
+        std::string text;
+        int read;
+        int too_wide;
+    } cases[] = {{"# a comment\n" + core, 1, 0},
+                 {body, 1, 0},
+                 {local, 1, 0},
+                 {rare, 4, 0},
+                 {popular, 0, 1}};
+    int bad = 0;
+    int n = 0;
+    for (const auto &c : cases) {
+        std::string db = repo.root + "/cost" + std::to_string(n) + ".db";
+        std::string ref = repo.root + "/costref" + std::to_string(n) + ".db";
+        std::ofstream(db, std::ios::binary)
+            << std::ifstream(repo.base_db, std::ios::binary).rdbuf();
+        repo.put("core.py", c.text);
+        g_reach_read.store(0);
+        g_reach_too_wide.store(0);
+        CBMLogLevel level = cbm_log_get_level();
+        cbm_log_set_level(CBM_LOG_INFO);
+        cbm_log_set_sink(reach_cost_sink);
+        int rc = repo.index(db);
+        cbm_log_set_sink(NULL);
+        cbm_log_set_level(level);
+        bool same = rc == 0 && repo.index(ref) == 0 && parity_graph(db) == parity_graph(ref);
+        if (!same || g_reach_read.load() != c.read || g_reach_too_wide.load() != c.too_wide) {
+            printf("    case %d: rc=%d same=%d read=%d too_wide=%d\n", n, rc, same,
+                   g_reach_read.load(), g_reach_too_wide.load());
+            bad++;
+        }
+        n++;
+    }
+    ASSERT_EQ(bad, 0);
     PASS();
 }
 
@@ -24008,6 +24319,9 @@ SUITE(pipeline) {
     RUN_TEST(rust_seeded_crate_resolves_in_its_own_repository_parallel);
     RUN_TEST(incremental_update_keeps_callers_over_a_stray_brace_sequential);
     RUN_TEST(incremental_update_keeps_callers_over_a_stray_brace_parallel);
+    RUN_TEST(incremental_update_reaches_unchanged_files_sequential);
+    RUN_TEST(incremental_update_reaches_unchanged_files_parallel);
+    RUN_TEST(incremental_update_reads_what_the_edit_reaches);
     RUN_TEST(incremental_update_without_stored_definitions_rebuilds);
 #ifdef _WIN32
     RUN_TEST(pipeline_lease_windows_ambiguous_missing_and_replaced_names);

@@ -599,6 +599,15 @@ void cbm_pipeline_add_file_error(cbm_pipeline_t *p, const char *path, const char
     p->file_errors_count++;
 }
 
+void cbm_pipeline_trim_file_errors(cbm_pipeline_t *p, int count) {
+    while (p && p->file_errors_count > count) {
+        cbm_file_error_t *e = &p->file_errors[--p->file_errors_count];
+        free(e->path);
+        free(e->reason);
+        free(e->phase);
+    }
+}
+
 void cbm_pipeline_get_file_errors(const cbm_pipeline_t *p, cbm_file_error_t **out, int *count) {
     if (out) {
         *out = p ? p->file_errors : NULL;

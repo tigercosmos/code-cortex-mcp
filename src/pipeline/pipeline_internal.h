@@ -211,6 +211,11 @@ typedef struct {
      * (cbm_pipeline_import_maps_build); NULL when no Java or Kotlin file is
      * among the importers. */
     cbm_declared_names_t *declared_names;
+
+    /* `result_cache` already holds what the files gave (NULL: nothing):
+     * cbm_pipeline_pass_definitions then reads no file. An incremental run
+     * extracts first and decides after that which files it has to resolve. */
+    bool results_ready;
 } cbm_pipeline_ctx_t;
 
 static inline int cbm_pipeline_relpath_is_excluded(const char *rel_path, char *const *excluded_dirs,
@@ -905,6 +910,9 @@ void cbm_pipeline_emit_client_route_call(cbm_gbuf_t *gb, int64_t func_id, const 
 
 int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
                                   int file_count);
+/* The extraction of that pass alone, on this thread; see results_ready. */
+void cbm_pipeline_extract_files(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
+                                int file_count, CBMFileResult **cache);
 
 int cbm_pipeline_pass_k8s(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, int file_count);
 
@@ -1019,7 +1027,8 @@ int cbm_scan_project_env_urls_excluded(const char *root_path, cbm_env_binding_t 
  * Classifies files by mtime+size, deletes changed nodes, re-parses changed
  * files, merges into disk DB. Returns 0 on success. */
 /* Returned when the database lacks the stored definitions of an unchanged file
- * (file_defs.h). Nothing was written; the caller takes the full route. */
+ * (file_defs.h), or when the change reaches so many files that a full index
+ * costs less. Nothing was written; the caller takes the full route. */
 enum { CBM_INCREMENTAL_NEEDS_FULL = 1 };
 int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_file_info_t *files,
                                  int file_count);
@@ -1064,6 +1073,9 @@ atomic_int *cbm_pipeline_cancelled_ptr(cbm_pipeline_t *p);
 /* Record committed graph size (#334 gate axis) from the incremental path,
  * which cannot see the opaque cbm_pipeline struct. Call before the dump. */
 void cbm_pipeline_set_committed_counts(cbm_pipeline_t *p, int nodes, int edges);
+/* Forget the file errors recorded after the first `count`: the run that found
+ * them gives way to a full one, which finds them again. */
+void cbm_pipeline_trim_file_errors(cbm_pipeline_t *p, int count);
 /* Record how many source files this run re-extracted (incremental path). */
 void cbm_pipeline_set_files_reparsed(cbm_pipeline_t *p, int count);
 /* True when this run's database was recorded for another checkout, so the

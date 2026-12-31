@@ -805,6 +805,109 @@ static int create_import_edges_for_file(cbm_pipeline_ctx_t *ctx, const CBMFileRe
     return count;
 }
 
+/* Read and extract files[i], recording what keeps it out of the graph. NULL when it gave no
+ * result. */
+static CBMFileResult *extract_one(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, int i) {
+    const char *path = files[i].path;
+    const char *rel = files[i].rel_path;
+    CBMLanguage lang = files[i].language;
+    /* Crash-quarantine skip (Stage 3c): the supervisor's single-threaded
+     * recovery re-run always lands on THIS sequential path (worker_count
+     * forced to 1). This first sequential pass REPORTS a crasher as a
+     * phase="crash" skip (surfacing it in skipped[]) and continues; later
+     * sequential passes (calls/usages/semantic) re-extract on a cache miss
+     * but hit the hard guard inside cbm_extract_file, so they no-op without
+     * re-crashing and without duplicating the skip. No-op unless
+     * CBM_INDEX_QUARANTINE_FILE is set. */
+    if (cbm_index_is_quarantined(rel)) {
+        const char *phase = cbm_index_quarantine_phase(rel);
+        if (!phase) {
+            phase = "crash";
+        }
+        const char *reason = (strcmp(phase, "hang") == 0)    ? "quarantined after hang"
+                             : (strcmp(phase, "error") == 0) ? "quarantined after error"
+                                                             : "quarantined after crash";
+        cbm_pipeline_add_file_error(ctx->pipeline, rel, reason, phase);
+        return NULL;
+    }
+
+    /* Read source file */
+    int source_len = 0;
+    long file_size = 0;
+    cbm_read_status_t rst = CBM_READ_OK;
+    char *source = read_file(path, &source_len, &file_size, &rst);
+    if (!source) {
+        if (rst == CBM_READ_OVERSIZED) {
+            /* Never a silent drop: record the oversized skip + WARN so the
+             * file surfaces in the response/logfile with its sizes. */
+            long cap = cbm_max_file_bytes();
+            char reason[96];
+            snprintf(reason, sizeof(reason), "oversized (%lld MB > %lld MB)",
+                     (long long)(file_size / (CBM_SZ_1K * CBM_SZ_1K)),
+                     (long long)(cap / (CBM_SZ_1K * CBM_SZ_1K)));
+            cbm_pipeline_add_file_error(ctx->pipeline, rel, reason, "oversized");
+            cbm_log_warn("index.file_oversized", "path", rel, "size_mb",
+                         itoa_log((int)(file_size / (CBM_SZ_1K * CBM_SZ_1K))), "cap_mb",
+                         itoa_log((int)(cap / (CBM_SZ_1K * CBM_SZ_1K))));
+        } else if (rst == CBM_READ_OPEN_FAIL || rst == CBM_READ_OOM) {
+            cbm_pipeline_add_file_error(ctx->pipeline, rel, "read failed", "read");
+        }
+        /* CBM_READ_EMPTY: benign 0-byte file — nothing to index, not reported. */
+        return NULL;
+    }
+
+    /* Extract */
+    const CBMExtractOptions extract_options = {
+        .defer_cpp_operators = true, .deduplicate_usages = true, .repo_root = ctx->repo_path};
+    CBMFileResult *result =
+        cbm_extract_file_with_options(source, source_len, lang, ctx->project_name, rel,
+                                      CBM_EXTRACT_BUDGET, cbm_cc_index_defines(ctx->cc_index, rel),
+                                      cbm_cc_index_includes(ctx->cc_index, rel), &extract_options);
+    if (result && ctx->source_sha256) {
+        cbm_sha256_hex(source, (size_t)source_len,
+                       ctx->source_sha256 + (size_t)i * (CBM_SHA256_HEX_LEN + 1));
+    }
+    free(source);
+
+    if (!result) {
+        cbm_pipeline_add_file_error(ctx->pipeline, rel, "extract failed", "extract");
+        return NULL;
+    }
+    /* Consume the previously-ignored has_error flag: a parse timeout /
+     * parse failure / unsupported-grammar result carries no defs but must
+     * still be reported (phase "extract", reason = the extractor's message).
+     * The empty result flows through unchanged (the defs loop is a no-op). */
+    if (result->has_error) {
+        cbm_pipeline_add_file_error(ctx->pipeline, rel,
+                                    result->error_msg ? result->error_msg : "extract failed",
+                                    "extract");
+    } else if (result->parse_incomplete) {
+        /* Best-effort parse-coverage signal (#963): indexed, but with
+         * ERROR/MISSING regions — see pass_parallel.c (keep in sync). */
+        cbm_pipeline_add_file_error(ctx->pipeline, rel,
+                                    result->error_ranges ? result->error_ranges : "unknown",
+                                    result->parse_unusable ? "parse_unusable" : "parse_partial");
+    }
+    {
+        /* Walk coverage — see cbm_walk_coverage_entry (pass_parallel.c). */
+        char walk_reason[CBM_SZ_64];
+        const char *walk_phase = cbm_walk_coverage_entry(result, walk_reason, sizeof(walk_reason));
+        if (walk_phase) {
+            cbm_pipeline_add_file_error(ctx->pipeline, rel, walk_reason, walk_phase);
+        }
+    }
+    return result;
+}
+
+void cbm_pipeline_extract_files(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
+                                int file_count, CBMFileResult **cache) {
+    cbm_init();
+    cbm_destroy_thread_parser(); /* as cbm_pipeline_pass_definitions */
+    for (int i = 0; i < file_count && !cbm_pipeline_check_cancel(ctx); i++) {
+        cache[i] = extract_one(ctx, files, i);
+    }
+}
+
 int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
                                   int file_count) {
     cbm_log_info("pass.start", "pass", "definitions", "files", itoa_log(file_count));
@@ -854,99 +957,14 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
             return CBM_NOT_FOUND;
         }
 
-        const char *path = files[i].path;
         const char *rel = files[i].rel_path;
         CBMLanguage lang = files[i].language;
-
-        /* Crash-quarantine skip (Stage 3c): the supervisor's single-threaded
-         * recovery re-run always lands on THIS sequential path (worker_count
-         * forced to 1). This first sequential pass REPORTS a crasher as a
-         * phase="crash" skip (surfacing it in skipped[]) and continues; later
-         * sequential passes (calls/usages/semantic) re-extract on a cache miss
-         * but hit the hard guard inside cbm_extract_file, so they no-op without
-         * re-crashing and without duplicating the skip. No-op unless
-         * CBM_INDEX_QUARANTINE_FILE is set. */
-        if (cbm_index_is_quarantined(rel)) {
-            const char *phase = cbm_index_quarantine_phase(rel);
-            if (!phase) {
-                phase = "crash";
-            }
-            const char *reason = (strcmp(phase, "hang") == 0)    ? "quarantined after hang"
-                                 : (strcmp(phase, "error") == 0) ? "quarantined after error"
-                                                                 : "quarantined after crash";
-            cbm_pipeline_add_file_error(ctx->pipeline, rel, reason, phase);
+        CBMFileResult *result = ctx->results_ready ? local_cache[i] : extract_one(ctx, files, i);
+        if (!result || result->has_error) {
             errors++;
-            continue;
         }
-
-        /* Read source file */
-        int source_len = 0;
-        long file_size = 0;
-        cbm_read_status_t rst = CBM_READ_OK;
-        char *source = read_file(path, &source_len, &file_size, &rst);
-        if (!source) {
-            errors++;
-            if (rst == CBM_READ_OVERSIZED) {
-                /* Never a silent drop: record the oversized skip + WARN so the
-                 * file surfaces in the response/logfile with its sizes. */
-                long cap = cbm_max_file_bytes();
-                char reason[96];
-                snprintf(reason, sizeof(reason), "oversized (%lld MB > %lld MB)",
-                         (long long)(file_size / (CBM_SZ_1K * CBM_SZ_1K)),
-                         (long long)(cap / (CBM_SZ_1K * CBM_SZ_1K)));
-                cbm_pipeline_add_file_error(ctx->pipeline, rel, reason, "oversized");
-                cbm_log_warn("index.file_oversized", "path", rel, "size_mb",
-                             itoa_log((int)(file_size / (CBM_SZ_1K * CBM_SZ_1K))), "cap_mb",
-                             itoa_log((int)(cap / (CBM_SZ_1K * CBM_SZ_1K))));
-            } else if (rst == CBM_READ_OPEN_FAIL || rst == CBM_READ_OOM) {
-                cbm_pipeline_add_file_error(ctx->pipeline, rel, "read failed", "read");
-            }
-            /* CBM_READ_EMPTY: benign 0-byte file — nothing to index, not reported. */
-            continue;
-        }
-
-        /* Extract */
-        const CBMExtractOptions extract_options = {
-            .defer_cpp_operators = true, .deduplicate_usages = true, .repo_root = ctx->repo_path};
-        CBMFileResult *result = cbm_extract_file_with_options(
-            source, source_len, lang, ctx->project_name, rel, CBM_EXTRACT_BUDGET,
-            cbm_cc_index_defines(ctx->cc_index, rel), cbm_cc_index_includes(ctx->cc_index, rel),
-            &extract_options);
-        if (result && ctx->source_sha256) {
-            cbm_sha256_hex(source, (size_t)source_len,
-                           ctx->source_sha256 + (size_t)i * (CBM_SHA256_HEX_LEN + 1));
-        }
-        free(source);
-
         if (!result) {
-            errors++;
-            cbm_pipeline_add_file_error(ctx->pipeline, rel, "extract failed", "extract");
             continue;
-        }
-        /* Consume the previously-ignored has_error flag: a parse timeout /
-         * parse failure / unsupported-grammar result carries no defs but must
-         * still be reported (phase "extract", reason = the extractor's message).
-         * The empty result flows through unchanged (the defs loop is a no-op). */
-        if (result->has_error) {
-            cbm_pipeline_add_file_error(ctx->pipeline, rel,
-                                        result->error_msg ? result->error_msg : "extract failed",
-                                        "extract");
-            errors++;
-        } else if (result->parse_incomplete) {
-            /* Best-effort parse-coverage signal (#963): indexed, but with
-             * ERROR/MISSING regions — see pass_parallel.c (keep in sync). */
-            cbm_pipeline_add_file_error(
-                ctx->pipeline, rel, result->error_ranges ? result->error_ranges : "unknown",
-                result->parse_unusable ? "parse_unusable" : "parse_partial");
-        }
-        {
-            /* Walk coverage — see cbm_walk_coverage_entry (pass_parallel.c). */
-            char walk_reason[CBM_SZ_64];
-            const char *walk_phase =
-                cbm_walk_coverage_entry(result, walk_reason, sizeof(walk_reason));
-            if (walk_phase) {
-                cbm_pipeline_add_file_error(ctx->pipeline, rel, walk_reason, walk_phase);
-            }
         }
 
         /* Create nodes for each definition. A Python file's module QN bounds
