@@ -498,6 +498,10 @@ static void emit_http_async_edge(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
     const char *edge_type = (svc == CBM_SVC_HTTP) ? "HTTP_CALLS" : "ASYNC_CALLS";
     const char *method =
         (svc == CBM_SVC_HTTP) ? cbm_service_pattern_http_method(call->callee_name) : NULL;
+    if (svc == CBM_SVC_HTTP && !method && res && res->qualified_name) {
+        /* `use reqwest::get; get(url)`: the verb is in the resolved name. */
+        method = cbm_service_pattern_http_method(res->qualified_name);
+    }
     const char *broker =
         (svc == CBM_SVC_ASYNC) ? cbm_service_pattern_broker(res->qualified_name) : NULL;
     int64_t route_id = create_svc_route_node(ctx, url_or_topic, svc, method, broker);
@@ -759,12 +763,21 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
      * service checks below miss it and the call is dropped. Detect it on the
      * callee_name FIRST so the HTTP_CALLS/ASYNC_CALLS edge is emitted regardless
      * (target is a synthesized route node, not the unindexed library). (#523) */
+    /* #2053: a Rust call the LSP placed on an EXTERNAL symbol (std's
+     * Path::join, a seeded crate API) is resolved — it just has no graph node.
+     * The textual registry would bind it to a same-named project method
+     * instead, so the registry is skipped and the empty-resolution service
+     * fallbacks below classify the call. MUST match pass_parallel.cpp. */
+    bool rust_external = cbm_pipeline_rust_external_call(
+        lang, lsp, call, ctx->gbuf, ctx->project_name, rel, imp_keys, imp_count);
+    bool external =
+        rust_external || (lsp && cbm_pipeline_cpp_std_target(lang, lsp->strategy, lsp->callee_qn));
     /* A PHP call on a proven vendor class is classified by that class
      * (#1186): it skips the registry below, so the route-verb fallback would
      * otherwise mint a route registration for `GuzzleClient::get('/x')`. An
      * LSP row with a graph target returned above. MUST match pass_parallel.cpp. */
     cbm_svc_kind_t csvc;
-    const char *svc_name = cbm_pipeline_service_name(call, lsp, &csvc);
+    const char *svc_name = cbm_pipeline_service_name(call, lsp, rust_external, &csvc);
     if (csvc == CBM_SVC_HTTP || csvc == CBM_SVC_ASYNC) {
         const char *cu = call->first_string_arg;
         bool chas_url = cu && cu[0] != '\0' &&
@@ -780,15 +793,6 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
         }
     }
 
-    /* #2053: a Rust call the LSP placed on an EXTERNAL symbol (std's
-     * Path::join, a seeded crate API) is resolved — it just has no graph node.
-     * The textual registry would bind it to a same-named project method
-     * instead, so skip it and let the empty-resolution service fallbacks below
-     * classify the call. MUST match pass_parallel.cpp. */
-    bool rust_external = cbm_pipeline_rust_external_call(
-        lang, lsp, call, ctx->gbuf, ctx->project_name, rel, imp_keys, imp_count);
-    bool external =
-        rust_external || (lsp && cbm_pipeline_cpp_std_target(lang, lsp->strategy, lsp->callee_qn));
     /* #1186: a PHP call on a vendor type (`new Request`, `Request::make`, or a
      * receiver the LSP typed as an imported vendor class) takes the LSP result
      * or no target: a same-named project symbol found by name alone is never
@@ -805,6 +809,10 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
             imp_keys, imp_vals, imp_count, lang,
             cbm_pipeline_caller_test_scope(source_node, ctx->project_name, rel, lang, tscope,
                                            sizeof(tscope)));
+        if (cbm_pipeline_rust_own_crate_miss(lang, lsp, ctx->project_name, res.qualified_name,
+                                             res.strategy)) {
+            res = {};
+        }
     }
     if (!res.qualified_name || res.qualified_name[0] == '\0') {
         /* Resolution is empty when the callee belongs to an EXTERNAL client
@@ -825,7 +833,8 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
          * lives in vendor/ and is never indexed, so resolution is ALWAYS empty
          * in real apps. Classify by callee suffix + path-shaped first arg like
          * the parallel path's callee_suffix fallback. */
-        if (unresolved_route_registration(call, lang)) {
+        if (!cbm_pipeline_rust_not_a_route(lang, lsp, ctx->project_name, csvc) &&
+            unresolved_route_registration(call, lang)) {
             handle_route_registration(ctx, call, source_node, module_qn, imp_keys, imp_vals,
                                       imp_count, lang);
             return SKIP_ONE;

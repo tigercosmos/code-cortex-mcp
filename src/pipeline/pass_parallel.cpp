@@ -2052,6 +2052,10 @@ static void emit_http_async_service_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t
     const char *edge_type = (svc == CBM_SVC_HTTP) ? "HTTP_CALLS" : "ASYNC_CALLS";
     const char *method =
         (svc == CBM_SVC_HTTP) ? cbm_service_pattern_http_method(call->callee_name) : NULL;
+    if (svc == CBM_SVC_HTTP && !method && res && res->qualified_name) {
+        /* `use reqwest::get; get(url)`: the verb is in the resolved name. */
+        method = cbm_service_pattern_http_method(res->qualified_name);
+    }
     const char *broker =
         (svc == CBM_SVC_ASYNC) ? cbm_service_pattern_broker(res->qualified_name) : NULL;
 
@@ -3089,6 +3093,10 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                 imp_vals, imp_count, lang,
                 cbm_pipeline_caller_test_scope(source_node, rc->project_name, rel, lang, tscope,
                                                sizeof(tscope)));
+            if (cbm_pipeline_rust_own_crate_miss(lang, lsp, rc->project_name, res.qualified_name,
+                                                 res.strategy)) {
+                res = {};
+            }
         }
         atomic_fetch_add_explicit(&rc->time_ns_rc_resolve, extract_now_ns() - _rc_t0,
                                   memory_order_relaxed);
@@ -3177,7 +3185,8 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
          * would otherwise mint a route registration for
          * `GuzzleClient::get('/x')`. MUST match pass_calls.cpp. */
         cbm_svc_kind_t csvc;
-        const char *svc_name = cbm_pipeline_service_name(call, lsp_target ? NULL : lsp, &csvc);
+        const char *svc_name =
+            cbm_pipeline_service_name(call, lsp_target ? NULL : lsp, rust_external, &csvc);
         if (csvc == CBM_SVC_HTTP || csvc == CBM_SVC_ASYNC) {
             const char *cu = call->first_string_arg;
             bool chas_url = cu && cu[0] != '\0' &&
@@ -3195,7 +3204,15 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
         }
 
         if (!res.qualified_name || res.qualified_name[0] == '\0') {
-            if (cbm_service_pattern_route_method(call->callee_name) != NULL) {
+            if (!lsp_target && cbm_pipeline_rust_not_a_route(lang, lsp, rc->project_name, csvc)) {
+                /* A function of another crate that registers no route: a map's
+                 * `get("/etc/hosts")` names neither a route nor a request. The
+                 * URL of a proven client request may still sit in another
+                 * argument. */
+                if (csvc == CBM_SVC_HTTP) {
+                    detect_url_in_args(ws->local_edge_buf, source_node, call);
+                }
+            } else if (cbm_service_pattern_route_method(call->callee_name) != NULL) {
                 cbm_resolution_t fake_res = {.qualified_name = call->callee_name,
                                              .strategy = "callee_suffix",
                                              .confidence = PP_HALF_CONF};

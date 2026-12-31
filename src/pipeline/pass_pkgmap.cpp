@@ -3360,7 +3360,7 @@ static const cbm_gbuf_node_t *rust_member_lib(const cbm_pipeline_ctx_t *ctx, con
     return lib && lib->file_path && ends_with(lib->file_path, ".rs") ? lib : NULL;
 }
 
-bool cbm_pipeline_rust_crate_in_tree(const char *name) {
+extern "C" bool cbm_pipeline_rust_crate_in_tree(const char *name) {
     CBMHashTable *pkgmap = cbm_pipeline_get_pkgmap();
     char key[PKGMAP_PATH_BUF];
     int n = snprintf(key, sizeof(key), "%s%s", PKGMAP_RUST_CRATE_KEY, name);

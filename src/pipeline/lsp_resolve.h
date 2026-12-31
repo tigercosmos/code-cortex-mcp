@@ -470,6 +470,23 @@ bool cbm_pipeline_rust_local_head(const cbm_gbuf_t *gbuf, const char *project_na
                                   const char *source_rel, const char *callee_name,
                                   const char *const *imp_keys, int imp_count);
 
+/* pass_pkgmap.cpp: a Cargo.toml of the tree declares a library of this name. */
+bool cbm_pipeline_rust_crate_in_tree(const char *name);
+
+/* The crate a seeded QN starts with is this project: reqwest's own tests call
+ * `reqwest::Client::builder()`. */
+static inline bool cbm_pipeline_rust_own_crate(const char *callee_qn) {
+    const char *dot = strchr(callee_qn, '.');
+    char crate[CBM_SZ_128];
+    const size_t len = dot ? (size_t)(dot - callee_qn) : 0;
+    if (len == 0 || len >= sizeof(crate)) {
+        return false;
+    }
+    memcpy(crate, callee_qn, len);
+    crate[len] = '\0';
+    return cbm_pipeline_rust_crate_in_tree(crate);
+}
+
 /* An unresolved row the join still has to see: the Rust LSP read the call's
  * path down to a crate outside the project. Without it the row is dropped at
  * the confidence floor and a same-named project function takes the call. */
@@ -488,12 +505,34 @@ static inline bool cbm_pipeline_rust_external_call(CBMLanguage lang, const CBMRe
     }
     if (lsp &&
         cbm_pipeline_rust_external_target(lang, lsp->strategy, lsp->callee_qn, project_name)) {
-        return true;
+        return !cbm_pipeline_rust_own_crate(lsp->callee_qn);
     }
     return (cbm_pipeline_rust_external_row(lsp) ||
             cbm_pipeline_rust_external_call_path(lang, call->callee_name)) &&
            !cbm_pipeline_rust_local_head(gbuf, project_name, source_rel, call->callee_name,
                                          imp_keys, imp_count);
+}
+
+/* Rust: a name guess for a call the LSP placed in this project's own crate
+ * (`Client::new()` in reqwest's tests -> `reqwest.Client.new`) has to agree on
+ * the type: `Http3.new` is no answer. */
+static inline bool cbm_pipeline_rust_own_crate_miss(CBMLanguage lang, const CBMResolvedCall *lsp,
+                                                    const char *project_name, const char *target_qn,
+                                                    const char *strategy) {
+    if (lang != CBM_LANG_RUST || !lsp || !target_qn || !strategy ||
+        (strcmp(strategy, "suffix_match") != 0 && strcmp(strategy, "unique_name") != 0) ||
+        !cbm_pipeline_rust_external_target(lang, lsp->strategy, lsp->callee_qn, project_name) ||
+        !cbm_pipeline_rust_own_crate(lsp->callee_qn)) {
+        return false;
+    }
+    const char *want = strrchr(lsp->callee_qn, '.');
+    while (want > lsp->callee_qn && want[-1] != '.') {
+        want--;
+    }
+    const size_t want_len = strlen(want);
+    const size_t len = strlen(target_qn);
+    return len <= want_len || target_qn[len - want_len - 1] != '.' ||
+           strcmp(target_qn + len - want_len, want) != 0;
 }
 
 /* The C/C++ twin of the above: the C/C++ LSP typed the receiver as a standard
@@ -601,16 +640,28 @@ static inline bool cbm_pipeline_php_receiver_type_unindexed(const CBMResolvedCal
  * (`GuzzleClient::get` -> `GuzzleHttp.Client.get`, Python `client.get` ->
  * `httpx.AsyncClient.get`). The extractor names a
  * scoped call by its method alone, and such a call never reaches the
- * registry, so the vendor class is its only service evidence (#1186). */
+ * registry, so the vendor class is its only service evidence (#1186).
+ *
+ * `rust_external`: the row names a function of a crate outside the project
+ * (`c.get` -> `reqwest.Client.get`, upstream f3f1c363). An HTTP crate's function
+ * is a request only when its name is an HTTP verb: `reqwest.Url.parse` is none. */
 static inline const char *cbm_pipeline_service_name(const CBMCall *call,
                                                     const CBMResolvedCall *external,
-                                                    cbm_svc_kind_t *kind) {
+                                                    bool rust_external, cbm_svc_kind_t *kind) {
     *kind = cbm_service_pattern_match(call->callee_name);
     if (*kind == CBM_SVC_NONE &&
         (cbm_pipeline_lsp_external_receiver(external) || cbm_pipeline_go_http_request(external)) &&
         external->callee_qn && external->callee_qn[0]) {
         *kind = cbm_service_pattern_match(external->callee_qn);
         if (*kind != CBM_SVC_NONE) {
+            return external->callee_qn;
+        }
+    }
+    if (*kind == CBM_SVC_NONE && rust_external && external && external->callee_qn) {
+        const cbm_svc_kind_t found = cbm_service_pattern_match(external->callee_qn);
+        if (found != CBM_SVC_NONE &&
+            (found != CBM_SVC_HTTP || cbm_service_pattern_http_method(external->callee_qn))) {
+            *kind = found;
             return external->callee_qn;
         }
     }
@@ -792,6 +843,16 @@ static inline const cbm_gbuf_node_t *cbm_pipeline_c_member_call_field(
         }
     }
     return best;
+}
+
+/* Rust: the call cannot register a route: it is a client request, or the LSP
+ * typed its receiver as another crate's (`HashMap::get("/etc/hosts")`). A path
+ * into a framework the service patterns do not know may still register one. */
+static inline bool cbm_pipeline_rust_not_a_route(CBMLanguage lang, const CBMResolvedCall *lsp,
+                                                 const char *project_name, cbm_svc_kind_t kind) {
+    return lang == CBM_LANG_RUST && lsp && kind != CBM_SVC_ROUTE_REG &&
+           (kind == CBM_SVC_HTTP ||
+            cbm_pipeline_rust_external_target(lang, lsp->strategy, lsp->callee_qn, project_name));
 }
 
 #ifdef __cplusplus

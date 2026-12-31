@@ -4653,8 +4653,28 @@ static void rust_build_registry_from_defs_into(CBMArena *arena, CBMTypeRegistry 
     cbm_registry_finalize(reg);
 
     /* Phase B: walk the AST to extract struct fields + record `impl Trait
-     * for Type` linkage as embedded types. */
+     * for Type` linkage as embedded types. A field's type is read with the
+     * file's `use`s: `client: Client` is reqwest's (upstream f3f1c363). */
     if (!ts_node_is_null(root)) {
+        RustLSPContext tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        tmp.arena = arena;
+        tmp.source = source;
+        tmp.source_len = (int)strlen(source);
+        tmp.registry = reg;
+        tmp.module_qn = module_qn;
+        rust_collect_uses(&tmp, root);
+        /* Only a type the seeds hold: `use crate::loom::sync::Arc` names nothing
+         * the registry knows, and as a bare `Arc` the field is still std's. */
+        int kept = 0;
+        for (int i = 0; i < tmp.use_count; i++) {
+            if (cbm_registry_lookup_type(reg, convert_path_to_qn(arena, tmp.use_module_paths[i]))) {
+                tmp.use_local_names[kept] = tmp.use_local_names[i];
+                tmp.use_module_paths[kept++] = tmp.use_module_paths[i];
+            }
+        }
+        tmp.use_count = kept;
+
         uint32_t nc = ts_node_child_count(root);
         for (uint32_t i = 0; i < nc; i++) {
             TSNode top = ts_node_child(root, i);
@@ -4687,14 +4707,6 @@ static void rust_build_registry_from_defs_into(CBMArena *arena, CBMTypeRegistry 
                         char *fname = cbm_node_text(arena, fn, source);
                         if (!fname)
                             continue;
-                        /* Build a temporary context for parsing types. */
-                        RustLSPContext tmp;
-                        memset(&tmp, 0, sizeof(tmp));
-                        tmp.arena = arena;
-                        tmp.source = source;
-                        tmp.source_len = (int)strlen(source);
-                        tmp.registry = reg;
-                        tmp.module_qn = module_qn;
                         const CBMType *ft_t = rust_parse_type_node(&tmp, ft);
                         fld_names[fld_count] = fname;
                         fld_types[fld_count] = ft_t;

@@ -18152,7 +18152,8 @@ struct RustEdge {
     bool present;
     const char *type;
     const char *source; /* QN suffix; a file is "src/run.rs" */
-    const char *target; /* QN suffix below the repository root, or "" for any */
+    const char *target; /* QN suffix below the repository root, "" for any, or the
+                         * beginning of a Route's QN ("__route__") */
 };
 
 static bool rust_edge_found(const ParityGraph &graph, const std::string &project,
@@ -18163,7 +18164,14 @@ static bool rust_edge_found(const ParityGraph &graph, const std::string &project
         source += ".__file__";
     }
     const std::string head = std::string(want.type) + " " + project + "." + source + " -> ";
+    const bool route = strncmp(want.target, "__route__", 9) == 0;
     for (const auto &item : graph) {
+        if (route) {
+            if (item.second > 0 && item.first.rfind(head + want.target, 0) == 0) {
+                return true;
+            }
+            continue;
+        }
         if (item.second > 0 && item.first.rfind(head, 0) == 0 &&
             (!want.target[0] || item.first == head + project + "." + want.target)) {
             return true;
@@ -18199,8 +18207,11 @@ static int rust_edge_failures(const std::vector<ParityFile> &files,
         }
     };
     check("full index");
+    int updated = 0;
     for (const ParityFile &f : files) {
-        if (!strstr(f.path, ".rs")) {
+        /* An update of one file takes the same route whatever the repository's
+         * size, so the large one tries a single file. */
+        if (!strstr(f.path, ".rs") || (pad_files > 0 && updated++ > 0)) {
             continue;
         }
         repo.put(f.path, std::string(f.text) + "// edited\n");
@@ -18451,6 +18462,107 @@ static const std::vector<RustEdge> g_rust_external_edges = {
 };
 RUST_EDGE_TEST(rust_external_call_binds_no_project_function, g_rust_external_files,
                g_rust_external_edges)
+
+/* Upstream f3f1c363: a call on a reqwest or Rocket test client is a request, not
+ * a route registration, whatever its receiver is written as; a map's `get` is
+ * neither. A router's calls stay registrations. */
+static const std::vector<ParityFile> g_rust_http_files = {
+    {"Cargo.toml", "[package]\nname = \"web\"\nversion = \"0.1.0\"\n\n"
+                   "[dependencies]\nreqwest = \"1\"\nfancy-web = \"1\"\n"},
+    {"src/lib.rs",
+     "use reqwest::Client;\n"
+     "use std::collections::HashMap;\n"
+     "\n"
+     "pub fn typed_local() {\n"
+     "    let c = Client::new();\n"
+     "    let _ = c.get(\"/v2/users\").send();\n"
+     "}\n"
+     "\n"
+     "pub fn typed_param(c: &Client) {\n"
+     "    let _ = c.post(\"/v2/orgs\").send();\n"
+     "}\n"
+     "\n"
+     "pub struct S { client: Client }\n"
+     "impl S {\n"
+     "    pub fn field(&self) {\n"
+     "        let _ = self.client.delete(\"/v2/sessions\").send();\n"
+     "    }\n"
+     "}\n"
+     "\n"
+     "pub fn free_verb() {\n"
+     "    let _ = reqwest::get(\"/v2/items\");\n"
+     "}\n"
+     "\n"
+     "pub fn rocket_client(c: &rocket::local::blocking::Client) {\n"
+     "    let _ = c.get(\"/hbs/txt_test\");\n"
+     "}\n"
+     "\n"
+     "pub fn health() {}\n"
+     "pub fn register(app: Router) {\n"
+     "    app.get(\"/health\", health);\n"
+     "    app.route(\"/ping\", get(health));\n"
+     "}\n"
+     "\n"
+     "pub fn bag_index() {}\n"
+     "pub fn gotham_register(route: &mut RouterBuilder) {\n"
+     "    route.get(\"/bag\").to(bag_index);\n"
+     "}\n"
+     "\n"
+     "pub fn map_lookup() {\n"
+     "    let m: HashMap<String, String> = HashMap::new();\n"
+     "    let _ = m.get(\"/etc/hosts\");\n"
+     "}\n"},
+    {"src/verb.rs", "use reqwest::{get, Url};\n\npub fn bare() {\n    let _ = get(\"/v2/bare\");\n}\n\n"
+                    "pub fn no_verb() {\n    let _ = Url::parse(\"/v2/parsed\");\n}\n\n"
+                    "pub fn page() {}\n\n"
+                    "pub fn framework() {\n    fancy_web::Router::get(\"/page\", page);\n}\n"},
+};
+static const std::vector<RustEdge> g_rust_http_edges = {
+    {true, "HTTP_CALLS", "src.lib.typed_local", "__route__GET__/v2/users"},
+    {true, "HTTP_CALLS", "src.lib.typed_param", "__route__POST__/v2/orgs"},
+    {true, "HTTP_CALLS", "src.lib.S.field", "__route__DELETE__/v2/sessions"},
+    {true, "HTTP_CALLS", "src.lib.free_verb", "__route__GET__/v2/items"},
+    {true, "HTTP_CALLS", "src.lib.rocket_client", "__route__GET__/hbs/txt_test"},
+    {true, "HTTP_CALLS", "src.verb.bare", "__route__GET__/v2/bare"},
+    {false, "HTTP_CALLS", "src.verb.no_verb", "__route__"},
+    {false, "CALLS", "src.lib.typed_local", "__route__"},
+    {false, "CALLS", "src.lib.typed_param", "__route__"},
+    {false, "CALLS", "src.lib.S.field", "__route__"},
+    {false, "CALLS", "src.lib.free_verb", "__route__"},
+    {false, "CALLS", "src.lib.rocket_client", "__route__"},
+    {false, "CALLS", "src.verb.bare", "__route__"},
+    {true, "CALLS", "src.lib.register", "__route__GET__/health"},
+    {true, "CALLS", "src.lib.register", "__route__ANY__/ping"},
+    {true, "CALLS", "src.lib.gotham_register", "__route__GET__/bag"},
+    {true, "CALLS", "src.verb.framework", "__route__GET__/page"},
+    {false, "HTTP_CALLS", "src.lib.gotham_register", "__route__"},
+    {false, "HTTP_CALLS", "src.lib.map_lookup", "__route__"},
+    {false, "CALLS", "src.lib.map_lookup", "__route__"},
+};
+RUST_EDGE_TEST(rust_http_client_is_not_a_route, g_rust_http_files, g_rust_http_edges)
+
+/* The seeds describe reqwest from outside. In its own repository a call on
+ * `reqwest::Client` has a target, and only one on that type. */
+static const std::vector<ParityFile> g_rust_own_crate_files = {
+    {"Cargo.toml", "[package]\nname = \"reqwest\"\nversion = \"0.1.0\"\n"},
+    {"src/lib.rs", "pub mod client;\npub mod pool;\n\npub use client::Client;\n"},
+    {"src/client.rs", "pub struct Client;\n\nimpl Client {\n    pub fn builder() -> u32 {\n        1\n    }\n}\n"},
+    {"src/pool.rs", "pub struct Pool;\n\nimpl Pool {\n    pub fn builder() -> u32 {\n        2\n    }\n\n"
+                    "    pub fn new() -> Pool {\n        Pool\n    }\n}\n"},
+    {"tests/it.rs", "pub fn builds() {\n    let _ = reqwest::Client::builder();\n}\n\n"
+                    "pub fn makes() {\n    let _ = reqwest::Client::new();\n}\n"},
+    {"src/shared.rs", "use crate::pool::Arc;\n\npub struct Core;\n\nimpl Core {\n    pub fn park(&self) {}\n}\n\n"
+                      "pub struct Owner {\n    core: Arc<Core>,\n}\n\n"
+                      "impl Owner {\n    pub fn stop(&self) {\n        self.core.park();\n    }\n}\n"},
+};
+static const std::vector<RustEdge> g_rust_own_crate_edges = {
+    {true, "CALLS", "tests.it.builds", "src.client.Client.builder"},
+    {false, "CALLS", "tests.it.builds", "src.pool.Pool.builder"},
+    {false, "CALLS", "tests.it.makes", "src.pool.Pool.new"},
+    {true, "CALLS", "src.shared.Owner.stop", "src.shared.Core.park"},
+};
+RUST_EDGE_TEST(rust_seeded_crate_resolves_in_its_own_repository, g_rust_own_crate_files,
+               g_rust_own_crate_edges)
 
 static std::atomic<int> g_defs_full_route{0};
 static void file_defs_route_sink(const char *line) {
@@ -23740,6 +23852,10 @@ SUITE(pipeline) {
     RUN_TEST(rust_calls_resolve_per_call_site_parallel);
     RUN_TEST(rust_external_call_binds_no_project_function_sequential);
     RUN_TEST(rust_external_call_binds_no_project_function_parallel);
+    RUN_TEST(rust_http_client_is_not_a_route_sequential);
+    RUN_TEST(rust_http_client_is_not_a_route_parallel);
+    RUN_TEST(rust_seeded_crate_resolves_in_its_own_repository_sequential);
+    RUN_TEST(rust_seeded_crate_resolves_in_its_own_repository_parallel);
     RUN_TEST(incremental_update_without_stored_definitions_rebuilds);
 #ifdef _WIN32
     RUN_TEST(pipeline_lease_windows_ambiguous_missing_and_replaced_names);
