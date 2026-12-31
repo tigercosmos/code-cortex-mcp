@@ -17699,6 +17699,7 @@ static const ParityFile g_typed_call_files[] = {
                "struct Pair { Disk *a; Mem *b; };\n"},
     {"cc/s.cc", "#include \"s.h\"\nvoid Disk::Sync() {}\nvoid Mem::Sync() {}\n"},
     {"cc/u.cc", "#include \"s.h\"\nvoid UseMem(Mem *m) { m->Sync(); }\n"},
+    {"cc/up.cc", "#include \"s.h\"\nvoid UsePair(Pair *p) { p->b->Sync(); }\n"},
     {"cc/n.h", "namespace one { class Mem { public: void Drain(); }; }\n"
                "namespace two { class Mem { public: void Drain(); }; void Fill(Mem *m); }\n"},
     {"cc/n.cc", "#include \"n.h\"\nvoid one::Mem::Drain() {}\n"
@@ -17749,7 +17750,7 @@ static int typed_call_failures(int pad_files) {
     }
     ParityGraph graph = parity_graph(repo.base_db);
     int bad = 0;
-    for (const char *part : {"Use -> ", ".use -> ", "UseMem -> ", "UseTwo -> ", "Fill -> ", "useIt -> ",
+    for (const char *part : {"Use -> ", ".use -> ", "UseMem -> ", "UsePair -> ", "UseTwo -> ", "Fill -> ", "useIt -> ",
                              "Use.go -> "}) {
         bool typed = false;
         for (const auto &item : graph) {
@@ -23916,7 +23917,40 @@ TEST(pipeline_cpp_namespaces_tell_same_names_apart) {
     return go_twins("cppns", cpp_namespace_files, cpp_namespace_check);
 }
 
+/* A member call through a field: the struct has no method, so nothing but the
+ * field's type tells Mem::Sync from Disk::Sync. std::pair is no struct `pair` of
+ * the project. */
+static const GoTwinFile cpp_field_call_files[] = {
+    {"cc/s.h", "class Disk { public: void Sync(); };\nclass Mem { public: void Sync(); };\n"
+               "struct Pair { Disk a; Mem b; };\nstruct Outer { Pair in; };\n"},
+    {"cc/s.cc", "#include \"s.h\"\nvoid Disk::Sync() {}\nvoid Mem::Sync() {}\n"},
+    {"other/p.h", "#include \"../cc/s.h\"\nstruct pair { Disk second; };\n"},
+    {"cc/u.cc", "#include <utility>\n#include \"s.h\"\n"
+                "void UsePair(Pair *p) { p->b.Sync(); }\n"
+                "void UseOuter(Outer &o) { o.in.b.Sync(); }\n"
+                "void UseStd(std::pair<int, Mem> &p) { p.second.Sync(); }\n"},
+    {nullptr, nullptr}};
+
+static int cpp_field_call_check(sqlite3 *db, const char *mode) {
+    int bad = 0;
+    for (const char *caller : {"UsePair", "UseOuter"}) {
+        int mem = go_twin_calls(db, caller, "Mem.Sync", true);
+        int disk = go_twin_calls(db, caller, "Disk.Sync", false);
+        if (mem != 1 || disk != 0) {
+            printf("  cpp field call (%s): %s Mem=%d Disk=%d\n", mode, caller, mem, disk);
+            bad++;
+        }
+    }
+    bad += go_twin_calls(db, "UseStd", "Disk.Sync", true) != 0;
+    return bad;
+}
+
+TEST(pipeline_cpp_member_call_through_a_field_uses_its_type) {
+    return go_twins("cppfield", cpp_field_call_files, cpp_field_call_check);
+}
+
 SUITE(pipeline) {
+    RUN_TEST(pipeline_cpp_member_call_through_a_field_uses_its_type);
     RUN_TEST(pipeline_cpp_namespaces_tell_same_names_apart);
     RUN_TEST(pipeline_python_bare_call_skips_method_guess);
     RUN_TEST(pipeline_python_class_body_call_keeps_sibling_method);

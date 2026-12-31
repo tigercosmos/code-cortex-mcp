@@ -3126,6 +3126,8 @@ static bool c_base_declares_member(CLSPContext* ctx, const char* type_qn, const 
     return false;
 }
 
+static const CBMRegisteredType* c_resolve_field_owner_type(CLSPContext* ctx, const char* type_qn);
+
 // Field type lookup
 static const CBMType* c_lookup_field_type(CLSPContext* ctx, const char* type_qn,
     const char* field_name, int depth) {
@@ -3140,6 +3142,11 @@ static const CBMType* c_lookup_field_type(CLSPContext* ctx, const char* type_qn,
         rt = cbm_registry_lookup_type(ctx->registry,
             cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, type_qn));
     }
+    // An unqualified name that no scope declares is typed as one of this module
+    // (`use.Pair`): the struct is registered under the header. A name of another
+    // scope (`std.pair`) is no project type of the same short name.
+    if (!rt && ctx->cpp_mode && c_qn_in_module(type_qn, ctx->module_qn))
+        rt = c_resolve_field_owner_type(ctx, type_qn);
     if (!rt) return NULL;
 
     if (rt->alias_of) return c_lookup_field_type(ctx, rt->alias_of, field_name, depth + 1);
