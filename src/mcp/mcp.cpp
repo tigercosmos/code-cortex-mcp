@@ -1078,7 +1078,7 @@ static char *normalize_project_arg(char *project) {
     }
 
     project = canonicalize_repo_path_if_exists(project);
-    char *normalized = cbm_project_name_from_path(project);
+    char *normalized = cbm_project_name_for_root(project);
     if (normalized) {
         /* The path names the directory; the derived name alone may belong to
          * another one (see cbm_root_matches). */
@@ -1502,8 +1502,9 @@ static bool project_db_exists(const char *project) {
  * A project name derived from a path is not unique: cbm_project_name_from_path
  * folds separators and unsafe characters to '-', so /x/a-b/repo and
  * /x/a/b-repo both derive the same name. A resolver that tries a directory's
- * derived name must therefore check that the database found under it was
- * indexed from THAT directory before answering from it -- otherwise an
+ * name (cbm_project_name_for_root: the keyed one when this directory has a
+ * database under it) must therefore check that the database found under it
+ * was indexed from THAT directory before answering from it -- otherwise an
  * unindexed checkout is silently answered from another one. */
 
 /* The directory the current tool call's project must have been indexed from,
@@ -1590,7 +1591,7 @@ static const char *cwd_project_name(void) {
     }
     cbm_store_meta_db_t *meta = cbm_store_meta_open();
     for (int level = 0; level < CWD_PROJECT_MAX_WALKUP; level++) {
-        char *pname = cbm_project_name_from_path(dir);
+        char *pname = cbm_project_name_for_root(dir);
         if (pname) {
             /* The generation is taken before the checks: a file replaced
              * after it is a changed generation on the next call. */
@@ -7506,9 +7507,9 @@ static void cross_repo_note_used(const char *db_path) {
 }
 
 static char *handle_cross_repo_mode(const char *repo_path, const char *args) {
-    /* cbm_project_name_from_path already returns a heap copy we own; wrapping
+    /* cbm_project_name_for_root already returns a heap copy we own; wrapping
      * it in heap_strdup leaked the original on every cross-repo call. */
-    char *project = cbm_project_name_from_path(repo_path);
+    char *project = cbm_project_name_for_root(repo_path);
     if (!project) {
         return cbm_mcp_text_result("cannot derive project name", true);
     }
@@ -8779,7 +8780,6 @@ static bool index_path_allowed(const char *repo_path) {
  * database that is damaged or records no root, which re-indexing repairs.
  * Returns the error result, or NULL to go on. */
 static char *index_name_collision(const char *name_override, const char *repo_path) {
-    enum { OWNER_BUSY_MS = 2000 };
     if (!name_override || !name_override[0] || !repo_path || !repo_path[0]) {
         return NULL;
     }
@@ -8789,53 +8789,38 @@ static char *index_name_collision(const char *name_override, const char *repo_pa
     if (project) {
         project_db_path(project, db_path, sizeof(db_path));
     }
-    if (!db_path[0] || !cbm_file_exists(db_path)) {
-        free(project);
-        return NULL; /* nothing to replace; an invalid name is reported by the run */
-    }
-    bool busy = false;
-    cbm_store_t *s = cbm_store_open_path_query_wait(db_path, OWNER_BUSY_MS, &busy);
-    if (busy) {
-        free(project);
-        return cbm_mcp_text_result("the database under this project name is locked by another "
-                                   "process, so its owner is unknown; retry index_repository",
-                                   true);
-    }
-    /* A renamed database file holds another internal name (#704): its one
-     * project owns the file all the same. */
-    std::string owner;
-    std::string owner_root;
-    cbm_project_t *projs = NULL;
-    int count = 0;
-    if (s && cbm_store_list_projects(s, &projs, &count) == CBM_STORE_OK) {
-        for (int i = 0; i < count; i++) {
-            const char *name = projs[i].name ? projs[i].name : "";
-            bool exact = strcmp(name, project) == 0;
-            if (exact || (owner.empty() && name[0] && !strstr(name, "::"))) {
-                owner = name;
-                owner_root = projs[i].root_path ? projs[i].root_path : "";
-            }
-            if (exact) {
-                break;
-            }
+    /* An invalid name has no path; the run reports it. */
+    char *owner = NULL;
+    char *owner_root = NULL;
+    cbm_db_owner_t verdict =
+        project ? cbm_project_db_owner(db_path, project, repo_path, &owner, &owner_root)
+                : CBM_DB_OWNER_NONE;
+    free(project);
+    char *result = NULL;
+    if (verdict == CBM_DB_OWNER_BUSY) {
+        result = cbm_mcp_text_result("the database under this project name is locked by another "
+                                     "process, so its owner is unknown; retry index_repository",
+                                     true);
+    } else if (verdict == CBM_DB_OWNER_OTHER && owner && owner_root) {
+        cbm_store_t *s = cbm_store_open_path_query(db_path);
+        bool shared = cbm_branch_db_same_repository(s, owner, owner_root, repo_path);
+        cbm_store_close(s);
+        if (!shared) {
+            cbm_log_warn("index.name_collision_refused", "project", owner, "existing_root",
+                         owner_root, "requested_root", repo_path);
+            std::string name = owner;
+            std::string msg =
+                "project name '" + name + "' already indexes '" + owner_root +
+                "' and cannot be overwritten with '" + repo_path +
+                "'. Pass a different name, or call delete_project('" + name +
+                "') first (this also deletes its ADR; export it with manage_adr first if "
+                "you want to keep it).";
+            result = cbm_mcp_text_result(msg.c_str(), true);
         }
     }
-    cbm_store_free_projects(projs, count);
-    bool refused = !owner_root.empty() && !cbm_root_matches(owner_root.c_str(), repo_path) &&
-                   !cbm_branch_db_same_repository(s, owner.c_str(), owner_root.c_str(), repo_path);
-    cbm_store_close(s);
-    free(project);
-    if (!refused) {
-        return NULL;
-    }
-    cbm_log_warn("index.name_collision_refused", "project", owner.c_str(), "existing_root",
-                 owner_root.c_str(), "requested_root", repo_path);
-    std::string msg = "project name '" + owner + "' already indexes '" + owner_root +
-                      "' and cannot be overwritten with '" + repo_path +
-                      "'. Pass a different name, or call delete_project('" + owner +
-                      "') first (this also deletes its ADR; export it with manage_adr first if "
-                      "you want to keep it).";
-    return cbm_mcp_text_result(msg.c_str(), true);
+    free(owner);
+    free(owner_root);
+    return result;
 }
 
 static char *index_repository_in_process(cbm_mcp_server_t *srv, const char *args) {
@@ -8889,20 +8874,23 @@ static char *index_repository_in_process(cbm_mcp_server_t *srv, const char *args
     cbm_pipeline_set_persistence(p, persistence);
     apply_branch_index_config(srv, p);
 
-    char *project_name = heap_strdup(cbm_pipeline_project_name(p));
-
     /* Own the DB generation before artifact installation, not just before
      * pipeline_run's eventual SQLite open. Worker owns the OS lease. */
     int claim_rc = cbm_pipeline_claim_index(p);
     if (claim_rc != 0) {
         cbm_pipeline_free(p);
-        free(project_name);
         free(repo_path);
         free(name_override);
-        return claim_rc == CBM_INDEX_BUSY
-                   ? index_busy_result()
+        return claim_rc == CBM_INDEX_BUSY ? index_busy_result()
+               : claim_rc == CBM_INDEX_NAME_TAKEN
+                   ? cbm_mcp_text_result("every project name derived from repo_path already "
+                                         "indexes another directory; pass a name of your own "
+                                         "(index_repository name=...)",
+                                         true)
                    : cbm_mcp_text_result("failed to acquire database indexing lease", true);
     }
+    /* After the claim: it settles the name (cbm_project_name_for_root). */
+    char *project_name = heap_strdup(cbm_pipeline_project_name(p));
     /* Again under the lease: another run may have published this name for its
      * own directory since handle_index_repository asked. */
     char *collision = index_name_collision(name_override, repo_path);
@@ -8964,6 +8952,12 @@ static char *index_repository_in_process(cbm_mcp_server_t *srv, const char *args
     yyjson_mut_doc_set_root(doc, root);
 
     yyjson_mut_obj_add_str(doc, root, "project", project_name);
+    const char *name_owner = cbm_pipeline_name_collision_root(p);
+    if (name_owner) {
+        std::string note = std::string("the name derived from this path already indexes '") +
+                           name_owner + "', which keeps it; use the project name given here";
+        yyjson_mut_obj_add_strcpy(doc, root, "project_note", note.c_str());
+    }
 
     if (rc == 0) {
         /* Write the per-run logfile ONLY when there were skips (no logfile on a
@@ -14416,11 +14410,11 @@ static void detect_session(cbm_mcp_server_t *srv) {
         }
     }
 
-    /* Derive project name from path — must match cbm_project_name_from_path
+    /* Derive project name from path — must match cbm_project_name_for_root
      * used by the pipeline, otherwise session queries look for a .db file
      * that doesn't match the indexed project name. */
     if (srv->session_root[0]) {
-        char *pname = cbm_project_name_from_path(srv->session_root);
+        char *pname = cbm_project_name_for_root(srv->session_root);
         if (pname) {
             snprintf(srv->session_project, sizeof(srv->session_project), "%s", pname);
             free(pname);
@@ -14445,7 +14439,7 @@ static void detect_session(cbm_mcp_server_t *srv) {
             if (store && cbm_store_get_project(store, indexed, &proj) == CBM_STORE_OK &&
                 proj.root_path && proj.root_path[0] &&
                 strlen(proj.root_path) < sizeof(srv->session_root) &&
-                (derived = cbm_project_name_from_path(proj.root_path)) != NULL &&
+                (derived = cbm_project_name_for_root(proj.root_path)) != NULL &&
                 strcmp(derived, indexed) == 0) {
                 snprintf(srv->session_project, sizeof(srv->session_project), "%s", indexed);
                 snprintf(srv->session_root, sizeof(srv->session_root), "%s", proj.root_path);
@@ -14479,10 +14473,16 @@ static void register_watcher_if_enabled(cbm_mcp_server_t *srv, bool index_pendin
                      srv->session_project);
         return;
     }
-    cbm_watcher_watch(srv->watcher, srv->session_project, srv->session_root);
+    /* Asked again, not srv->session_project: the index run that precedes this
+     * settles the name (cbm_pipeline_claim_index), and another directory may
+     * have taken the plain one since initialize. */
+    char *project = cbm_project_name_for_root(srv->session_root);
+    const char *name = project ? project : srv->session_project;
+    cbm_watcher_watch(srv->watcher, name, srv->session_root);
     if (index_pending) {
-        cbm_watcher_mark_index_pending(srv->watcher, srv->session_project);
+        cbm_watcher_mark_index_pending(srv->watcher, name);
     }
+    free(project);
 }
 
 /* Admission guard for auto_index (#713): true when the root holds at most
@@ -14685,16 +14685,24 @@ static void maybe_auto_index(cbm_mcp_server_t *srv) {
                  srv->session_project);
         if (cbm_file_size(db_check) >= 0 &&
             !project_db_owned_by(srv->session_project, srv->session_root, NULL)) {
-            /* The derived name belongs to a database indexed from another
-             * directory (cbm_root_matches). Watching or auto-indexing this
-             * root under that name would overwrite the other checkout's
-             * index, so do neither; an explicit index_repository with a
-             * name override is the way out. */
-            cbm_log_warn("autoindex.skip", "reason", "project_name_collision", "project",
-                         srv->session_project, "path", srv->session_root);
-            return;
-        }
-        if (cbm_file_size(db_check) >= 0) {
+            /* The derived name's database was indexed from another directory,
+             * and this one has none (cbm_project_name_for_root would have
+             * named it). So the session is not indexed: go on to auto_index,
+             * whose run gives this directory a name of its own. An owner that
+             * cannot be read settles nothing: leave it alone. */
+            cbm_db_owner_t owner =
+                cbm_project_db_owner(db_check, srv->session_project, srv->session_root, NULL, NULL);
+            char *keyed = owner == CBM_DB_OWNER_OTHER
+                              ? cbm_project_name_keyed(srv->session_project, srv->session_root)
+                              : NULL;
+            cbm_log_warn("autoindex.name_collision", "project", srv->session_project, "path",
+                         srv->session_root, "keyed", keyed ? keyed : "");
+            if (!keyed) {
+                return;
+            }
+            snprintf(srv->session_project, sizeof(srv->session_project), "%s", keyed);
+            free(keyed);
+        } else if (cbm_file_size(db_check) >= 0) {
             /* Already indexed → register watcher for change detection */
             cbm_log_info("autoindex.skip", "reason", "already_indexed", "project",
                          srv->session_project);

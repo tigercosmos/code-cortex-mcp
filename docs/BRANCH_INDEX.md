@@ -48,9 +48,14 @@ The MCP server memoizes its working-directory hit only for the generation of the
 that it checked (`cbm_file_generation`: size, mtime and inode). When that file is replaced, for
 example when it expired to trash and a colliding directory was then indexed under the same name,
 the next call walks up again and checks ownership against the new file.
-An index run that finds a live database of another directory under its name rebuilds in full. It
-carries nothing over from that database: no file hashes, no ADR (the architecture decision
-record that `manage_adr` stores) and no slot.
+An index run never writes over a database that another directory owns. When the derived name is
+taken, the directory gets a keyed name, `<derived name>-<8 hex digits of its canonical root>`
+(`cbm_pipeline_claim_index` decides under the index lease). The owner keeps the plain name, its
+graph and its ADR (the architecture decision record that `manage_adr` stores), also when its
+directory no longer exists: a volume that is not mounted looks the same. Lookups by path use
+`cbm_project_name_for_root`, which returns the keyed name once that database exists. An explicit
+`name` that another directory owns is refused, unless both are checkouts of one repository: then
+the run rebuilds the shared database in full and carries over only the ADR.
 
 Discovery skips a directory whose `.git` file points into `<common dir>/worktrees/<name>`
 when that admin directory holds the `commondir` file git writes for every linked worktree,
@@ -63,13 +68,9 @@ Alternatives that lost:
 - **Key the index by repository instead of path** (for example the common git dir). All
   worktrees of a repository would share one graph. That is the defect itself: each worktree
   has its own branch and its own files.
-- **Make project names collision-free** (hash the path into the name). That renames every
-  existing database and every name that users and agents already use. The ownership check
-  costs one row read on the handle that the lookup opens anyway.
-
-Limitation: a derived-name collision still means that two checkouts share one live database
-file. The second one to index rebuilds over the first. Their parked slots stay apart (see [Slot
-layout](#slot-layout)).
+- **Make every project name collision-free** (hash the path into every name). That renames every
+  existing database and every name that users and agents already use. Only the second directory
+  of a collision gets a hash, so no existing index changes its name.
 
 ## Branch identity
 

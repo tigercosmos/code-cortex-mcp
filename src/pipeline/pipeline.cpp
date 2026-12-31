@@ -100,6 +100,10 @@ struct cbm_pipeline {
      * the run fails rather than let the next one park it as that branch. */
     bool stamp_failed;
     bool default_db_path;
+    /* project_name comes from repo_path (no cbm_pipeline_set_project_name), so
+     * the claim may replace it by the keyed name (cbm_project_name_for_root). */
+    bool name_derived;
+    char *name_collision_root; /* cbm_pipeline_name_collision_root */
     cbm_db_lease_t *index_lease;
     char *project_name;
     cbm_git_context_t git_ctx;
@@ -179,8 +183,9 @@ struct cbm_pipeline {
      * database, so the on-indexed callback still runs. */
     bool db_committed;
     /* The database under this project's name was indexed from another
-     * directory (a derived-name collision): this checkout has no index, so
-     * the run rebuilds in full and carries nothing over from it -- except the
+     * directory (possible under an explicit name or path only; a derived
+     * name is settled by the claim): this checkout has no index, so the run
+     * rebuilds in full and carries nothing over from it -- except the
      * ADR when it is another checkout of the same repository
      * (foreign_same_repo), as worktrees that share one project name do. */
     bool foreign_db;
@@ -416,7 +421,11 @@ cbm_pipeline_t *cbm_pipeline_new(const char *repo_path, const char *db_path,
     p->repo_path = strdup(repo_path);
     p->db_path = db_path ? strdup(db_path) : NULL;
     p->default_db_path = db_path == NULL;
-    p->project_name = cbm_project_name_from_path(repo_path);
+    /* A caller with its own db_path is not in the shared cache, where names
+     * can collide. */
+    p->name_derived = p->default_db_path;
+    p->project_name = p->name_derived ? cbm_project_name_for_root(repo_path)
+                                      : cbm_project_name_from_path(repo_path);
     (void)cbm_git_context_resolve(repo_path, &p->git_ctx);
     p->branch_qn = cbm_git_context_branch_qn(p->project_name, &p->git_ctx);
     p->mode = mode;
@@ -448,6 +457,18 @@ void cbm_pipeline_set_persistence(cbm_pipeline_t *p, bool enabled) {
     }
 }
 
+/* Takes name. */
+static void pipeline_rename(cbm_pipeline_t *p, char *name) {
+    free(p->project_name);
+    p->project_name = name;
+    free(p->branch_qn);
+    p->branch_qn = cbm_git_context_branch_qn(p->project_name, &p->git_ctx);
+}
+
+const char *cbm_pipeline_name_collision_root(const cbm_pipeline_t *p) {
+    return p ? p->name_collision_root : NULL;
+}
+
 bool cbm_pipeline_set_project_name(cbm_pipeline_t *p, const char *name) {
     if (!p || p->index_lease || !name || !name[0]) {
         return false;
@@ -462,10 +483,8 @@ bool cbm_pipeline_set_project_name(cbm_pipeline_t *p, const char *name) {
         return false;
     }
 
-    free(p->project_name);
-    p->project_name = normalized;
-    free(p->branch_qn);
-    p->branch_qn = cbm_git_context_branch_qn(p->project_name, &p->git_ctx);
+    pipeline_rename(p, normalized);
+    p->name_derived = false;
     return true;
 }
 
@@ -477,6 +496,7 @@ void cbm_pipeline_free(cbm_pipeline_t *p) {
     delete p->file_defs;
     free(p->repo_path);
     free(p->db_path);
+    free(p->name_collision_root);
     free(p->project_name);
     cbm_discover_free_excluded(p->excluded_dirs, p->excluded_count);
     p->excluded_dirs = NULL;
@@ -684,23 +704,147 @@ static int effective_worker_count(bool initial) {
 }
 
 /* Resolve the DB path for this pipeline. Caller must free(). */
+static char *cache_db_path(const char *name);
+
 static char *resolve_db_path(const cbm_pipeline_t *p) {
     if (p->db_path) {
         return strdup(p->db_path);
     }
+    return cache_db_path(p->project_name);
+}
+
+cbm_db_owner_t cbm_project_db_owner(const char *db_path, const char *project, const char *root,
+                                    char **owner_name, char **owner_root) {
+    enum { OWNER_BUSY_MS = 2000 };
+    if (owner_name) {
+        *owner_name = NULL;
+    }
+    if (owner_root) {
+        *owner_root = NULL;
+    }
+    if (!db_path || !db_path[0] || !project || !cbm_file_exists(db_path)) {
+        return CBM_DB_OWNER_NONE;
+    }
+    bool busy = false;
+    cbm_store_t *s = cbm_store_open_path_query_wait(db_path, OWNER_BUSY_MS, &busy);
+    if (busy) {
+        return CBM_DB_OWNER_BUSY;
+    }
+    cbm_project_t *projs = NULL;
+    int count = 0;
+    const cbm_project_t *owner = NULL;
+    if (s && cbm_store_list_projects(s, &projs, &count) == CBM_STORE_OK) {
+        for (int i = 0; i < count; i++) {
+            const char *name = projs[i].name ? projs[i].name : "";
+            if (strcmp(name, project) == 0) {
+                owner = &projs[i];
+                break;
+            }
+            if (!owner && name[0] && !strstr(name, "::")) {
+                owner = &projs[i];
+            }
+        }
+    }
+    cbm_db_owner_t verdict = CBM_DB_OWNER_NONE;
+    if (owner && owner->root_path && owner->root_path[0]) {
+        verdict = cbm_root_matches(owner->root_path, root) ? CBM_DB_OWNER_THIS : CBM_DB_OWNER_OTHER;
+        if (verdict == CBM_DB_OWNER_OTHER) {
+            if (owner_name) {
+                *owner_name = strdup(owner->name);
+            }
+            if (owner_root) {
+                *owner_root = strdup(owner->root_path);
+            }
+        }
+    }
+    cbm_store_free_projects(projs, count);
+    cbm_store_close(s);
+    return verdict;
+}
+
+/* "<cache>/<name>.db"; NULL without a cache directory. Caller frees. */
+static char *cache_db_path(const char *name) {
     const char *cache = cbm_resolve_cache_dir();
-    if (!cache || !p->project_name) {
+    if (!cache || !name) {
         return NULL;
     }
-    size_t len = strlen(cache) + strlen(p->project_name) + 5;
+    size_t len = strlen(cache) + strlen(name) + sizeof("/.db");
     if (len > CBM_PATH_MAX) {
         return NULL;
     }
     char *path = (char *)malloc(len);
     if (path) {
-        snprintf(path, len, "%s/%s.db", cache, p->project_name);
+        snprintf(path, len, "%s/%s.db", cache, name);
     }
     return path;
+}
+
+char *cbm_project_name_for_root(const char *dir) {
+    char *plain = cbm_project_name_from_path(dir);
+    char *keyed = cbm_project_name_keyed(plain, dir);
+    char *keyed_db = cache_db_path(keyed);
+    bool use_keyed = false;
+    if (keyed_db && cbm_file_exists(keyed_db)) {
+        char *plain_db = cache_db_path(plain);
+        use_keyed = cbm_project_db_owner(plain_db, plain, dir, NULL, NULL) != CBM_DB_OWNER_THIS;
+        free(plain_db);
+    }
+    free(keyed_db);
+    free(use_keyed ? plain : keyed);
+    return use_keyed ? keyed : plain;
+}
+
+/* Take the index lease of p's current name. */
+static int pipeline_take_lease(const cbm_pipeline_t *p, cbm_db_lease_t **lease) {
+    char *path = resolve_db_path(p);
+    int rc = cbm_db_lease_try_acquire(path, lease);
+    free(path);
+    return rc;
+}
+
+/* Under *lease: whether the database belongs to another directory. If so and
+ * the name is derived, move the claim to the keyed name (pipeline.h, "The
+ * project of a directory"). The lease makes the answer final: nobody else
+ * can publish this name before the run ends. */
+static int pipeline_settle_name(cbm_pipeline_t *p, cbm_db_lease_t **lease) {
+    if (!p->name_derived) {
+        return 0;
+    }
+    char *keyed = NULL;
+    for (;;) {
+        char *path = resolve_db_path(p);
+        char *owner_root = NULL;
+        cbm_db_owner_t owner =
+            cbm_project_db_owner(path, p->project_name, p->repo_path, NULL, &owner_root);
+        free(path);
+        if (owner != CBM_DB_OWNER_OTHER) {
+            free(keyed);
+            return owner == CBM_DB_OWNER_BUSY ? CBM_INDEX_BUSY : 0;
+        }
+        if (!keyed) {
+            char *plain = cbm_project_name_from_path(p->repo_path);
+            keyed = cbm_project_name_keyed(plain, p->repo_path);
+            free(plain);
+        }
+        cbm_log_warn("pipeline.name_collision", "project", p->project_name, "owner_root",
+                     owner_root ? owner_root : "", "root", p->repo_path, "keyed",
+                     keyed ? keyed : "");
+        if (!keyed || strcmp(keyed, p->project_name) == 0) {
+            free(owner_root);
+            free(keyed);
+            return CBM_INDEX_NAME_TAKEN;
+        }
+        cbm_db_lease_release(*lease);
+        *lease = NULL;
+        pipeline_rename(p, strdup(keyed));
+        free(p->name_collision_root);
+        p->name_collision_root = owner_root;
+        int rc = p->project_name ? pipeline_take_lease(p, lease) : CBM_NOT_FOUND;
+        if (rc != 0) {
+            free(keyed);
+            return rc;
+        }
+    }
 }
 
 int cbm_pipeline_claim_index(cbm_pipeline_t *p) {
@@ -710,11 +854,13 @@ int cbm_pipeline_claim_index(cbm_pipeline_t *p) {
     if (p->index_lease) {
         return 0;
     }
-    char *path = resolve_db_path(p);
     cbm_db_lease_t *lease = NULL;
-    int rc = cbm_db_lease_try_acquire(path, &lease);
-    free(path);
+    int rc = pipeline_take_lease(p, &lease);
+    if (rc == 0) {
+        rc = pipeline_settle_name(p, &lease);
+    }
     if (rc != 0) {
+        cbm_db_lease_release(lease);
         return rc;
     }
     char *canonical = strdup(cbm_db_lease_target(lease));

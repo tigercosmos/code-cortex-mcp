@@ -226,14 +226,15 @@ static bool ha_stop_at_checkout(const char *dir) {
            (kind == CBM_GIT_CHECKOUT_GITLINK && !cbm_git_gitlink_is_submodule(dir));
 }
 
-/* The project a walk-up level would answer from: dir's derived name, which
- * may also be another directory's (names fold separators to '-'), so the
+/* The project a walk-up level would answer from: dir's name
+ * (cbm_project_name_for_root), which, when dir is not indexed, may also be
+ * another directory's (names fold separators to '-'), so the
  * lookups that follow accept only a database indexed from dir itself
  * (cbm_mcp_expect_project_root). Every walk-up uses this, inside a
  * ha_root_scope that clears the expectation when the walk ends. Caller frees. */
 static char *ha_level_project(const char *dir) {
     cbm_mcp_expect_project_root(dir);
-    return cbm_project_name_from_path(dir);
+    return cbm_project_name_for_root(dir);
 }
 
 struct ha_root_scope {

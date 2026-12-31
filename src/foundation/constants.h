@@ -68,9 +68,10 @@ enum { TS_LINE_OFFSET = 1 };
 
 /* ── Sentinel values ─────────────────────────────────────────── */
 enum {
-    CBM_INDEX_BUSY = -2, /* another process owns this database indexing lease */
-    CBM_NOT_FOUND = -1,  /* search miss, invalid index */
-    CBM_INIT_DONE = 1,   /* initialization flag */
+    CBM_INDEX_BUSY = -2,       /* another process owns this database indexing lease */
+    CBM_INDEX_NAME_TAKEN = -3, /* every derived name is another directory's database */
+    CBM_NOT_FOUND = -1,        /* search miss, invalid index */
+    CBM_INIT_DONE = 1,         /* initialization flag */
 };
 
 /* ── Default pagination limits ───────────────────────────────── */

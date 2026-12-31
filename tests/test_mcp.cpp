@@ -7700,6 +7700,148 @@ TEST(mcp_index_name_of_another_root_is_refused_issue1578) {
     PASS();
 }
 
+/* Two directories whose paths derive one project name (x-y, x/y). The second
+ * used to replace the first one's graph and drop its ADR; it is indexed under
+ * a name of its own, and every lookup by path answers for its directory. The
+ * plain name stays with the first, also when its directory is gone. */
+static int name_collision_case(const char *first_rel, const char *second_rel) {
+    char *made = th_mktempdir("cbm_name_fold");
+    ASSERT_NOT_NULL(made);
+    std::string base = made;
+    std::string cache = base + "/cache";
+    ASSERT_EQ(th_mkdir_p(cache.c_str()), 0);
+    deletion_cache_env env(cache.c_str());
+    std::string first = base + "/" + first_rel;
+    std::string second = base + "/" + second_rel;
+    ASSERT_EQ(th_write_file((first + "/m.py").c_str(), "def from_first():\n    return 1\n"), 0);
+    ASSERT_EQ(th_write_file((second + "/m.py").c_str(), "def from_second():\n    return 1\n"), 0);
+
+    auto derive = [](char *(*fn)(const char *), const std::string &root) {
+        char *raw = fn(root.c_str());
+        std::string name = raw ? raw : "";
+        free(raw);
+        return name;
+    };
+    const std::string plain = derive(cbm_project_name_from_path, first);
+    ASSERT(derive(cbm_project_name_from_path, second) == plain);
+
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    auto index = [srv](const std::string &root) {
+        return mcp_tool_text(srv, "index_repository", "{\"repo_path\":\"" + root + "\"}");
+    };
+    auto has = [](const std::string &text, const std::string &what) {
+        return text.find(what) != std::string::npos;
+    };
+    auto finds = [srv, has](const std::string &project, const char *fn) {
+        return has(mcp_tool_text(srv, "search_graph",
+                                 "{\"project\":\"" + project + "\",\"name_pattern\":\"" + fn +
+                                     "\"}"),
+                   std::string(".m.") + fn);
+    };
+    auto adr = [srv](const std::string &project) {
+        return mcp_tool_text(srv, "manage_adr",
+                             "{\"project\":\"" + project + "\",\"mode\":\"get\"}");
+    };
+    ASSERT(has(index(first), "indexed"));
+    ASSERT(derive(cbm_project_name_for_root, first) == plain);
+    ASSERT(!has(mcp_tool_text(srv, "manage_adr",
+                              "{\"project\":\"" + plain +
+                                  "\",\"mode\":\"update\",\"content\":\"ADR-FIRST\"}"),
+                "\"isError\":true"));
+
+    std::string out = index(second);
+    ASSERT(has(out, "indexed"));
+    ASSERT(has(out, "project_note"));
+    const std::string keyed = derive(cbm_project_name_for_root, second);
+    ASSERT_EQ(keyed.size(), plain.size() + 9);
+    ASSERT_EQ(keyed.compare(0, plain.size() + 1, plain + "-"), 0);
+    ASSERT(has(out, keyed));
+
+    /* Both graphs, by name and by path; the ADR stays with its owner. */
+    ASSERT(finds(plain, "from_first"));
+    ASSERT(!finds(plain, "from_second"));
+    ASSERT(finds(first, "from_first"));
+    ASSERT(finds(keyed, "from_second"));
+    ASSERT(finds(second, "from_second"));
+    ASSERT(!finds(second, "from_first"));
+    ASSERT(has(adr(plain), "ADR-FIRST"));
+    ASSERT(!has(adr(second), "ADR-FIRST"));
+
+    /* Again, in both orders: each run finds its own database. */
+    ASSERT(!has(index(second), "project_note"));
+    ASSERT(!has(index(first), "project_note"));
+    ASSERT(finds(plain, "from_first"));
+    ASSERT(finds(keyed, "from_second"));
+    ASSERT(has(adr(plain), "ADR-FIRST"));
+
+    /* The owner's directory is gone: its index and its ADR are not up for
+     * grabs (a volume that is not mounted looks the same). */
+    ASSERT_EQ(th_rmtree(first.c_str()), 0);
+    ASSERT(has(index(second), "indexed"));
+    ASSERT(derive(cbm_project_name_for_root, second) == keyed);
+    ASSERT(finds(plain, "from_first"));
+    ASSERT(has(adr(plain), "ADR-FIRST"));
+
+    /* Deleted: the plain name is free, the second keeps the one it has. */
+    ASSERT(has(mcp_tool_text(srv, "delete_project", "{\"project\":\"" + plain + "\"}"),
+               "deleted"));
+    ASSERT(has(index(second), keyed));
+    ASSERT(finds(second, "from_second"));
+    ASSERT(!cbm_file_exists((cache + "/" + plain + ".db").c_str()));
+    /* Deleted by path: its own database goes, and it starts over. */
+    ASSERT(has(mcp_tool_text(srv, "delete_project", "{\"project\":\"" + second + "\"}"),
+               "deleted"));
+    ASSERT(!cbm_file_exists((cache + "/" + keyed + ".db").c_str()));
+    ASSERT(derive(cbm_project_name_for_root, second) == plain);
+    cbm_mcp_server_free(srv);
+    th_rmtree(base.c_str());
+    PASS();
+}
+
+TEST(mcp_index_derived_name_collision_keeps_both_projects) {
+    return name_collision_case("x-y", "x/y");
+}
+
+TEST(mcp_index_derived_name_collision_reverse_order) {
+    return name_collision_case("x/y", "x-y");
+}
+
+/* The owner of a derived name that never had a directory here, and a first
+ * run for the second one: the stale index survives it. */
+TEST(mcp_index_derived_name_of_missing_owner_is_kept) {
+    char *made = th_mktempdir("cbm_name_stale");
+    ASSERT_NOT_NULL(made);
+    std::string base = made;
+    std::string cache = base + "/cache";
+    ASSERT_EQ(th_mkdir_p(cache.c_str()), 0);
+    deletion_cache_env env(cache.c_str());
+    std::string b = base + "/p/q";
+    ASSERT_EQ(th_write_file((b + "/m.py").c_str(), "def from_b():\n    return 1\n"), 0);
+    char *plain = cbm_project_name_from_path(b.c_str());
+    ASSERT_NOT_NULL(plain);
+    std::string db = cache + "/" + plain + ".db";
+    cbm_store_t *s = cbm_store_open_path(db.c_str());
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(cbm_store_upsert_project(s, plain, (base + "/p-q").c_str()), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_adr_store(s, plain, "ADR-STALE"), CBM_STORE_OK);
+    cbm_store_close(s);
+
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    std::string out = mcp_tool_text(srv, "index_repository", "{\"repo_path\":\"" + b + "\"}");
+    ASSERT(out.find("project_note") != std::string::npos);
+    ASSERT(mcp_tool_text(srv, "manage_adr",
+                         "{\"project\":\"" + std::string(plain) + "\",\"mode\":\"get\"}")
+               .find("ADR-STALE") != std::string::npos);
+    char *own = cbm_project_name_for_root(b.c_str());
+    ASSERT_NOT_NULL(own);
+    ASSERT(strcmp(own, plain) != 0);
+    free(own);
+    free(plain);
+    cbm_mcp_server_free(srv);
+    th_rmtree(base.c_str());
+    PASS();
+}
+
 /* CBM_ALLOWED_ROOT with a non-ASCII directory: read through cbm_safe_getenv,
  * as the narrow environment of Windows mangles it. */
 TEST(mcp_index_repository_honors_non_ascii_allowed_root) {
@@ -10241,6 +10383,9 @@ SUITE(mcp) {
     RUN_TEST(mcp_delete_busy_preserves_explicit_target);
     RUN_TEST(mcp_corrupt_quarantine_busy_preserves_generation);
     RUN_TEST(mcp_index_name_of_another_root_is_refused_issue1578);
+    RUN_TEST(mcp_index_derived_name_collision_keeps_both_projects);
+    RUN_TEST(mcp_index_derived_name_collision_reverse_order);
+    RUN_TEST(mcp_index_derived_name_of_missing_owner_is_kept);
     RUN_TEST(mcp_index_repository_honors_non_ascii_allowed_root);
     RUN_TEST(mcp_locked_database_is_an_incomplete_lookup);
 

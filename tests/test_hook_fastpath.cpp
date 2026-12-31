@@ -1215,6 +1215,32 @@ TEST(resolvers_reject_colliding_project_names) {
 
     ASSERT_TRUE(cbm_root_matches("", other)); /* legacy: no recorded root */
 
+    /* Once the namesake has a database under its keyed name, as its index
+     * run gives it, the same resolvers answer for it, and from its own. */
+    char *keyed = cbm_project_name_keyed(name, other);
+    ASSERT_NOT_NULL(keyed);
+    ASSERT_TRUE(hf_seed_brief_db(&env, keyed, 0));
+    snprintf(p, sizeof(p), "%s/%s.db", env.dir, keyed);
+    st = cbm_store_open_path(p);
+    ASSERT_NOT_NULL(st);
+    ASSERT_EQ(cbm_store_upsert_project(st, keyed, other), CBM_STORE_OK);
+    cbm_store_close(st);
+    for (const auto &c : {owner, other}) {
+        const char *project = c == other ? keyed : name;
+        snprintf(p, sizeof(p), "%s/src", c);
+        snprintf(want, sizeof(want), "indexed as \"%s\"", project);
+        char *text = cbm_session_start_text_for_testing(p);
+        bool named = text && strstr(text, want) != NULL;
+        free(text);
+        ASSERT_TRUE(named);
+        ASSERT_EQ(chdir(p), 0);
+        cbm_mcp_reset_cwd_project_cache();
+        ASSERT_STR_EQ(cbm_mcp_cwd_project(), project);
+    }
+    ASSERT_EQ(chdir(old_cwd), 0);
+    cbm_mcp_reset_cwd_project_cache();
+    free(keyed);
+
     free(name);
     free(name2);
     th_rmtree(base);

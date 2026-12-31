@@ -589,3 +589,23 @@ char *cbm_project_name_from_path(const char *abs_path) {
     }
     return result;
 }
+
+char *cbm_project_name_keyed(const char *name, const char *root) {
+    enum { KEY_LEN = 9 }; /* "-" + 8 hex */
+    char canonical[CBM_ROOT_MAX];
+    if (!name || !root || !root[0] || !cbm_root_canonical(root, canonical, sizeof(canonical))) {
+        return NULL;
+    }
+    uint32_t h = 2166136261u; /* FNV-1a, as fqn_bound_name_len */
+    for (const char *c = canonical; *c; c++) {
+        h ^= (unsigned char)*c;
+        h *= 16777619u;
+    }
+    int keep = (int)strnlen(name, FQN_MAX_NAME_LEN - KEY_LEN);
+    size_t size = (size_t)keep + KEY_LEN + 1;
+    char *out = (char *)malloc(size);
+    if (out) {
+        snprintf(out, size, "%.*s-%08x", keep, name, h);
+    }
+    return out;
+}

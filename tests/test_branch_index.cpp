@@ -93,7 +93,7 @@ static char g_bi_project[1024];
 static char g_bi_root[1024]; /* the checkout g_bi_project was last indexed from */
 
 /* Index repo into the default cache database. keep < 0: pipeline default. */
-static bi_run_t bi_index(const char *repo, int keep) {
+static bi_run_t bi_index_named(const char *repo, int keep, const char *name) {
     bi_run_t r = {CBM_NOT_FOUND, "", "", -1};
     cbm_pipeline_t *p = cbm_pipeline_new(repo, NULL, CBM_MODE_FULL);
     if (!p) {
@@ -102,9 +102,13 @@ static bi_run_t bi_index(const char *repo, int keep) {
     if (keep >= 0) {
         cbm_pipeline_set_branch_keep(p, keep);
     }
-    snprintf(g_bi_project, sizeof(g_bi_project), "%s", cbm_pipeline_project_name(p));
+    if (name) {
+        (void)cbm_pipeline_set_project_name(p, name);
+    }
     snprintf(g_bi_root, sizeof(g_bi_root), "%s", cbm_pipeline_repo_path(p));
     r.rc = cbm_pipeline_run(p);
+    /* After the run: the claim settles a derived name. */
+    snprintf(g_bi_project, sizeof(g_bi_project), "%s", cbm_pipeline_project_name(p));
     const char *action = NULL;
     const char *from = NULL;
     cbm_pipeline_get_branch_switch(p, &action, &from, NULL, &r.reparsed);
@@ -112,6 +116,10 @@ static bi_run_t bi_index(const char *repo, int keep) {
     snprintf(r.from, sizeof(r.from), "%s", from ? from : "");
     cbm_pipeline_free(p);
     return r;
+}
+
+static bi_run_t bi_index(const char *repo, int keep) {
+    return bi_index_named(repo, keep, NULL);
 }
 
 static const char *bi_db_path(char *buf, size_t n) {
@@ -2395,8 +2403,8 @@ static void bi_slot_root(const char *root, const char *slug, char *buf, size_t n
     }
 }
 
-/* Two checkouts whose paths derive the same project name share its slots
- * directory: neither may install, nor park over, the other's database. */
+/* Two checkouts whose paths derive the same project name: neither may
+ * install, nor park over, the other's database, nor index over it. */
 TEST(branch_slots_reject_other_roots) {
     char *made = th_mktempdir("cbm_bi_collide");
     ASSERT_NOT_NULL(made);
@@ -2439,22 +2447,29 @@ TEST(branch_slots_reject_other_roots) {
     bi_slot_root(a, "main", root, sizeof(root));
     ASSERT_STR_EQ(root, a); /* A's slot, untouched */
 
-    /* The live database is now B's. A on feature must not park it as its
-     * "main" (over A's own slot); the run reindexes over it, as before. */
+    /* The live database is now B's, and the plain name with it. A on feature
+     * must not park it as its "main" (over A's own slot), nor index over it:
+     * A gets a name, and a database, of its own. */
+    char plain[256];
+    snprintf(plain, sizeof(plain), "%s", g_bi_project);
     r = bi_index(a, -1);
     ASSERT_EQ(r.rc, 0);
     ASSERT_STR_EQ(r.action, "none");
+    ASSERT_EQ(strncmp(g_bi_project, plain, strlen(plain)), 0);
+    ASSERT_TRUE(strcmp(g_bi_project, plain) != 0);
+    char keyed_db[1024];
+    bi_db_path(keyed_db, sizeof(keyed_db));
+    ASSERT_EQ(bi_count("from_a"), 1);
+    snprintf(g_bi_project, sizeof(g_bi_project), "%s", plain);
+    ASSERT_EQ(bi_count("from_b"), 1);
     bi_slot_root(a, "main", root, sizeof(root));
     ASSERT_STR_EQ(root, a);
-    char **list = NULL;
-    int n = bi_parked(&list);
-    cbm_branch_slots_free_list(list, n);
-    ASSERT_EQ(n, 1);
 
     /* B switching branches parks its own main -- in its own directory, not
      * over A's slot of the same name. */
     ASSERT_EQ(bi_git(b, "checkout -q -b other"), 0);
-    ASSERT_EQ(bi_index(b, -1).rc, 0); /* live is A's: no switch, reindexed */
+    ASSERT_EQ(bi_index(b, -1).rc, 0);
+    ASSERT_STR_EQ(g_bi_project, plain);
     ASSERT_EQ(bi_git(b, "checkout -q main"), 0);
     ASSERT_EQ(bi_index(b, -1).rc, 0);
     ASSERT_EQ(bi_git(b, "checkout -q other"), 0);
@@ -2465,6 +2480,8 @@ TEST(branch_slots_reject_other_roots) {
     bi_slot_root(a, "main", root, sizeof(root));
     ASSERT_STR_EQ(root, a);
 
+    cbm_unlink(keyed_db);
+    cbm_remove_db_sidecars(keyed_db);
     (void)cbm_branch_slots_delete_all(db, g_bi_project);
     cbm_unlink(db);
     cbm_remove_db_sidecars(db);
@@ -2472,9 +2489,11 @@ TEST(branch_slots_reject_other_roots) {
     PASS();
 }
 
-/* delete_project for one of two checkouts that derive the same project name
- * deletes only what is that checkout's: its parked slots, and the shared
- * database only when that checkout indexed it last. */
+/* delete_project for one of two checkouts under one project name deletes
+ * only what is that checkout's: its parked slots, and the shared database
+ * only when that checkout indexed it last. The checkouts share the plain
+ * name as they did before the claim settled a derived one, here by an
+ * explicit name. */
 static int bi_slot_count(const char *root) {
     char db[1024];
     char **list = NULL;
@@ -2507,6 +2526,12 @@ TEST(branch_delete_project_keeps_other_roots) {
     ASSERT_TRUE(bi_repo_at(b, "from_b"));
     char ra[1024];
     char rb[1024];
+
+    char *shared = cbm_project_name_from_path(a);
+    ASSERT_NOT_NULL(shared);
+    auto bi_index = [shared](const char *repo, int keep) {
+        return bi_index_named(repo, keep, shared);
+    };
 
     /* B parks its main, then A indexes over B's live database and parks
      * its own main: both roots have a slot, and the live database is A's. */
@@ -2557,6 +2582,7 @@ TEST(branch_delete_project_keeps_other_roots) {
     free(resp);
     ASSERT_EQ(bi_slot_count(rb), 0);
     cbm_mcp_server_free(srv);
+    free(shared);
 
     (void)cbm_branch_slots_delete_all(db, g_bi_project);
     cbm_unlink(db);
@@ -2871,7 +2897,10 @@ TEST(branch_foreign_live_db_same_identity_rebuilds) {
 
     ASSERT_EQ(bi_index(a, -1).rc, 0);
     ASSERT_EQ(bi_adr_put("A-ADR"), CBM_STORE_OK);
-    bi_run_t r = bi_index(b, -1);
+    /* Under the same explicit name: a derived one would not be shared. */
+    char shared[256];
+    snprintf(shared, sizeof(shared), "%s", g_bi_project);
+    bi_run_t r = bi_index_named(b, -1, shared);
     ASSERT_EQ(r.rc, 0);
     char db[1024];
     cbm_store_t *s = cbm_store_open_path_query(bi_db_path(db, sizeof(db)));

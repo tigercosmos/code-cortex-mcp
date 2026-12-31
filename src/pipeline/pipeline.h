@@ -64,7 +64,11 @@ void cbm_pipeline_free(cbm_pipeline_t *p);
 /* Claim this pipeline's DB before any artifact installation or rebuild.
  * Nonblocking: 0 acquired, CBM_INDEX_BUSY held elsewhere, -1 error. Reentrant
  * only for this pipeline object. run() releases on every exit; free() releases
- * an unused claim. The claim freezes the canonical DB target/project name. */
+ * an unused claim. The claim freezes the canonical DB target/project name:
+ * when the derived name's database is another directory's, the project gets
+ * its keyed name here (cbm_project_name_for_root), so read
+ * cbm_pipeline_project_name after the claim. CBM_INDEX_NAME_TAKEN when the
+ * keyed name is another directory's too. */
 int cbm_pipeline_claim_index(cbm_pipeline_t *p);
 
 /* Run the full indexing pipeline. Returns 0, CBM_INDEX_BUSY, or -1 on error.
@@ -86,6 +90,10 @@ void cbm_pipeline_cancel(cbm_pipeline_t *p);
 /* Get the project name derived from repo_path. Returned string is
  * owned by the pipeline. Valid until cbm_pipeline_free(). */
 const char *cbm_pipeline_project_name(const cbm_pipeline_t *p);
+
+/* The directory that owns the plain derived name, when the claim gave this
+ * project its keyed name; else NULL. Owned by the pipeline. */
+const char *cbm_pipeline_name_collision_root(const cbm_pipeline_t *p);
 
 /* Override the derived project name with a sanitized user-provided label. */
 bool cbm_pipeline_set_project_name(cbm_pipeline_t *p, const char *name);
@@ -242,8 +250,59 @@ char *cbm_pipeline_normalize_relative_path(const char *source_rel, const char *r
 
 /* Derive project name from an absolute path.
  * Replaces / and : with -, collapses --, trims leading -.
- * Caller must free() the returned string. */
+ * Caller must free() the returned string.
+ *
+ * Pure: it never looks at the cache, and two directories can give one name
+ * (/x/a-b/repo, /x/a/b-repo). To name the project OF A DIRECTORY use
+ * cbm_project_name_for_root; this one is for sanitizing a given label. */
 char *cbm_project_name_from_path(const char *abs_path);
+
+/* ── The project of a directory ───────────────────────────────────
+ * <cache>/<derived name>.db belongs to the directory it records
+ * (projects.root_path). When two directories derive one name:
+ *
+ *   - The directory that owns <name>.db keeps the plain name. No index is
+ *     ever renamed, and without a collision nothing changes.
+ *   - The other one is indexed as "<name>-<8 hex>", the hex hashing its own
+ *     canonical root (cbm_project_name_keyed): stable, and the same whichever
+ *     process computes it. It keeps that name when the plain one is free
+ *     again, because its keyed database still exists.
+ *   - An owner whose directory is gone still owns its database: the
+ *     directory may be on a volume that is not mounted, and its ADR exists
+ *     nowhere else. Cache expiry or delete_project frees the name.
+ *   - Two worktrees of one repository are two directories here, as they are
+ *     without a collision. They share a database only under an explicit
+ *     `name` (index_repository, cbm_branch_db_same_repository).
+ *
+ * Who decides: cbm_pipeline_claim_index, holding the index lease of the name
+ * it settles on, is the only place that gives a directory its keyed name.
+ * Everybody else (tools given a path or a cwd, hooks, the session, the
+ * watcher, cross-repo matching) asks cbm_project_name_for_root, which
+ * answers the keyed name exactly when that database exists and the plain one
+ * is not this directory's. For a directory not indexed yet it answers the
+ * plain name, so a reader must still check the owner before it answers from
+ * that database (cbm_mcp_expect_project_root). */
+typedef enum {
+    CBM_DB_OWNER_NONE = 0, /* no file, damaged, or no root recorded: free to (re)build */
+    CBM_DB_OWNER_THIS,     /* indexed from root */
+    CBM_DB_OWNER_OTHER,    /* indexed from another directory */
+    CBM_DB_OWNER_BUSY,     /* locked by another process: unknown, ask again */
+} cbm_db_owner_t;
+
+/* Whose database db_path is, seen from root. A renamed file that holds one
+ * project under another name (#704) belongs to that project's root. With
+ * CBM_DB_OWNER_OTHER, *owner_name and *owner_root (either may be NULL) receive
+ * heap copies; otherwise NULL. */
+cbm_db_owner_t cbm_project_db_owner(const char *db_path, const char *project, const char *root,
+                                    char **owner_name, char **owner_root);
+
+/* The project name of directory dir (see above). Costs one stat more than
+ * cbm_project_name_from_path unless a keyed database exists. Caller frees. */
+char *cbm_project_name_for_root(const char *dir);
+
+/* "<name>-<8 hex of root>", within the length cap of derived names. Caller
+ * frees. */
+char *cbm_project_name_keyed(const char *name, const char *root);
 
 /* ── Function Registry ──────────────────────────────────────────── */
 
