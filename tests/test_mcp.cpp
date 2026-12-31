@@ -10283,6 +10283,12 @@ TEST(tool_trace_path_follows_one_parameter) {
         {"cWrite", "Function", "a.cpp",
          "(const std::map<int, char> &rows, char buf[16], int (*n)[2], long len = f(1, 2))"},
         {"cCaller", "Function", "a.cpp", "(char *data, long size)"},
+        {"spread_to", "Function", "app.py", "(url, token=None, *, retries=3)"},
+        {"spreads", "Function", "app.py", "(*args, **kwargs)"},
+        {"spreads_rest", "Function", "app.py", "(first, *args)"},
+        {"into_spreads", "Function", "app.py", "(p)"},
+        {"deref_to", "Function", "a.cpp", "(int a, int b)"},
+        {"deref", "Function", "a.cpp", "(int *q)"},
     };
     const int count = (int)(sizeof(nodes) / sizeof(nodes[0]));
     int64_t ids[count];
@@ -10314,6 +10320,10 @@ TEST(tool_trace_path_follows_one_parameter) {
                                "{'i':3,'e':'o'},{'i':4,'e':'o'}", ""},
         {"cCaller", "cWrite", "{'i':0,'e':'m'},{'i':1,'e':'data'},{'i':2,'e':'0'},"
                               "{'i':3,'e':'size'}", ""},
+        {"spreads", "spread_to", "{'i':0,'e':'*args'},{'i':1,'e':'**kwargs'}", ""},
+        {"spreads_rest", "spread_to", "{'i':0,'e':'first'},{'i':1,'e':'*args'}", ""},
+        {"into_spreads", "spreads", "{'i':0,'e':'p'}", ""},
+        {"deref", "deref_to", "{'i':0,'e':'*q'},{'i':1,'e':'0'}", ""},
     };
     for (const auto &edge : edges) {
         int64_t from = 0;
@@ -10353,6 +10363,17 @@ TEST(tool_trace_path_follows_one_parameter) {
         {"cWrite", "inbound", "buf", "cCaller:1"},
         {"cCaller", "outbound", "size", "cWrite:1"},
         {"fetch", "inbound", "nosuch", ""},
+        /* *args and **kwargs may fill any parameter that no other argument
+         * fills; *args no keyword-only one */
+        {"spread_to", "inbound", "url", "into_spreads:2 spreads:1 spreads_rest:1"},
+        {"spread_to", "inbound", "token", "into_spreads:2 spreads:1 spreads_rest:1"},
+        {"spread_to", "inbound", "retries", "spreads:1"},
+        {"spreads", "outbound", "args", "spread_to:1"},
+        {"into_spreads", "outbound", "p", "spread_to:2 spreads:1"},
+        /* in C++ a leading * is no spread */
+        {"deref_to", "inbound", "b", "deref:1"},
+        {"deref_to", "inbound", "a", "deref:1"},
+        {"deref", "outbound", "q", "deref_to:1"},
     };
     for (const auto &c : cases) {
         std::string got =
@@ -10365,6 +10386,11 @@ TEST(tool_trace_path_follows_one_parameter) {
     ASSERT_NOT_NULL(strstr(note.c_str(), "url, token=None, retries: int = 3, **extra"));
     trace_names(srv, "fetch", "inbound", "data_flow", "token", &note);
     ASSERT_NOT_NULL(strstr(note.c_str(), " 1 more could not be ruled out"));
+    ASSERT_NULL(strstr(note.c_str(), "may pass it"));
+    trace_names(srv, "spread_to", "inbound", "data_flow", "token", &note);
+    ASSERT_NOT_NULL(strstr(note.c_str(), " 3 of them may pass it"));
+    trace_names(srv, "spread_to", "inbound", "data_flow", "url", &note);
+    ASSERT_NOT_NULL(strstr(note.c_str(), " 2 of them may pass it"));
     /* outside data_flow mode it has no meaning, and the answer says so */
     std::string all = trace_names(srv, "fetch", "inbound", "calls", "url", &note);
     ASSERT_STR_EQ(all.c_str(), "both:1 by_keyword:1 calls_literal:2 literal:1 many:1 outer:2");

@@ -6922,6 +6922,58 @@ static int trace_argument_target(const std::vector<trace_sig_param_t> &params, y
     return -1;
 }
 
+/* What an argument spreads over the parameters: `*xs` / `...xs` a sequence,
+ * `**kw` a mapping. Elsewhere than in `file`'s language a leading `*` can be a
+ * pointer dereference. */
+enum trace_spread_t { TRACE_SPREAD_NONE, TRACE_SPREAD_SEQUENCE, TRACE_SPREAD_MAPPING };
+
+static trace_spread_t trace_argument_spread(const char *file, yyjson_val *arg) {
+    const char *expr = yyjson_get_str(yyjson_obj_get(arg, "e"));
+    if (!expr || yyjson_obj_get(arg, "k")) {
+        return TRACE_SPREAD_NONE;
+    }
+    if (strncmp(expr, "...", 3) == 0) {
+        return TRACE_SPREAD_SEQUENCE;
+    }
+    const char *ext = file && expr[0] == '*' ? strrchr(file, '.') : nullptr;
+    for (const char *star : {".py", ".pyi", ".rb", ".kt", ".kts"}) {
+        if (ext && strcmp(ext, star) == 0) {
+            return expr[1] == '*' ? TRACE_SPREAD_MAPPING : TRACE_SPREAD_SEQUENCE;
+        }
+    }
+    return TRACE_SPREAD_NONE;
+}
+
+/* The parameters a spread argument may fill: from its position on, or by any
+ * name, except those another argument of the call (`args`) fills. */
+static std::vector<int> trace_spread_targets(const std::vector<trace_sig_param_t> &params,
+                                             yyjson_val *args, yyjson_val *spread,
+                                             trace_spread_t kind, const char *file) {
+    std::vector<bool> filled(params.size(), false);
+    size_t idx = 0;
+    size_t max = 0;
+    yyjson_val *arg = nullptr;
+    yyjson_arr_foreach(args, idx, max, arg) {
+        int at = trace_argument_spread(file, arg) == TRACE_SPREAD_NONE
+                     ? trace_argument_target(params, arg)
+                     : -1;
+        if (at >= 0 && !params[(size_t)at].variadic && params[(size_t)at].text[0] != '*') {
+            filled[(size_t)at] = true;
+        }
+    }
+    int64_t from = yyjson_get_sint(yyjson_obj_get(spread, "i"));
+    std::vector<int> targets;
+    for (size_t i = 0; i < params.size(); i++) {
+        bool reaches = kind == TRACE_SPREAD_MAPPING
+                           ? !params[i].variadic
+                           : !params[i].keyword_only && ((int64_t)i >= from || params[i].variadic);
+        if (reaches && !filled[i]) {
+            targets.push_back((int)i);
+        }
+    }
+    return targets;
+}
+
 /* Reduce `tr` to the calls that pass parameter `name` of the traced function
  * (`roots`) on, and describe the reduction under parameter_note. */
 static void trace_filter_parameter(cbm_traverse_result_t *tr, const cbm_node_t *roots,
@@ -6931,21 +6983,25 @@ static void trace_filter_parameter(cbm_traverse_result_t *tr, const cbm_node_t *
         int64_t node;
         int param;
         int hop;
+        bool maybe; /* reached through a spread argument */
     };
     std::unordered_map<int64_t, std::vector<trace_sig_param_t>> params;
+    std::unordered_map<int64_t, const char *> files;
     std::vector<pair_t> pairs; /* visited in hop order; also the work list */
     std::string signature;
     for (int r = 0; r < root_count; r++) {
         params[roots[r].id] = trace_signature_params(&roots[r]);
+        files[roots[r].id] = roots[r].file_path;
         int at = trace_param_index(params[roots[r].id], name);
         if (at >= 0) {
-            pairs.push_back({roots[r].id, at, 0});
+            pairs.push_back({roots[r].id, at, 0, false});
         }
         for (const trace_sig_param_t &p : params[roots[r].id]) {
             signature += (signature.empty() ? "" : ", ") + p.text;
         }
     }
     for (int i = 0; i < tr->visited_count; i++) {
+        files.emplace(tr->visited[i].node.id, tr->visited[i].node.file_path);
         auto [entry, added] = params.try_emplace(tr->visited[i].node.id);
         if (added) {
             entry->second = trace_signature_params(&tr->visited[i].node);
@@ -6953,6 +7009,7 @@ static void trace_filter_parameter(cbm_traverse_result_t *tr, const cbm_node_t *
     }
     bool declared = !pairs.empty();
     std::vector<bool> keep((size_t)tr->edge_count, false);
+    std::vector<bool> certain((size_t)tr->edge_count, false);
     std::vector<bool> unchecked((size_t)tr->edge_count, false);
     std::unordered_map<int64_t, int> hops; /* functions reached, with their hop */
     for (size_t w = 0; w < pairs.size(); w++) {
@@ -6974,19 +7031,33 @@ static void trace_filter_parameter(cbm_traverse_result_t *tr, const cbm_node_t *
                 std::string expr = trace_plain_argument(yyjson_get_str(yyjson_obj_get(arg, "e")));
                 const auto &callee = params[edge->target_id];
                 const auto &caller = params[edge->source_id];
-                int receives = trace_argument_target(callee, arg);
+                const char *file = files[edge->source_id];
+                trace_spread_t spread = trace_argument_spread(file, arg);
+                std::vector<int> receives =
+                    spread != TRACE_SPREAD_NONE
+                        ? trace_spread_targets(callee, args, arg, spread, file)
+                        : std::vector<int>{trace_argument_target(callee, arg)};
                 int passes = trace_param_index(caller, expr);
-                if ((inbound ? receives : passes) != at.param) {
+                bool passed = inbound ? std::find(receives.begin(), receives.end(), at.param) !=
+                                            receives.end()
+                                      : passes == at.param;
+                if (!passed) {
                     continue;
                 }
                 matched = true;
-                int next = inbound ? passes : receives;
-                bool seen = next < 0;
-                for (size_t k = 0; k < pairs.size() && !seen; k++) {
-                    seen = pairs[k].node == other && pairs[k].param == next;
+                bool maybe = at.maybe || spread != TRACE_SPREAD_NONE;
+                /* `f(*args)` does pass `args` on; to which parameter is open. */
+                if (!maybe || (!inbound && !at.maybe)) {
+                    certain[(size_t)e] = true;
                 }
-                if (!seen) {
-                    pairs.push_back({other, next, at.hop + 1});
+                for (int next : inbound ? std::vector<int>{passes} : receives) {
+                    bool seen = next < 0;
+                    for (size_t k = 0; k < pairs.size() && !seen; k++) {
+                        seen = pairs[k].node == other && pairs[k].param == next;
+                    }
+                    if (!seen) {
+                        pairs.push_back({other, next, at.hop + 1, maybe});
+                    }
                 }
             }
             if (matched) {
@@ -6994,8 +7065,7 @@ static void trace_filter_parameter(cbm_traverse_result_t *tr, const cbm_node_t *
                 hops.emplace(other, at.hop + 1);
             }
             /* An edge records one call site and at most CBM_MAX_CALL_ARGS of its
-             * arguments; a dispatch edge has no call site at all. (A call with
-             * only *args or **kwargs is recorded like one without arguments.) */
+             * arguments; a dispatch edge has no call site at all. */
             unchecked[(size_t)e] = yyjson_arr_size(args) >= CBM_MAX_CALL_ARGS ||
                                    edge_props_line(props) == 0 ||
                                    strstr(props, "\"call_lines\"") != nullptr;
@@ -7010,8 +7080,10 @@ static void trace_filter_parameter(cbm_traverse_result_t *tr, const cbm_node_t *
     kept.truncated = tr->truncated;
     std::swap(kept.root, tr->root);
     int skipped = 0;
+    int spread_only = 0;
     for (int e = 0; e < tr->edge_count && kept.edges; e++) {
         if (keep[(size_t)e]) {
+            spread_only += certain[(size_t)e] ? 0 : 1;
             std::swap(kept.edges[kept.edge_count++], tr->edges[e]);
         } else {
             skipped += unchecked[(size_t)e] ? 1 : 0;
@@ -7041,6 +7113,11 @@ static void trace_filter_parameter(cbm_traverse_result_t *tr, const cbm_node_t *
         note = inbound ? "Only calls that pass an argument for '" + name + "' are listed"
                        : "Only calls that pass '" + name + "' on unchanged are listed";
         note += ", followed while that argument is itself a parameter.";
+        if (spread_only > 0) {
+            note += " " + std::to_string(spread_only) +
+                    " of them may pass it: they spread a sequence or a mapping (*args, "
+                    "**kwargs) over the parameters.";
+        }
         if (skipped > 0) {
             note += " " + std::to_string(skipped) +
                     " more could not be ruled out: the index keeps the arguments of one call "

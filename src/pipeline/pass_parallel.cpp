@@ -1977,6 +1977,9 @@ static const char *find_route_path_in_args(const CBMCall *call, const char **out
         if (!ca->expr || ca->expr[0] == '/' || ca->expr[0] == '"' || ca->expr[0] == '\'') {
             continue;
         }
+        if (ca->expr[0] == '*' || strncmp(ca->expr, "...", 3) == 0) {
+            continue; /* a spread argument names no function */
+        }
         if (ca->keyword && (strcmp(ca->keyword, "prefix") == 0 ||
                             strcmp(ca->keyword, "name") == 0 || strcmp(ca->keyword, "tags") == 0)) {
             continue;

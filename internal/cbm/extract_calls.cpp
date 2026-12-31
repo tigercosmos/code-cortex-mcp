@@ -1535,7 +1535,11 @@ static void extract_call_args(CBMExtractCtx *ctx, TSNode args, CBMCall *call) {
             call->arg_count++;
         } else if (strcmp(ak, "list_splat") == 0 || strcmp(ak, "dictionary_splat") == 0 ||
                    strcmp(ak, "spread_element") == 0) {
-            positional_idx++;
+            /* As written, with its stars or dots: it fills an unknown number of
+             * parameters, which trace_path's parameter_name has to know. */
+            ca->expr = cbm_node_text(ctx->arena, arg_node, ctx->source);
+            ca->index = positional_idx++;
+            call->arg_count++;
         } else {
             ca->expr = cbm_node_text(ctx->arena, arg_node, ctx->source);
             ca->index = positional_idx++;

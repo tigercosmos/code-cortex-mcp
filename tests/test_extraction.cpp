@@ -554,17 +554,22 @@ TEST(call_arguments_preserve_keywords_after_spreads) {
     for (int i = 0; i < r->calls.count; i++) {
         const CBMCall &call = r->calls.items[i];
         if (strcmp(call.callee_name, "send") == 0) {
-            ASSERT_EQ(call.arg_count, 2);
-            ASSERT_STR_EQ(call.args[0].keyword, "url");
-            ASSERT_STR_EQ(call.args[0].value, "/route");
-            ASSERT_EQ(call.args[0].index, 1);
-            ASSERT_STR_EQ(call.args[1].keyword, "timeout");
-            ASSERT_STR_EQ(call.args[1].expr, "3");
-            ASSERT_EQ(call.args[1].index, 2);
+            ASSERT_EQ(call.arg_count, 4);
+            ASSERT_STR_EQ(call.args[0].expr, "*items");
+            ASSERT_NULL(call.args[0].keyword);
+            ASSERT_STR_EQ(call.args[1].keyword, "url");
+            ASSERT_STR_EQ(call.args[1].value, "/route");
+            ASSERT_EQ(call.args[1].index, 1);
+            ASSERT_STR_EQ(call.args[2].keyword, "timeout");
+            ASSERT_STR_EQ(call.args[2].expr, "3");
+            ASSERT_EQ(call.args[2].index, 2);
+            ASSERT_STR_EQ(call.args[3].expr, "**options");
+            ASSERT_EQ(call.args[3].index, 3);
             found++;
         } else if (strcmp(call.callee_name, "spread") == 0) {
-            ASSERT_EQ(call.arg_count, 0);
-            ASSERT_NULL(call.args);
+            ASSERT_EQ(call.arg_count, 2);
+            ASSERT_STR_EQ(call.args[0].expr, "*items");
+            ASSERT_STR_EQ(call.args[1].expr, "**options");
             found++;
         }
     }
