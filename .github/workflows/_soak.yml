@@ -47,11 +47,6 @@ jobs:
             goarch: arm64
             cc: cc
             cxx: c++
-          - os: macos-15-intel
-            goos: darwin
-            goarch: amd64
-            cc: cc
-            cxx: c++
     runs-on: ${{ matrix.os }}
     # Comes from the caller alongside the duration, and the two are checked
     # against each other below. A constant here can only truncate the thing the
@@ -153,11 +148,6 @@ jobs:
           - os: macos-15
             goos: darwin
             goarch: arm64
-            cc: cc
-            cxx: c++
-          - os: macos-15-intel
-            goos: darwin
-            goarch: amd64
             cc: cc
             cxx: c++
     runs-on: ${{ matrix.os }}

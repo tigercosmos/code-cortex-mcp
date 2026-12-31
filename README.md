@@ -505,7 +505,8 @@ cross-service linking, and team artifact export.
 
 code-cortex-mcp also audits vendored checksums and ships an SBOM that matches each release.
 Its release CI runs the build, the tests, and an end-to-end smoke test on linux-amd64,
-linux-arm64, macOS-arm64, macOS-amd64, and Windows.
+linux-arm64, macOS-arm64, and Windows. Intel Macs are not supported: `v0.24.0` is the last
+release with a build for them.
 
 ## Credits & License
 

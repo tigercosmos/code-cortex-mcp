@@ -71,6 +71,8 @@ detect_platform() {
             # Check the actual hardware to pick the right binary.
             if [ "$os" = "darwin" ] && sysctl -n hw.optional.arm64 2>/dev/null | grep -q '1'; then
                 arch="arm64"
+            elif [ "$os" = "darwin" ]; then
+                die "Intel Macs are not supported; v0.24.0 is the last release with a build for them."
             else
                 arch="amd64"
             fi

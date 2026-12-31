@@ -66,6 +66,9 @@ detect_arch() {
             # Rosetta detection: shell reports x86_64 but hardware is Apple Silicon
             if [ "$(uname -s)" = "Darwin" ] && sysctl -n machdep.cpu.brand_string 2>/dev/null | grep -qi apple; then
                 echo "arm64"
+            elif [ "$(uname -s)" = "Darwin" ]; then
+                echo "error: Intel Macs are not supported; v0.24.0 is the last release with a build for them" >&2
+                exit 1
             else
                 echo "amd64"
             fi

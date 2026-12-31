@@ -33,11 +33,6 @@ jobs:
             goarch: arm64
             cc: cc
             cxx: c++
-          - os: macos-15-intel
-            goos: darwin
-            goarch: amd64
-            cc: cc
-            cxx: c++
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
