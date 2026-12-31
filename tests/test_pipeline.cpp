@@ -18416,6 +18416,42 @@ static const std::vector<RustEdge> g_rust_site_edges = {
 };
 RUST_EDGE_TEST(rust_calls_resolve_per_call_site, g_rust_site_files, g_rust_site_edges)
 
+/* Upstream 2ac7dcc25: a call path that starts in std, or in a dependency the
+ * root Cargo.toml declares, has no target in the project, written out or through
+ * a `use`. A project module may still be called `core`, and a dependency that is
+ * a crate of the tree is the project's own code. */
+static const std::vector<ParityFile> g_rust_external_files = {
+    {"Cargo.toml", "[workspace]\nmembers = [\"kin-dep\"]\n\n[package]\nname = \"ext\"\n"
+                   "version = \"0.1.0\"\n\n[dependencies]\nkin-dep = { version = \"1\" }\n"
+                   "outer-dep = \"1\"\n"},
+    {"kin-dep/Cargo.toml", "[package]\nname = \"kin-dep\"\nversion = \"0.1.0\"\n"},
+    {"kin-dep/src/lib.rs", "pub mod deep;\n\npub use deep::kindred;\n"},
+    {"kin-dep/src/deep.rs", "pub fn kindred() {}\n"},
+    {"src/lib.rs", "mod app;\nmod core;\nmod helper;\n\npub fn boot() {\n    core::start();\n}\n"},
+    {"src/core/mod.rs", "mod engine;\n\npub use engine::start;\n"},
+    {"src/core/engine.rs", "pub fn start() {}\n"},
+    {"src/helper.rs", "use std::path::Path;\n\npub fn absolute(path: &Path) -> u32 {\n    1\n}\n\n"
+                      "pub fn read_link() {}\n\npub fn encode() {}\n\n"
+                      "pub fn real(path: &Path) -> u32 {\n    absolute(path)\n}\n"},
+    {"src/app.rs", "use std::fs;\nuse std::path::Path;\n\n"
+                   "pub fn written(path: &Path) {\n    let _ = std::path::absolute(path);\n}\n\n"
+                   "pub fn leading(path: &Path) {\n    let _ = ::std::path::absolute(path);\n}\n\n"
+                   "pub fn imported(path: &Path) {\n    let _ = fs::read_link(path);\n}\n\n"
+                   "pub fn declared() {\n    outer_dep::encode();\n}\n\n"
+                   "pub fn sibling() {\n    kin_dep::kindred();\n}\n"},
+};
+static const std::vector<RustEdge> g_rust_external_edges = {
+    {true, "CALLS", "src.helper.real", "src.helper.absolute"},
+    {false, "CALLS", "src.app.written", "src.helper.absolute"},
+    {false, "CALLS", "src.app.leading", "src.helper.absolute"},
+    {false, "CALLS", "src.app.imported", "src.helper.read_link"},
+    {false, "CALLS", "src.app.declared", "src.helper.encode"},
+    {true, "CALLS", "src.app.sibling", "kin-dep.src.deep.kindred"},
+    {true, "CALLS", "src.lib.boot", "src.core.engine.start"},
+};
+RUST_EDGE_TEST(rust_external_call_binds_no_project_function, g_rust_external_files,
+               g_rust_external_edges)
+
 static std::atomic<int> g_defs_full_route{0};
 static void file_defs_route_sink(const char *line) {
     if (line && strstr(line, "path=file_defs_reindex")) {
@@ -23702,6 +23738,8 @@ SUITE(pipeline) {
     RUN_TEST(rust_call_takes_the_import_target_parallel);
     RUN_TEST(rust_calls_resolve_per_call_site_sequential);
     RUN_TEST(rust_calls_resolve_per_call_site_parallel);
+    RUN_TEST(rust_external_call_binds_no_project_function_sequential);
+    RUN_TEST(rust_external_call_binds_no_project_function_parallel);
     RUN_TEST(incremental_update_without_stored_definitions_rebuilds);
 #ifdef _WIN32
     RUN_TEST(pipeline_lease_windows_ambiguous_missing_and_replaced_names);

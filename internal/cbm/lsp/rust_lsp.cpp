@@ -3648,7 +3648,12 @@ static void rust_resolve_call_expression(RustLSPContext *ctx, TSNode node) {
          * QN starts with the current crate prefix. This gives `mod
          * foo; use foo::bar; bar()` a chance to resolve when the
          * intermediate module wasn't tracked through an explicit
-         * use-map entry. */
+         * use-map entry.
+         *
+         * Not for a path rooted in a crate the project does not define: a
+         * local `fn absolute` is not what `std::path::absolute(p)` calls. */
+        const bool external_root =
+            cbm_cargo_qn_root_is_external((const CBMCargoManifest *)ctx->cargo_manifest, qn);
         const char *tail = strrchr(path, ':');
         if (tail && tail > path && tail[-1] == ':') {
             tail += 1;
@@ -3658,7 +3663,7 @@ static void rust_resolve_call_expression(RustLSPContext *ctx, TSNode node) {
         /* `Type::f` is an associated function: the free-function fallback below
          * never binds it (see rust_path_qualifier_is_type, upstream ec4f0eaa). */
         const bool assoc_call = rust_path_qualifier_is_type(path, tail);
-        if (!assoc_call && tail && *tail && ctx->module_qn) {
+        if (!assoc_call && !external_root && tail && *tail && ctx->module_qn) {
             /* Crate prefix is the first dotted segment of module_qn after
              * the project name, but for simplicity we just match on
              * "starts with first dot-segment". */
@@ -3690,7 +3695,8 @@ static void rust_resolve_call_expression(RustLSPContext *ctx, TSNode node) {
         }
 
         /* Last-ditch: emit with the resolved path. */
-        rust_emit_unresolved_call(ctx, qn, "function_not_in_registry");
+        rust_emit_unresolved_call(
+            ctx, qn, external_root ? CBM_RUST_REASON_EXTERNAL : "function_not_in_registry");
         return;
     }
 }

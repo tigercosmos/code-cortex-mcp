@@ -1768,6 +1768,7 @@ typedef struct {
     cbm_mutex_t rust_shared_mu;
     CBMArena rust_shared_arena;
     bool rust_shared_arena_live;
+    const struct CBMCargoManifest *rust_manifest; /* the root Cargo.toml, or NULL */
 
     /* Counters for parallel.resolve.lsp_cross_done summary. */
     std::atomic<int> lsp_cross_processed;
@@ -2945,7 +2946,8 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
             for (int i = 0; i < result->resolved_calls.count; i++) {
                 CBMResolvedCall *rc_e = &result->resolved_calls.items[i];
                 if (!rc_e->caller_qn || !rc_e->callee_qn ||
-                    rc_e->confidence < CBM_LSP_CONFIDENCE_FLOOR) {
+                    (rc_e->confidence < CBM_LSP_CONFIDENCE_FLOOR &&
+                     !cbm_pipeline_rust_external_row(rc_e))) {
                     continue;
                 }
                 /* cbm_lsp_bare_segment, NOT strrchr('.'): the matcher splits on
@@ -3068,17 +3070,18 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
          * node. The textual registry would bind it to a same-named project
          * method instead, so it must not run for such a row. Mirrors
          * pass_calls.cpp; the service fallbacks below still see the call. */
-        bool rust_external =
-            lsp && (cbm_pipeline_rust_external_target(lang, lsp->strategy, lsp->callee_qn,
-                                                      rc->project_name) ||
-                    cbm_pipeline_cpp_std_target(lang, lsp->strategy, lsp->callee_qn));
+        bool rust_external = !lsp_target && cbm_pipeline_rust_external_call(
+                                                lang, lsp, call, rc->main_gbuf, rc->project_name,
+                                                rel, imp_keys, imp_count);
+        bool external = rust_external ||
+                        (lsp && cbm_pipeline_cpp_std_target(lang, lsp->strategy, lsp->callee_qn));
         /* #1186: a PHP call on a vendor type, and a Python request on an HTTP
          * library's client, takes the LSP result or no target. Mirrors
          * pass_calls.cpp. */
         bool external_receiver = !lsp_target && cbm_pipeline_lsp_external_receiver(lsp);
         bool vendor_call = (lang == CBM_LANG_PHP && cbm_pipeline_php_vendor_call(result, call)) ||
                            external_receiver;
-        if ((!res.qualified_name || !res.qualified_name[0]) && !rust_external && !vendor_call) {
+        if ((!res.qualified_name || !res.qualified_name[0]) && !external && !vendor_call) {
             /* Python LEGB fallback first (#1548; MUST match pass_calls.cpp). */
             char tscope[CBM_SZ_1K];
             res = cbm_registry_resolve_call_site(
@@ -3098,7 +3101,7 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
          * diverged), and the Go selector guard could not see them as the weak
          * pick they are. A typed field call resolves through the Go LSP. Nor for
          * a receiver proven to be outside the project. */
-        if (lang != CBM_LANG_GO && !external_receiver) {
+        if (lang != CBM_LANG_GO && !external_receiver && !rust_external) {
             try_field_type_hint(rc, &res, call->callee_name, source_node->id);
         }
         atomic_fetch_add_explicit(&rc->time_ns_rc_hint, extract_now_ns() - _rc_t0,
@@ -4121,11 +4124,13 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
                     build_import_map(rc->main_gbuf, rc->project_name, rel, lang, result, true,
                                      &lsp_keys, &lsp_vals, &lsp_count);
                 }
+                cbm_pxc_set_rust_manifest(rc->rust_manifest);
                 cbm_pxc_dispatch_file(
                     lang, result, lsp_source, lsp_source_len, rel, def_module, rc->cross_registries,
                     rc->module_def_index, rc->all_defs, rc->def_count,
                     own_lsp_map ? lsp_keys : imp_keys, own_lsp_map ? lsp_vals : imp_vals,
                     own_lsp_map ? lsp_count : imp_count, pp_rust_shared_registry_get, rc);
+                cbm_pxc_set_rust_manifest(NULL);
                 if (own_lsp_map) {
                     free_import_map(lsp_keys, lsp_vals, lsp_count);
                 }
@@ -4290,6 +4295,13 @@ int cbm_parallel_resolve(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, 
     atomic_init(&rc.rust_shared_reg, (CBMTypeRegistry *)nullptr);
     cbm_mutex_init(&rc.rust_shared_mu);
     rc.rust_shared_arena_live = false;
+    /* The workers see the manifest the sequential driver sees. */
+    CBMArena cargo_arena;
+    cbm_arena_init(&cargo_arena);
+    const bool have_rust = std::any_of(files, files + file_count, [](const cbm_file_info_t &f) {
+        return f.language == CBM_LANG_RUST;
+    });
+    rc.rust_manifest = have_rust ? cbm_pxc_rust_manifest(ctx, &cargo_arena) : NULL;
     cbm_scale_begin(&rc.scale, "parallel_resolve", (long)file_count);
 
     /* Sub-phase: Dispatch resolve workers (per-file call/usage resolution, PARALLEL) */
@@ -4315,6 +4327,7 @@ int cbm_parallel_resolve(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, 
         rc.rust_shared_arena_live = false;
     }
     cbm_mutex_destroy(&rc.rust_shared_mu);
+    cbm_arena_destroy(&cargo_arena);
 
     /* Sub-phase: Merge all local edge bufs into main gbuf (SEQUENTIAL) */
     CBM_PROF_START(t_resolve_merge);

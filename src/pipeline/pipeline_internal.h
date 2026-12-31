@@ -335,6 +335,9 @@ const cbm_gbuf_node_t *cbm_pipeline_rust_reexport(const cbm_pipeline_ctx_t *ctx,
 int cbm_pipeline_link_rust_reexports(const cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
                                      int file_count, CBMFileResult *const *results);
 
+/* Whether a Cargo.toml of the tree declares a library crate of this name. */
+bool cbm_pipeline_rust_crate_in_tree(const char *name);
+
 /* Resolve a Method's parent type when its rel_path-derived parent QN does not
  * match a node (out-of-line / cross-file definitions: Go methods declared in a
  * different file from the receiver type, C++ methods split across .h/.cpp).

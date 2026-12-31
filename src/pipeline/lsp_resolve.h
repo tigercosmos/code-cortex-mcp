@@ -24,6 +24,7 @@
 #include "cbm.h"
 #include "graph_buffer/graph_buffer.h"
 #include "foundation/constants.h"
+#include "lsp/rust_cargo.h"   /* CBM_RUST_REASON_EXTERNAL */
 #include "service_patterns.h" /* cbm_service_pattern_match for cbm_pipeline_service_name */
 
 #include <stdio.h>
@@ -439,6 +440,60 @@ static inline bool cbm_pipeline_rust_external_target(CBMLanguage lang, const cha
     }
     size_t proj_len = strlen(project_name);
     return !(strncmp(callee_qn, project_name, proj_len) == 0 && callee_qn[proj_len] == '.');
+}
+
+/* Rust: true when the RAW call path starts in a standard-library crate
+ * (`std::path::absolute(p)`). One leading `::` is allowed, it always means an
+ * external crate. `crate::`, `self::`, `super::` and project roots are not
+ * external (upstream 2ac7dcc2). */
+static inline bool cbm_pipeline_rust_external_call_path(CBMLanguage lang, const char *callee_name) {
+    if (lang != CBM_LANG_RUST || !callee_name) {
+        return false;
+    }
+    if (strncmp(callee_name, "::", 2) == 0) {
+        callee_name += 2;
+    }
+    const char *sep = strstr(callee_name, "::");
+    if (!sep || sep == callee_name) {
+        return false;
+    }
+    const size_t len = (size_t)(sep - callee_name);
+    static const char *const std_roots[] = {"std", "core", "alloc", "proc_macro"};
+    return std::any_of(std::begin(std_roots), std::end(std_roots), [&](const char *root) {
+        return strlen(root) == len && strncmp(callee_name, root, len) == 0;
+    });
+}
+
+/* pass_pkgmap.cpp: the first segment of the call path is a name the file
+ * imports from the project, or a child module of the file. */
+bool cbm_pipeline_rust_local_head(const cbm_gbuf_t *gbuf, const char *project_name,
+                                  const char *source_rel, const char *callee_name,
+                                  const char *const *imp_keys, int imp_count);
+
+/* An unresolved row the join still has to see: the Rust LSP read the call's
+ * path down to a crate outside the project. Without it the row is dropped at
+ * the confidence floor and a same-named project function takes the call. */
+static inline bool cbm_pipeline_rust_external_row(const CBMResolvedCall *row) {
+    return row && row->reason && strcmp(row->reason, CBM_RUST_REASON_EXTERNAL) == 0;
+}
+
+/* Rust: the call's target is outside the project, by the LSP's row or by the
+ * written path. A project module named `core` keeps its calls. */
+static inline bool cbm_pipeline_rust_external_call(CBMLanguage lang, const CBMResolvedCall *lsp,
+                                                   const CBMCall *call, const cbm_gbuf_t *gbuf,
+                                                   const char *project_name, const char *source_rel,
+                                                   const char *const *imp_keys, int imp_count) {
+    if (lang != CBM_LANG_RUST) {
+        return false;
+    }
+    if (lsp &&
+        cbm_pipeline_rust_external_target(lang, lsp->strategy, lsp->callee_qn, project_name)) {
+        return true;
+    }
+    return (cbm_pipeline_rust_external_row(lsp) ||
+            cbm_pipeline_rust_external_call_path(lang, call->callee_name)) &&
+           !cbm_pipeline_rust_local_head(gbuf, project_name, source_rel, call->callee_name,
+                                         imp_keys, imp_count);
 }
 
 /* The C/C++ twin of the above: the C/C++ LSP typed the receiver as a standard

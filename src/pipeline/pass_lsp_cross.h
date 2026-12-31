@@ -201,6 +201,13 @@ static inline CBMTypeRegistry *cbm_pxc_registry_for_lang(const CBMCrossLspRegist
  * exactly what the per-file fallback (cbm_pxc_run_one) would on the same thread. */
 struct CBMCargoManifest;
 const struct CBMCargoManifest *cbm_pxc_get_rust_manifest(void);
+void cbm_pxc_set_rust_manifest(const struct CBMCargoManifest *m);
+
+/* The project's root Cargo.toml, parsed into `arena`; NULL without a readable
+ * one. Dependency names are the crate names a path is written with
+ * (`serde_json`), and a crate of the tree itself is left out of them. */
+const struct CBMCargoManifest *cbm_pxc_rust_manifest(const cbm_pipeline_ctx_t *ctx,
+                                                     CBMArena *arena);
 
 /* Run the cross-file LSP resolver for non-TS languages. Appends
  * resolved CALLS into r->resolved_calls (lives in r->arena). Caller

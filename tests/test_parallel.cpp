@@ -905,9 +905,34 @@ TEST(parallel_rust_external_target_contract) {
     PASS();
 }
 
+TEST(parallel_rust_external_call_path_contract) {
+    ASSERT_TRUE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "std::path::absolute"));
+    ASSERT_TRUE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "core::fmt::write"));
+    ASSERT_TRUE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "alloc::string::String::from"));
+    ASSERT_TRUE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "proc_macro::x::y"));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "crate::helper::absolute"));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "self::absolute"));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "super::absolute"));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "myproj::helper::absolute"));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "stdx::absolute"));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "absolute"));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "::absolute"));
+    /* One leading `::` means "external crate" (Rust 2018+); more is garbage. */
+    ASSERT_TRUE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "::std::path::absolute"));
+    ASSERT_TRUE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "::core::fmt::write"));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "::"));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "::::std::x"));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "::crate::helper::absolute"));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, ""));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_GO, "std::path::absolute"));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, NULL));
+    PASS();
+}
+
 SUITE(parallel) {
     RUN_TEST(parallel_wide_definition_keeps_fp_sp_bt_f14);
     RUN_TEST(parallel_rust_external_target_contract);
+    RUN_TEST(parallel_rust_external_call_path_contract);
     RUN_TEST(grpc_service_name_preserves_service_suffix_issue294);
     RUN_TEST(grpc_no_phantom_route_from_plain_var_issue294);
     /* Graph buffer merge/shared-ID tests */

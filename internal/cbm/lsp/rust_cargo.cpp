@@ -75,8 +75,10 @@ static int parse_string(CBMArena* a, const char* s, int len, int from,
 }
 
 /* Skip a value (used for keys we don't care about). Handles strings,
- * arrays, inline tables, bare values. */
-static int skip_value(const char* s, int len, int from) {
+ * arrays, inline tables, bare values. Within an inline table a bare value ends
+ * at `,` or `}`: `{ workspace = true }` must not swallow its closing brace, and
+ * with it the rest of the file. */
+static int skip_value(const char* s, int len, int from, bool in_table = false) {
     from = skip_ws_and_comment(s, len, from);
     if (from >= len) return from;
     char c = s[from];
@@ -104,6 +106,10 @@ static int skip_value(const char* s, int len, int from) {
                 if (from < len) from++;
                 continue;
             }
+            if (d == '#') { /* the apostrophe of a comment opens no string */
+                while (from < len && s[from] != '\n') from++;
+                continue;
+            }
             if (d == open) depth++;
             else if (d == close) depth--;
             from++;
@@ -111,7 +117,10 @@ static int skip_value(const char* s, int len, int from) {
         return from;
     }
     /* Bare value: skip to end of line. */
-    while (from < len && s[from] != '\n' && s[from] != '#') from++;
+    while (from < len && s[from] != '\n' && s[from] != '#' &&
+           !(in_table && (s[from] == ',' || s[from] == '}'))) {
+        from++;
+    }
     return from;
 }
 
@@ -171,7 +180,7 @@ static int parse_dep_entry(CBMArena* a, const char* s, int len, int from,
             if (sub_key && strcmp(sub_key, "path") == 0) {
                 from = parse_string(a, s, len, from, &path_val);
             } else {
-                from = skip_value(s, len, from);
+                from = skip_value(s, len, from, /*in_table=*/true);
             }
         }
     } else {
@@ -300,6 +309,30 @@ bool cbm_cargo_is_known_dep(const CBMCargoManifest* m, const char* head) {
     for (int i = 0; i < m->member_count; i++) {
         if (m->members[i].member_name &&
             strcmp(m->members[i].member_name, head) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool cbm_cargo_qn_root_is_external(const CBMCargoManifest* m, const char* qn) {
+    if (!qn || !*qn) return false;
+    /* `::std::path::x` canonicalises to `.std.path.x`: the leading separator
+     * means "external crate", so skip exactly one (`..x` stays rejected). */
+    if (qn[0] == '.') qn++;
+    const char* dot = strchr(qn, '.');
+    if (!dot || dot == qn) return false;
+    const size_t len = (size_t)(dot - qn);
+    /* Standard-library roots are external even when no manifest is known. */
+    static const char* const std_roots[] = {"std", "core", "alloc", "proc_macro"};
+    for (const char* root : std_roots) {
+        if (strlen(root) == len && memcmp(qn, root, len) == 0) {
+            return true;
+        }
+    }
+    for (int i = 0; m && i < m->dep_count; i++) {
+        const CBMCargoDep& dep = m->deps[i];
+        if (dep.name && !dep.path && strlen(dep.name) == len && memcmp(dep.name, qn, len) == 0) {
             return true;
         }
     }

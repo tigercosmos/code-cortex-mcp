@@ -3360,6 +3360,47 @@ static const cbm_gbuf_node_t *rust_member_lib(const cbm_pipeline_ctx_t *ctx, con
     return lib && lib->file_path && ends_with(lib->file_path, ".rs") ? lib : NULL;
 }
 
+bool cbm_pipeline_rust_crate_in_tree(const char *name) {
+    CBMHashTable *pkgmap = cbm_pipeline_get_pkgmap();
+    char key[PKGMAP_PATH_BUF];
+    int n = snprintf(key, sizeof(key), "%s%s", PKGMAP_RUST_CRATE_KEY, name);
+    return pkgmap && n > 0 && (size_t)n < sizeof(key) && cbm_ht_get(pkgmap, key);
+}
+
+/* `core::start()` in a file with `mod core;`, or with an import named core, is a
+ * project call. The child module stands beside a crate root and a mod.rs, else in
+ * the directory of the file's name; both places are looked at. */
+extern "C" bool cbm_pipeline_rust_local_head(const cbm_gbuf_t *gbuf, const char *project_name,
+                                             const char *source_rel, const char *callee_name,
+                                             const char *const *imp_keys, int imp_count) {
+    const char *sep = callee_name ? strstr(callee_name, "::") : NULL;
+    if (!sep || sep == callee_name || !source_rel || !ends_with(source_rel, ".rs")) {
+        return false;
+    }
+    const std::string head(callee_name, (size_t)(sep - callee_name));
+    for (int i = 0; i < imp_count; i++) {
+        if (imp_keys[i] && head == imp_keys[i]) {
+            return true;
+        }
+    }
+    const std::string rel = source_rel;
+    const size_t slash = rel.rfind('/');
+    const std::string dir = slash == std::string::npos ? "" : rel.substr(0, slash + SKIP_ONE);
+    const std::string own = rel.substr(0, rel.size() - RUST_RS_EXT_LEN) + "/";
+    for (const std::string &base : {dir, own}) {
+        for (const char *tail : {".rs", "/mod.rs"}) {
+            char *qn =
+                cbm_pipeline_fqn_compute(project_name, (base + head + tail).c_str(), "__file__");
+            const bool found = qn && cbm_gbuf_find_by_qn(gbuf, qn);
+            free(qn);
+            if (found) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 /* The module root (the directory of the library root) of that package. */
 static bool rust_member_root(const cbm_pipeline_ctx_t *ctx, const char *name, char *out,
                              size_t outsz) {

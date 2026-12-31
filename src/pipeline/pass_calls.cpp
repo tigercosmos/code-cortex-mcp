@@ -660,7 +660,9 @@ static CBMHashTable *seq_lsp_idx_build(const CBMFileResult *result) {
     }
     for (int i = 0; i < result->resolved_calls.count; i++) {
         const CBMResolvedCall *rc_e = &result->resolved_calls.items[i];
-        if (!rc_e->caller_qn || !rc_e->callee_qn || rc_e->confidence < CBM_LSP_CONFIDENCE_FLOOR) {
+        if (!rc_e->caller_qn || !rc_e->callee_qn ||
+            (rc_e->confidence < CBM_LSP_CONFIDENCE_FLOOR &&
+             !cbm_pipeline_rust_external_row(rc_e))) {
             continue;
         }
         const char *short_name = cbm_lsp_bare_segment(rc_e->callee_qn);
@@ -783,9 +785,10 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
      * The textual registry would bind it to a same-named project method
      * instead, so skip it and let the empty-resolution service fallbacks below
      * classify the call. MUST match pass_parallel.cpp. */
-    bool rust_external = lsp && (cbm_pipeline_rust_external_target(
-                                     lang, lsp->strategy, lsp->callee_qn, ctx->project_name) ||
-                                 cbm_pipeline_cpp_std_target(lang, lsp->strategy, lsp->callee_qn));
+    bool rust_external = cbm_pipeline_rust_external_call(
+        lang, lsp, call, ctx->gbuf, ctx->project_name, rel, imp_keys, imp_count);
+    bool external =
+        rust_external || (lsp && cbm_pipeline_cpp_std_target(lang, lsp->strategy, lsp->callee_qn));
     /* #1186: a PHP call on a vendor type (`new Request`, `Request::make`, or a
      * receiver the LSP typed as an imported vendor class) takes the LSP result
      * or no target: a same-named project symbol found by name alone is never
@@ -794,7 +797,7 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
     bool vendor_call = (lang == CBM_LANG_PHP && cbm_pipeline_php_vendor_call(result, call)) ||
                        cbm_pipeline_lsp_external_receiver(lsp);
     cbm_resolution_t res = {0};
-    if (!rust_external && !vendor_call) {
+    if (!external && !vendor_call) {
         /* Python LEGB fallback first (#1548; MUST match pass_parallel.cpp). */
         char tscope[CBM_SZ_1K];
         res = cbm_registry_resolve_call_site(

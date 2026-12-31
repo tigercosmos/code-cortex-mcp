@@ -26,6 +26,10 @@
 extern "C" {
 #endif
 
+/* Reason of an unresolved row whose path starts in a crate outside the project.
+ * The pipeline reads it: no project definition is the target of such a call. */
+#define CBM_RUST_REASON_EXTERNAL "external_crate_path"
+
 #define CBM_CARGO_MAX_DEPS 256
 #define CBM_CARGO_MAX_MEMBERS 64
 
@@ -59,6 +63,12 @@ void cbm_cargo_parse(CBMArena *arena, const char *src, int src_len, CBMCargoMani
  * dependency names? Used by the resolver to recognise external crate
  * paths. */
 bool cbm_cargo_is_known_dep(const CBMCargoManifest *m, const char *head);
+
+/* Is the first dotted segment of a canonical QN (`std.path.absolute`) a Rust
+ * standard-library root (std/core/alloc/proc_macro) or a declared dependency
+ * from outside the tree? A dependency with a `path` and a workspace member are
+ * the project's own code. `m` may be NULL: std roots are still recognised. */
+bool cbm_cargo_qn_root_is_external(const CBMCargoManifest *m, const char *qn);
 
 /* Find a workspace member by crate name. Returns NULL if absent. */
 const CBMCargoMember *cbm_cargo_find_member(const CBMCargoManifest *m, const char *name);
