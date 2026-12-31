@@ -5269,6 +5269,52 @@ static void rust_populate_cross_registry(CBMTypeRegistry *reg, CBMArena *arena, 
     cbm_registry_finalize(reg);
 }
 
+/* The last segment of a path or QN, whichever separator it is written with
+ * (`a::b::C`, `p.a.b.C`). */
+static const char *rust_last_name(const char *path) {
+    const char *last = path;
+    for (const char *p = path; p && *p; p++) {
+        if (*p == '.' || *p == ':') {
+            last = p + 1;
+        }
+    }
+    return last;
+}
+
+/* The pipeline's verified target of one import (the node its IMPORTS edge
+ * names), for the local name the file's `use` binds (upstream 66fb81550).
+ *
+ * rust_collect_uses has stored that `use` as written ("crate::build::make").
+ * A written path names no project definition until its head is resolved
+ * against the crate, and the verified target is that resolution, so it takes
+ * the written entry's place. It does so only when both end in the same name:
+ * the edge then names the imported item itself, or the module of a module
+ * import. An edge to an item's owner type ends in another name and is left
+ * out, and so is one to the lib.rs of `use foo;`; one to `build/mod.rs` is the
+ * module `build`. A local name the file's text does not bind is appended, as
+ * before. */
+static void rust_lsp_bind_import(RustLSPContext *ctx, const char *local_name,
+                                 const char *target_qn) {
+    int row = cbm_name_rows_first(&ctx->use_rows, ctx->arena, ctx->use_local_names, ctx->use_count,
+                                  local_name);
+    if (row < 0) {
+        rust_lsp_add_use(ctx, local_name, target_qn);
+        return;
+    }
+    const char *written = rust_last_name(ctx->use_module_paths[row]);
+    const char *last = rust_last_name(target_qn);
+    bool same = strcmp(written, last) == 0;
+    if (!same && strcmp(last, "mod") == 0) { /* build/mod.rs is the module `build` */
+        const size_t len = strlen(written);
+        const size_t dir_end = (size_t)(last - target_qn) - 1;
+        same = last != target_qn && dir_end > len && target_qn[dir_end - len - 1] == '.' &&
+               strncmp(target_qn + dir_end - len, written, len) == 0;
+    }
+    if (same) {
+        ctx->use_module_paths[row] = cbm_arena_strdup(ctx->arena, target_qn);
+    }
+}
+
 /* Resolve one Rust file against an ALREADY-built (per-file or shared) registry. */
 static void rust_resolve_against_registry(CBMArena *arena, const char *source, int source_len,
                                           const char *module_qn, const CBMTypeRegistry *reg,
@@ -5282,7 +5328,7 @@ static void rust_resolve_against_registry(CBMArena *arena, const char *source, i
     rust_collect_uses(&ctx, root);
     for (int i = 0; i < import_count; i++) {
         if (import_names[i] && import_qns[i]) {
-            rust_lsp_add_use(&ctx, import_names[i], import_qns[i]);
+            rust_lsp_bind_import(&ctx, import_names[i], import_qns[i]);
         }
     }
     rust_lsp_process_file(&ctx, root);
@@ -5398,19 +5444,9 @@ void cbm_run_rust_lsp_cross_with_manifest(CBMArena *arena, const char *source, i
     CBMTypeRegistry reg;
     rust_populate_cross_registry(&reg, arena, defs, def_count, module_qn);
 
-    RustLSPContext ctx;
-    rust_lsp_init(&ctx, arena, source, source_len, &reg, module_qn, out);
-    /* Workspace/dependency awareness for cross-CRATE path routing (#56).
-     * Mirrors the single-file path (cbm_run_rust_lsp_with_manifest). NULL
-     * when no Cargo.toml was parsed — in-crate resolution is unaffected. */
-    ctx.cargo_manifest = manifest;
-    rust_collect_uses(&ctx, root);
-    for (int i = 0; i < import_count; i++) {
-        if (import_names[i] && import_qns[i]) {
-            rust_lsp_add_use(&ctx, import_names[i], import_qns[i]);
-        }
-    }
-    rust_lsp_process_file(&ctx, root);
+    rust_resolve_against_registry(arena, source, source_len, module_qn, &reg, import_names,
+                                  import_qns, import_count, root, manifest, out,
+                                  /*result=*/NULL);
 
     if (owns_tree) {
         ts_tree_delete(tree);

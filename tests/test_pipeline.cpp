@@ -18361,6 +18361,35 @@ static const std::vector<RustEdge> g_rust_mod_reach_edges = {
 RUST_EDGE_TEST(rust_module_import_reaches_its_subtree, g_rust_mod_reach_files,
                g_rust_mod_reach_edges)
 
+/* Upstream 66fb81550: a call through an imported name takes the import's target.
+ * Every name has a namesake elsewhere, so no unique short name can answer. */
+static const std::vector<ParityFile> g_rust_bind_files = {
+    {"Cargo.toml", "[package]\nname = \"bind\"\nversion = \"0.1.0\"\n"},
+    {"src/lib.rs", "pub mod aaa;\npub mod build;\npub mod app;\npub mod tools;\n"},
+    {"src/aaa.rs", "pub struct Builder;\n\nimpl Builder {\n    pub fn new() -> Builder {\n"
+                   "        Builder\n    }\n    pub fn widget(&self) -> u32 {\n        1\n    }\n}\n\n"
+                   "pub fn make() -> Builder {\n    Builder\n}\n\npub fn sharpen() {}\n"},
+    {"src/build.rs", "pub struct Builder;\n\nimpl Builder {\n    pub fn new() -> Builder {\n"
+                     "        Builder\n    }\n    pub fn widget(&self) -> u32 {\n        2\n    }\n}\n\n"
+                     "pub fn make() -> Builder {\n    Builder\n}\n"},
+    {"src/tools/mod.rs", "pub fn sharpen() {}\n"},
+    {"src/app.rs", "use crate::build::make;\nuse crate::build::Builder as B;\nuse crate::tools;\n\n"
+                   "pub fn by_fn() -> u32 {\n    let m = make();\n    m.widget()\n}\n\n"
+                   "pub fn by_alias() -> u32 {\n    let b = B::new();\n    b.widget()\n}\n\n"
+                   "pub fn by_module() {\n    tools::sharpen();\n}\n"},
+};
+static const std::vector<RustEdge> g_rust_bind_edges = {
+    {true, "CALLS", "src.app.by_fn", "src.build.make"},
+    {true, "CALLS", "src.app.by_fn", "src.build.Builder.widget"},
+    {false, "CALLS", "src.app.by_fn", "src.aaa.Builder.widget"},
+    {true, "CALLS", "src.app.by_alias", "src.build.Builder.new"},
+    {true, "CALLS", "src.app.by_alias", "src.build.Builder.widget"},
+    {false, "CALLS", "src.app.by_alias", "src.aaa.Builder.widget"},
+    {true, "CALLS", "src.app.by_module", "src.tools.mod.sharpen"},
+    {false, "CALLS", "src.app.by_module", "src.aaa.sharpen"},
+};
+RUST_EDGE_TEST(rust_call_takes_the_import_target, g_rust_bind_files, g_rust_bind_edges)
+
 static std::atomic<int> g_defs_full_route{0};
 static void file_defs_route_sink(const char *line) {
     if (line && strstr(line, "path=file_defs_reindex")) {
@@ -23643,6 +23672,8 @@ SUITE(pipeline) {
     RUN_TEST(rust_use_follows_re_exports_parallel);
     RUN_TEST(rust_module_import_reaches_its_subtree_sequential);
     RUN_TEST(rust_module_import_reaches_its_subtree_parallel);
+    RUN_TEST(rust_call_takes_the_import_target_sequential);
+    RUN_TEST(rust_call_takes_the_import_target_parallel);
     RUN_TEST(incremental_update_without_stored_definitions_rebuilds);
 #ifdef _WIN32
     RUN_TEST(pipeline_lease_windows_ambiguous_missing_and_replaced_names);
