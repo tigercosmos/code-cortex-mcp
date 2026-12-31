@@ -220,7 +220,8 @@ void count_defs(DefTexts &texts, CBMLanguage language, const CBMFileResult *resu
         }
         append(text, d.param_types);
         append(text, d.base_classes);
-        texts.emplace(std::move(text), DefEntry{&d, 0}).first->second.balance += step;
+        auto entry = texts.try_emplace(std::move(text), DefEntry{&d, 0}).first;
+        entry->second.balance += step;
     }
 }
 
@@ -353,11 +354,10 @@ void compare_definitions(const cbm_file_info_t &file, const CBMFileResult *befor
     DefTexts texts;
     count_defs(texts, file.language, before, -1);
     count_defs(texts, file.language, after, 1);
-    const char *scope[2] = {before ? before->namespace_name : NULL,
-                            after ? after->namespace_name : NULL};
-    for (const char *&name : scope) {
-        name = name ? name : "";
-    }
+    auto scope_of = [](const CBMFileResult *result) {
+        return result && result->namespace_name ? result->namespace_name : "";
+    };
+    const char *scope[2] = {scope_of(before), scope_of(after)};
     bool renamed_scope = strcmp(scope[0], scope[1]) != 0;
     /* A type's bases, once on each side: what is left is gained or lost. */
     std::unordered_map<std::string, std::unordered_map<std::string, int>> bases;

@@ -37,10 +37,7 @@
 #include <sys/stat.h>
 #include <unordered_map>
 #include <vector>
-#include <vector>
-#include <unordered_map>
 #include <utility>
-#include <vector>
 
 /* Read an entire file into a malloc'd buffer. Returns NULL on failure. */
 static char *pkgmap_read_file(const char *path, int *out_len) {
@@ -446,20 +443,20 @@ static const char PKGMAP_RUST_CRATE_KEY[] = "\x01rust-crate:";
 /* The quoted value of `key` in the TOML section that starts at `section`, or
  * NULL. Heap string. */
 static char *toml_section_string(const char *section, const char *end, const char *key) {
-    const size_t key_len = strlen(key);
-    for (const char *p = section; p && p < end;) {
-        while (p < end && (*p == ' ' || *p == '\t')) {
-            p++;
-        }
-        if (p < end && *p == '[') {
+    const std::string_view name = key;
+    std::string_view rest(section, (size_t)(end - section));
+    while (!rest.empty()) {
+        const size_t cut = std::min(rest.find('\n'), rest.size());
+        std::string_view line = rest.substr(0, cut);
+        line.remove_prefix(std::min(line.find_first_not_of(" \t"), line.size()));
+        if (line.starts_with('[')) {
             return NULL;
         }
-        if ((size_t)(end - p) > key_len && memcmp(p, key, key_len) == 0 &&
-            (p[key_len] == ' ' || p[key_len] == '\t' || p[key_len] == '=')) {
-            return extract_quoted(p + key_len, end);
+        if (line.size() > name.size() && line.starts_with(name) &&
+            strchr(" \t=", line[name.size()])) {
+            return extract_quoted(line.data() + name.size(), end);
         }
-        p = (const char *)memchr(p, '\n', (size_t)(end - p));
-        p = p ? p + SKIP_ONE : end;
+        rest.remove_prefix(std::min(cut + SKIP_ONE, rest.size()));
     }
     return NULL;
 }

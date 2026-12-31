@@ -604,8 +604,6 @@ static void process_def(cbm_pipeline_ctx_t *ctx, const CBMDefinition *def, const
      * their own route (the merged node properties hold only one of them). */
     if (node_id > 0) {
         cbm_pipeline_emit_def_route(ctx->gbuf, node_id, def, def_rel);
-    }
-    if (node_id > 0) {
         (void)cbm_pipeline_register_def(ctx->registry, def, rel, lang, module_prefix_len);
     }
     char *file_qn = cbm_pipeline_fqn_compute(ctx->project_name, rel, "__file__");

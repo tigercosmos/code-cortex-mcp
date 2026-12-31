@@ -498,7 +498,7 @@ static void emit_http_async_edge(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
     const char *edge_type = (svc == CBM_SVC_HTTP) ? "HTTP_CALLS" : "ASYNC_CALLS";
     const char *method =
         (svc == CBM_SVC_HTTP) ? cbm_service_pattern_http_method(call->callee_name) : NULL;
-    if (svc == CBM_SVC_HTTP && !method && res && res->qualified_name) {
+    if (svc == CBM_SVC_HTTP && !method && res->qualified_name) {
         /* `use reqwest::get; get(url)`: the verb is in the resolved name. */
         method = cbm_service_pattern_http_method(res->qualified_name);
     }
