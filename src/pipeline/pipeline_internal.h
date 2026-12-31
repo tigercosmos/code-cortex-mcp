@@ -322,6 +322,19 @@ void cbm_pipeline_link_import_package(const cbm_pipeline_ctx_t *ctx,
                                       const cbm_gbuf_node_t *source_file, const char *source_rel,
                                       const CBMImport *imp, const cbm_gbuf_node_t *target);
 
+/* What a Rust `use` names through what another module imports: `pub use`, or
+ * the parent's own imports (`use super::Settings;`). For an import that
+ * cbm_pipeline_resolve_import_node leaves without a target; reads the IMPORTS
+ * edges, so all of them must be in the graph buffer. NULL when nothing does. */
+const cbm_gbuf_node_t *cbm_pipeline_rust_reexport(const cbm_pipeline_ctx_t *ctx,
+                                                  const char *source_rel, const CBMImport *imp);
+
+/* Add the IMPORTS edges of the files' Rust imports that only
+ * cbm_pipeline_rust_reexport resolves. Both drivers call it once every other
+ * IMPORTS edge is in. Returns how many it added. */
+int cbm_pipeline_link_rust_reexports(const cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
+                                     int file_count, CBMFileResult *const *results);
+
 /* Resolve a Method's parent type when its rel_path-derived parent QN does not
  * match a node (out-of-line / cross-file definitions: Go methods declared in a
  * different file from the receiver type, C++ methods split across .h/.cpp).

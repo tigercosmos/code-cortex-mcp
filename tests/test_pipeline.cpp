@@ -18146,6 +18146,221 @@ TEST(ts_nested_functions_call_imported_generic_methods) {
     PASS();
 }
 
+/* Rust: which edges a small repository must and must not have, at both routes
+ * and after a comment-only update of each of its files. */
+struct RustEdge {
+    bool present;
+    const char *type;
+    const char *source; /* QN suffix; a file is "src/run.rs" */
+    const char *target; /* QN suffix below the repository root, or "" for any */
+};
+
+static bool rust_edge_found(const ParityGraph &graph, const std::string &project,
+                            const RustEdge &want) {
+    std::string source = want.source;
+    if (source.ends_with(".rs")) {
+        std::replace(source.begin(), source.end(), '/', '.');
+        source += ".__file__";
+    }
+    const std::string head = std::string(want.type) + " " + project + "." + source + " -> ";
+    for (const auto &item : graph) {
+        if (item.second > 0 && item.first.rfind(head, 0) == 0 &&
+            (!want.target[0] || item.first == head + project + "." + want.target)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int rust_edge_failures(const std::vector<ParityFile> &files,
+                              const std::vector<RustEdge> &edges, int pad_files) {
+    ParityRepo repo(pad_files);
+    for (const ParityFile &f : g_parity_files) { /* only this repository's files */
+        cbm_unlink((repo.src + "/" + f.path).c_str());
+    }
+    for (const ParityFile &f : files) {
+        repo.put(f.path, f.text);
+    }
+    if (repo.index(repo.base_db) != 0) {
+        return -1;
+    }
+    char *name = cbm_project_name_from_path(repo.src.c_str());
+    const std::string project = name ? name : "";
+    free(name);
+    ParityGraph graph = parity_graph(repo.base_db);
+    int bad = 0;
+    auto check = [&](const char *when) {
+        for (const RustEdge &e : edges) {
+            if (rust_edge_found(graph, project, e) != e.present) {
+                printf("    %s: %s %s %s -> %s\n", when, e.present ? "missing" : "wrong", e.type,
+                       e.source, e.target);
+                bad++;
+            }
+        }
+    };
+    check("full index");
+    for (const ParityFile &f : files) {
+        if (!strstr(f.path, ".rs")) {
+            continue;
+        }
+        repo.put(f.path, std::string(f.text) + "// edited\n");
+        bad += repo.diff(f.path, &graph) != 0;
+        check(f.path);
+        repo.put(f.path, f.text);
+    }
+    return bad;
+}
+
+/* The two routes: sequential up to 50 files, parallel above. */
+#define RUST_EDGE_TEST(test, files, edges)                                                         \
+    TEST(test##_sequential) {                                                                      \
+        ASSERT_EQ(rust_edge_failures(files, edges, 0), 0);                                         \
+        PASS();                                                                                    \
+    }                                                                                              \
+    TEST(test##_parallel) {                                                                        \
+        ASSERT_EQ(rust_edge_failures(files, edges, 60), 0);                                        \
+        PASS();                                                                                    \
+    }
+
+/* Upstream ad435fd05: a `use` names an item of one crate. The name fallback took
+ * the smallest QN of the project, always alpha's. */
+static const std::vector<ParityFile> g_rust_ws_files = {
+    {"Cargo.toml", "[workspace]\nmembers = [\"crates/alpha\", \"crates/beta\"]\n"},
+    {"crates/alpha/Cargo.toml", "[package]\nname = \"alpha-core\"\nversion = \"0.1.0\"\n"},
+    {"crates/alpha/src/lib.rs",
+     "pub mod net;\npub mod util;\n\npub fn json() -> u32 {\n    7\n}\n\n"
+     "pub fn env() -> u32 {\n    8\n}\n\npub fn util() -> u32 {\n    9\n}\n"},
+    {"crates/alpha/src/util.rs", "pub fn helper() -> u32 {\n    1\n}\n"},
+    {"crates/alpha/src/net/mod.rs", "pub mod proto;\n"},
+    {"crates/alpha/src/net/proto.rs", "pub fn encode() -> u32 {\n    10\n}\n"},
+    /* The library's name and root differ from the package's. */
+    {"crates/gamma/Cargo.toml", "[package]\nname = \"gamma-pkg\"\nversion = \"0.1.0\"\n\n"
+                                "[lib]\nname = \"gammalib\"\npath = \"source/root.rs\"\n"},
+    {"crates/gamma/source/root.rs", "pub fn helper() -> u32 {\n    3\n}\n"},
+    {"crates/beta/Cargo.toml", "[package]\nname = \"beta\"\nversion = \"0.1.0\"\n"},
+    {"crates/beta/src/lib.rs", "pub mod bridge;\npub mod net;\npub mod run;\npub mod util;\n"},
+    {"crates/beta/src/util.rs",
+     "pub const LIMIT: u32 = 3;\n\npub fn helper() -> u32 {\n    2\n}\n"},
+    {"crates/beta/src/net/mod.rs", "pub mod client;\npub mod proto;\n"},
+    {"crates/beta/src/net/proto.rs", "pub fn encode() -> u32 {\n    20\n}\n"},
+    {"crates/beta/src/net/client.rs",
+     "use super::proto::encode;\n\npub fn send() -> u32 {\n    encode()\n}\n"},
+    {"crates/beta/src/run.rs",
+     "use crate::util::helper;\nuse crate::util::Gone;\nuse crate::util::LIMIT;\n"
+     "use serde_json::json;\n\n"
+     "pub fn go() -> u32 {\n    helper() + LIMIT\n}\n\n"
+     "pub fn emit() -> u32 {\n    let _v = json!({\"a\": 1});\n    0\n}\n"},
+    {"crates/beta/build.rs",
+     "use std::env;\n\nfn main() {\n    let _ = env::var(\"OUT_DIR\");\n}\n"},
+    {"crates/beta/src/bridge.rs",
+     "use alpha_core::util::helper;\n\npub fn cross() -> u32 {\n    helper()\n}\n"},
+    {"crates/beta/src/third.rs",
+     "use gammalib::helper;\n\npub fn third() -> u32 {\n    helper()\n}\n"},
+    /* A file of tests/ is a crate of its own: `beta::` is the library. */
+    {"crates/beta/tests/common/mod.rs", "pub fn setup() -> u32 {\n    5\n}\n"},
+    {"crates/beta/tests/it.rs", "mod common;\nuse beta::util::helper;\nuse common::setup;\n\n"
+                                "#[test]\nfn checks() {\n    helper();\n    setup();\n}\n"},
+};
+static const std::vector<RustEdge> g_rust_ws_edges = {
+    {true, "IMPORTS", "crates/beta/src/run.rs", "crates.beta.src.util.helper"},
+    {false, "IMPORTS", "crates/beta/src/run.rs", "crates.alpha.src.util.helper"},
+    {true, "CALLS", "crates.beta.src.run.go", "crates.beta.src.util.helper"},
+    {false, "CALLS", "crates.beta.src.run.go", "crates.alpha.src.util.helper"},
+    {true, "IMPORTS", "crates/beta/src/net/client.rs", "crates.beta.src.net.proto.encode"},
+    {false, "IMPORTS", "crates/beta/src/net/client.rs", "crates.alpha.src.net.proto.encode"},
+    {true, "CALLS", "crates.beta.src.net.client.send", "crates.beta.src.net.proto.encode"},
+    /* std and serde_json are no project symbols, and `util::Gone` is not fn util. */
+    {false, "IMPORTS", "crates/beta/src/run.rs", "crates.alpha.src.lib.json"},
+    {false, "IMPORTS", "crates/beta/src/run.rs", "crates.alpha.src.lib.util"},
+    {false, "IMPORTS", "crates/beta/build.rs", ""},
+    {true, "IMPORTS", "crates/beta/src/run.rs", "crates.beta.src.util.LIMIT"},
+    /* Another crate by its name: the package's, or the one [lib] gives. */
+    {true, "IMPORTS", "crates/beta/src/bridge.rs", "crates.alpha.src.util.helper"},
+    {true, "CALLS", "crates.beta.src.bridge.cross", "crates.alpha.src.util.helper"},
+    {true, "IMPORTS", "crates/beta/src/third.rs", "crates.gamma.source.root.helper"},
+    {true, "CALLS", "crates.beta.src.third.third", "crates.gamma.source.root.helper"},
+    {true, "IMPORTS", "crates/beta/tests/it.rs", "crates.beta.src.util.helper"},
+    {true, "IMPORTS", "crates/beta/tests/it.rs", "crates.beta.tests.common.mod.setup"},
+};
+RUST_EDGE_TEST(rust_use_stays_in_the_importing_crate, g_rust_ws_files, g_rust_ws_edges)
+
+/* What a path reaches through `pub use` and a parent's imports, and the names
+ * upstream 66fb81550 no longer guesses: a method is no import target, and of two
+ * definitions one level down only the re-exported one is. */
+static const std::vector<ParityFile> g_rust_reexport_files = {
+    {"Cargo.toml", "[package]\nname = \"duo\"\nversion = \"0.1.0\"\n"},
+    {"src/lib.rs", "pub mod coop;\npub mod facade;\npub mod run;\npub mod support;\n"
+                   "pub mod sync;\npub mod wrapped;\n\npub use facade::open;\n"},
+    {"src/sync/mod.rs", "mod batch;\nmod notify;\nmod semaphore;\n\n"
+                        "pub use notify::Notify;\npub use semaphore::Semaphore;\n"},
+    {"src/sync/batch.rs",
+     "pub struct Semaphore;\n\nimpl Semaphore {\n    pub fn fresh() -> u32 {\n        1\n    }\n}\n"},
+    {"src/sync/semaphore.rs",
+     "pub struct Semaphore;\n\nimpl Semaphore {\n    pub fn fresh() -> u32 {\n        2\n    }\n}\n"},
+    {"src/sync/notify.rs",
+     "pub struct Notify;\n\nimpl Notify {\n    pub fn waker() -> u32 {\n        3\n    }\n}\n"},
+    {"src/support.rs", "pub struct Project;\n\nimpl Project {\n    pub fn process(&self) -> u32 {\n"
+                       "        1\n    }\n}\n\npub fn process() -> u32 {\n    2\n}\n"},
+    {"src/coop/mod.rs", "mod inner;\n\npub use inner::unconstrained;\n\npub struct Budget;\n\n"
+                        "impl Budget {\n    pub fn unconstrained() -> Budget {\n        Budget\n"
+                        "    }\n}\n"},
+    {"src/coop/inner.rs", "pub fn unconstrained() -> u32 {\n    3\n}\n"},
+    /* A re-export of a re-export, under another name, through a glob. */
+    {"src/facade/mod.rs", "mod names;\n\npub use names::*;\n"},
+    {"src/facade/names.rs", "pub use crate::support::process as open;\n"},
+    /* The module is declared in a macro: only the type's name leads to it. */
+    {"src/wrapped/mod.rs", "macro_rules! cfg_io {\n    ($($i:item)*) => { $($i)* };\n}\n\n"
+                           "mod async_fd;\n\ncfg_io! {\n    pub mod unix {\n"
+                           "        pub use super::async_fd::AsyncFd;\n    }\n}\n"},
+    {"src/wrapped/async_fd.rs", "pub struct AsyncFd;\n"},
+    {"src/timer.rs", "pub struct Error;\n"},
+    {"src/run.rs", "use crate::coop::unconstrained;\nuse crate::support::process;\n"
+                   "use crate::sync::{Notify, Semaphore};\nuse crate::open;\n"
+                   "use crate::wrapped::unix::AsyncFd;\nuse crate::wrapped::Error;\n\n"
+                   "mod child;\n\npub fn go() -> u32 {\n"
+                   "    process() + unconstrained() + Semaphore::fresh() + Notify::waker()\n}\n"},
+    {"src/run/child.rs", "use super::process;\n\npub fn below() -> u32 {\n    process()\n}\n"},
+};
+static const std::vector<RustEdge> g_rust_reexport_edges = {
+    {true, "IMPORTS", "src/run.rs", "src.support.process"},
+    {false, "IMPORTS", "src/run.rs", "src.support.Project.process"},
+    {true, "IMPORTS", "src/run.rs", "src.coop.inner.unconstrained"},
+    {false, "IMPORTS", "src/run.rs", "src.coop.mod.Budget.unconstrained"},
+    {true, "CALLS", "src.run.go", "src.coop.inner.unconstrained"},
+    {true, "IMPORTS", "src/run.rs", "src.sync.semaphore.Semaphore"},
+    {false, "IMPORTS", "src/run.rs", "src.sync.batch.Semaphore"},
+    {false, "CALLS", "src.run.go", "src.sync.batch.Semaphore.fresh"},
+    {true, "IMPORTS", "src/run.rs", "src.sync.notify.Notify"},
+    {true, "CALLS", "src.run.go", "src.sync.notify.Notify.waker"},
+    {true, "IMPORTS", "src/lib.rs", "src.support.process"},
+    {true, "IMPORTS", "src/run/child.rs", "src.support.process"},
+    {true, "CALLS", "src.run.child.below", "src.support.process"},
+    {true, "IMPORTS", "src/run.rs", "src.wrapped.async_fd.AsyncFd"},
+    {false, "IMPORTS", "src/run.rs", "src.timer.Error"},
+};
+RUST_EDGE_TEST(rust_use_follows_re_exports, g_rust_reexport_files, g_rust_reexport_edges)
+
+/* `use crate::imp;` of `imp/mod.rs` reaches the modules below imp/: the wrapper's
+ * call goes to the wrapped builder and not nowhere. */
+static const std::vector<ParityFile> g_rust_mod_reach_files = {
+    {"Cargo.toml", "[package]\nname = \"wrap\"\nversion = \"0.1.0\"\n"},
+    {"src/lib.rs", "pub mod imp;\npub mod aaa;\npub mod outer;\n"},
+    {"src/aaa.rs", "pub struct Other;\n\nimpl Other {\n    pub fn gzip(self, on: bool) -> Other {\n"
+                   "        self\n    }\n}\n"},
+    {"src/imp/mod.rs", "pub mod client;\n"},
+    {"src/imp/client.rs", "pub struct Builder;\n\nimpl Builder {\n"
+                          "    pub fn gzip(self, on: bool) -> Builder {\n        self\n    }\n}\n"},
+    {"src/outer.rs", "use crate::imp;\n\npub fn wrap(on: bool) {\n"
+                     "    with(|inner| inner.gzip(on));\n}\n"},
+};
+static const std::vector<RustEdge> g_rust_mod_reach_edges = {
+    {true, "IMPORTS", "src/outer.rs", "src.imp.mod"},
+    {true, "CALLS", "src.outer.wrap", "src.imp.client.Builder.gzip"},
+    {false, "CALLS", "src.outer.wrap", "src.aaa.Other.gzip"},
+};
+RUST_EDGE_TEST(rust_module_import_reaches_its_subtree, g_rust_mod_reach_files,
+               g_rust_mod_reach_edges)
+
 static std::atomic<int> g_defs_full_route{0};
 static void file_defs_route_sink(const char *line) {
     if (line && strstr(line, "path=file_defs_reindex")) {
@@ -23422,6 +23637,12 @@ SUITE(pipeline) {
     RUN_TEST(ts_nested_functions_call_imported_generic_methods);
     RUN_TEST(pipeline_js_destructured_require_names_members_issue3406);
     RUN_TEST(pipeline_tsx_local_binding_not_bound_to_homonym_issue1355);
+    RUN_TEST(rust_use_stays_in_the_importing_crate_sequential);
+    RUN_TEST(rust_use_stays_in_the_importing_crate_parallel);
+    RUN_TEST(rust_use_follows_re_exports_sequential);
+    RUN_TEST(rust_use_follows_re_exports_parallel);
+    RUN_TEST(rust_module_import_reaches_its_subtree_sequential);
+    RUN_TEST(rust_module_import_reaches_its_subtree_parallel);
     RUN_TEST(incremental_update_without_stored_definitions_rebuilds);
 #ifdef _WIN32
     RUN_TEST(pipeline_lease_windows_ambiguous_missing_and_replaced_names);

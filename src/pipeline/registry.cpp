@@ -587,6 +587,22 @@ void cbm_registry_resolve_cache_end(void) {
     _resolve_cache = NULL;
 }
 
+/* The file being resolved (cbm_registry_index_file_begin). */
+static CBM_TLS const cbm_gbuf_t *_index_gbuf = NULL;
+static CBM_TLS const char *_index_rel = NULL;
+
+/* Rust: a module import of `net/mod.rs` ("p.src.net.mod") reaches the modules
+ * below net/ too ("p.src.net.tcp"): the file is the root of that subtree. Other
+ * languages give a file named mod no such meaning. */
+static bool rust_mod_reaches(const char *cand_mod, const char *import_val) {
+    static const char leaf[] = ".mod";
+    const size_t rel_len = _index_rel ? strlen(_index_rel) : 0;
+    const size_t len = strlen(import_val);
+    return rel_len > 3 && strcmp(_index_rel + rel_len - 3, ".rs") == 0 && len >= sizeof(leaf) &&
+           strcmp(import_val + len - (sizeof(leaf) - SKIP_ONE), leaf) == 0 &&
+           strncmp(cand_mod, import_val, len - 3) == 0;
+}
+
 /* Check if candidate's module prefix appears in import map values.
  * Uses stack buffer to avoid malloc/free per call in hot resolution loop.
  * Per-file memoization via TLS cache: repeated lookups of the same
@@ -616,7 +632,8 @@ static bool is_import_reachable(const char *candidate_qn, const char **import_va
     }
     bool reachable = false;
     for (int i = 0; i < import_count; i++) {
-        if (strstr(cand_mod, import_vals[i]) || strstr(import_vals[i], cand_mod)) {
+        if (strstr(cand_mod, import_vals[i]) || strstr(import_vals[i], cand_mod) ||
+            rust_mod_reaches(cand_mod, import_vals[i])) {
             reachable = true;
             break;
         }
@@ -1973,9 +1990,6 @@ static cbm_resolution_t resolve_same_module(const cbm_registry_t *r, const char 
     }
     return empty_result();
 }
-
-static CBM_TLS const cbm_gbuf_t *_index_gbuf = NULL;
-static CBM_TLS const char *_index_rel = NULL;
 
 void cbm_registry_index_file_begin(const cbm_gbuf_t *gb, const char *rel_path) {
     _index_gbuf = gb;

@@ -1691,6 +1691,7 @@ int cbm_build_registry_from_cache(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
     }
     free(order);
     cbm_pipeline_declared_names_free(ctx);
+    imports_edges += cbm_pipeline_link_rust_reexports(ctx, files, file_count, result_cache);
 
     /* Publish instead of free: the call pass needs the same declared-package
      * set to tell an in-tree package path from a third-party one (#1355).

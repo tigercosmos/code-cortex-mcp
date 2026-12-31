@@ -37,6 +37,7 @@
 #include <sys/stat.h>
 #include <unordered_map>
 #include <vector>
+#include <vector>
 
 /* Read an entire file into a malloc'd buffer. Returns NULL on failure. */
 static char *pkgmap_read_file(const char *path, int *out_len) {
@@ -432,19 +433,67 @@ static char *build_entry_path(const char *rel_path, const char *suffix) {
     return strdup(buf);
 }
 
-/* Rust: Cargo.toml — [package] name */
+/* Library crates are also recorded under the name Rust code writes for them, each
+ * under this prefix: a path `foo_bar::x` names the package `foo-bar`, or the
+ * `[lib] name` of any package. No module specifier starts with a control byte,
+ * so such a key never answers another language's lookup (an npm package can
+ * share the crate's name); only rust_member_root reads them. */
+static const char PKGMAP_RUST_CRATE_KEY[] = "\x01rust-crate:";
+
+/* The quoted value of `key` in the TOML section that starts at `section`, or
+ * NULL. Heap string. */
+static char *toml_section_string(const char *section, const char *end, const char *key) {
+    const size_t key_len = strlen(key);
+    for (const char *p = section; p && p < end;) {
+        while (p < end && (*p == ' ' || *p == '\t')) {
+            p++;
+        }
+        if (p < end && *p == '[') {
+            return NULL;
+        }
+        if ((size_t)(end - p) > key_len && memcmp(p, key, key_len) == 0 &&
+            (p[key_len] == ' ' || p[key_len] == '\t' || p[key_len] == '=')) {
+            return extract_quoted(p + key_len, end);
+        }
+        p = (const char *)memchr(p, '\n', (size_t)(end - p));
+        p = p ? p + SKIP_ONE : end;
+    }
+    return NULL;
+}
+
+/* Rust: Cargo.toml — [package] name, and the crate name of its library. */
 static void parse_cargo_toml(const char *source, int source_len, const char *rel_path,
                              cbm_pkg_entries_t *entries) {
     const char *section = find_line_value(source, source_len, "[package]");
     if (!section) {
         return;
     }
-    char *name = toml_extract_name(section, source + source_len);
+    const char *end = source + source_len;
+    char *name = toml_extract_name(section, end);
     if (!name) {
         return;
     }
-    char *entry = build_entry_path(rel_path, "src/lib");
-    pkg_entries_push(entries, name, entry);
+    const char *lib = find_line_value(source, source_len, "[lib]");
+    char *lib_name = lib ? toml_section_string(lib, end, "name") : NULL;
+    char *lib_path = lib ? toml_section_string(lib, end, "path") : NULL;
+    char crate[PKGMAP_PATH_BUF];
+    int n =
+        snprintf(crate, sizeof(crate), "%s%s", PKGMAP_RUST_CRATE_KEY, lib_name ? lib_name : name);
+    if (n > 0 && (size_t)n < sizeof(crate)) {
+        std::replace(crate + sizeof(PKGMAP_RUST_CRATE_KEY) - SKIP_ONE, crate + n, '-', '_');
+        char *lib_entry = NULL;
+        if (lib_path && ends_with(lib_path, ".rs")) {
+            char *file = build_entry_path(rel_path, lib_path);
+            lib_entry = file ? strip_extension(file) : NULL;
+            free(file);
+        } else {
+            lib_entry = build_entry_path(rel_path, "src/lib");
+        }
+        pkg_entries_push(entries, strdup(crate), lib_entry);
+    }
+    free(lib_name);
+    free(lib_path);
+    pkg_entries_push(entries, name, build_entry_path(rel_path, "src/lib"));
 }
 
 /* Python: pyproject.toml — [project] name */
@@ -2977,6 +3026,896 @@ static const cbm_gbuf_node_t *resolve_es_tree_file(const cbm_pipeline_ctx_t *ctx
     return module ? prefer_import_member(ctx, source_rel, imp, module, false) : NULL;
 }
 
+/* The first import-targetable node the module path in `work` names, trying
+ * successively shorter parent paths while a cut keeps at least `keep` bytes
+ * (Strategy 4 below, and the Rust crate tree). rust_tree: `work` is a
+ * repository path inside a Rust crate, naming work.rs or work/mod.rs
+ * directly, so no module resolver is involved. */
+static const cbm_gbuf_node_t *resolve_module_prefixes(const cbm_pipeline_ctx_t *ctx,
+                                                      const char *source_rel,
+                                                      const char *source_file_qn, char *work,
+                                                      size_t keep, bool rust_tree, bool php_only) {
+    for (;;) {
+        for (int form = 0; form < (rust_tree ? PAIR_LEN : SKIP_ONE); form++) {
+            char mod_rs[PKGMAP_PATH_BUF];
+            int len = form ? snprintf(mod_rs, sizeof(mod_rs), "%s/mod", work) : 0;
+            if (len < 0 || (size_t)len >= sizeof(mod_rs)) {
+                continue;
+            }
+            const char *path = form ? mod_rs : work;
+            char *rqn = rust_tree ? cbm_pipeline_fqn_module(ctx->project_name, path)
+                                  : cbm_pipeline_resolve_module(ctx, source_rel, path);
+            const cbm_gbuf_node_t *n = rqn ? cbm_gbuf_find_by_qn(ctx->gbuf, rqn) : NULL;
+            free(rqn);
+            if (n && (!php_only || node_in_php_file(n)) && import_targetable_label(n->label) &&
+                (!source_file_qn || !n->qualified_name ||
+                 strcmp(n->qualified_name, source_file_qn) != 0)) {
+                return n;
+            }
+        }
+        char *sl = strrchr(work, '/');
+        if (!sl || (size_t)(sl - work) < keep) {
+            return NULL;
+        }
+        *sl = '\0';
+    }
+}
+
+/* ── Rust `use` paths resolve inside one crate ─────────────────────── */
+
+/* A Rust `use` path names an item of exactly one crate: `crate::` is the
+ * importing crate's root module, `self::`/`super::` are relative to the
+ * importing file's module, a workspace member's crate name is that member, a
+ * child module of the importing module is that module, and anything else
+ * (std, core, a dependency) is outside the repository. The generic strategies
+ * below instead matched the last segment against every same-named definition
+ * in the project and took the smallest QN: in a Cargo workspace,
+ * `crate::util::helper` bound a SIBLING crate's util::helper, and
+ * `serde_json::json` bound the project's own `json` function. The crate of a
+ * file is its nearest Cargo.toml; without one the generic strategies stay. */
+
+enum {
+    RUST_USE_MAX_SEGS = 64,
+    RUST_USE_CANDS = 8,
+    RUST_RS_EXT_LEN = 3,       /* strlen(".rs") */
+    RUST_MOD_TAIL_LEN = 4,     /* strlen("/mod") */
+    RUST_KEYWORD_LEN = 3,      /* strlen("pub") == strlen("use") */
+    RUST_SELF_LEN = 4,         /* strlen("self") */
+    RUST_NON_ASCII_MIN = 0x80, /* identifiers admit any byte >= 0x80 */
+};
+
+typedef enum {
+    RUST_USE_UNSCOPED = 0, /* no crate known for the importer: generic strategies */
+    RUST_USE_NO_TARGET,    /* an external crate, or a path above the crate root */
+    RUST_USE_CRATE,        /* a workspace crate itself (`use foo;`, `use foo::*;`) */
+    RUST_USE_SCOPED,       /* resolved inside one crate's module tree */
+} rust_use_kind_t;
+
+typedef struct {
+    char buf[PKGMAP_PATH_BUF]; /* the segments, NUL-separated */
+    const char *seg[RUST_USE_MAX_SEGS];
+    int n;
+    bool glob;   /* trailing `::*` */
+    bool global; /* leading `::`: an extern crate */
+} rust_path_t;
+
+typedef struct {
+    const char *name; /* a written segment of the path */
+    size_t mod_len;   /* bytes of the path naming the modules above it */
+    int nmod;         /* segments in those bytes */
+} rust_cand_t;
+
+typedef struct {
+    rust_path_t p;
+    char root[PKGMAP_PATH_BUF]; /* module root of the crate target ("crates/x/src") */
+    char path[PKGMAP_PATH_BUF]; /* module path inside root, '/'-joined, written segments last */
+    bool has_leaf;              /* cands[0] is the named item (no glob) */
+    rust_cand_t cands[RUST_USE_CANDS]; /* the written segments, innermost first */
+    int ncands;
+    int from;            /* the first written segment: p.seg[from..n) */
+    size_t base_len;     /* bytes of path naming the module it is looked up in */
+    bool source_is_root; /* the importing file is the root file of its crate */
+} rust_use_t;
+
+static bool rust_ident_byte(unsigned char c) {
+    return isalnum(c) || c == '_' || c >= RUST_NON_ASCII_MIN;
+}
+
+static const char *rust_skip_ws(const char *p) {
+    while (*p && isspace((unsigned char)*p)) {
+        p++;
+    }
+    return p;
+}
+
+/* Skip a `pub`, `pub(crate)`, `pub(in path)` visibility and a `use` keyword
+ * that an import's text may still carry. */
+static const char *rust_skip_use_prefix(const char *p) {
+    p = rust_skip_ws(p);
+    if (strncmp(p, "pub", RUST_KEYWORD_LEN) == 0 &&
+        !rust_ident_byte((unsigned char)p[RUST_KEYWORD_LEN])) {
+        p = rust_skip_ws(p + RUST_KEYWORD_LEN);
+        if (*p == '(') {
+            const char *close = strchr(p, ')');
+            p = close ? rust_skip_ws(close + SKIP_ONE) : p;
+        }
+    }
+    if (strncmp(p, "use", RUST_KEYWORD_LEN) == 0 && isspace((unsigned char)p[RUST_KEYWORD_LEN])) {
+        p = rust_skip_ws(p + RUST_KEYWORD_LEN);
+    }
+    return p;
+}
+
+/* The written path of an import as text: a group `a::{B, C}` stands for its
+ * first member (as import_candidate_symbol does), ` as alias` is dropped. */
+static bool rust_path_text(const char *module_path, char *out, size_t outsz) {
+    const char *p = rust_skip_use_prefix(module_path);
+    const char *brace = strchr(p, '{');
+    int n;
+    if (!brace) {
+        n = snprintf(out, outsz, "%s", p);
+    } else {
+        const char *m = rust_skip_ws(brace + SKIP_ONE);
+        size_t mlen = strcspn(m, ",}{");
+        while (mlen > 0 &&
+               (isspace((unsigned char)m[mlen - SKIP_ONE]) || m[mlen - SKIP_ONE] == ':')) {
+            mlen--;
+        }
+        bool self_member = mlen == RUST_SELF_LEN && strncmp(m, "self", RUST_SELF_LEN) == 0;
+        if (mlen == 0 || self_member) {
+            n = snprintf(out, outsz, "%.*s", (int)(brace - p), p);
+        } else {
+            n = snprintf(out, outsz, "%.*s%.*s", (int)(brace - p), p, (int)mlen, m);
+        }
+    }
+    if (n < 0 || (size_t)n >= outsz) {
+        return false;
+    }
+    char *as = strstr(out, " as ");
+    if (as) {
+        *as = '\0';
+    }
+    return true;
+}
+
+/* Split a Rust use path into its segments. False when the text is no plain
+ * path (an unparsed form keeps the generic strategies). */
+static bool rust_path_split(const char *module_path, rust_path_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (!module_path || !rust_path_text(module_path, out->buf, sizeof(out->buf))) {
+        return false;
+    }
+    char *p = (char *)rust_skip_ws(out->buf);
+    size_t len = strlen(p);
+    while (len > 0 && (isspace((unsigned char)p[len - SKIP_ONE]) || p[len - SKIP_ONE] == ':')) {
+        p[--len] = '\0';
+    }
+    if (len > 0 && p[len - SKIP_ONE] == '*') {
+        out->glob = true;
+        p[--len] = '\0';
+        while (len > 0 && (isspace((unsigned char)p[len - SKIP_ONE]) || p[len - SKIP_ONE] == ':')) {
+            p[--len] = '\0';
+        }
+    }
+    if (p[0] == ':' && p[SKIP_ONE] == ':') {
+        out->global = true;
+        p += PAIR_LEN;
+    }
+    while (*p) {
+        p = (char *)rust_skip_ws(p);
+        if (strncmp(p, "r#", PAIR_LEN) == 0) {
+            p += PAIR_LEN;
+        }
+        char *start = p;
+        while (rust_ident_byte((unsigned char)*p)) {
+            p++;
+        }
+        char *end = p;
+        p = (char *)rust_skip_ws(p);
+        if (end == start || out->n >= RUST_USE_MAX_SEGS) {
+            return false;
+        }
+        if (*p == ':' && p[SKIP_ONE] == ':') {
+            p += PAIR_LEN;
+        } else if (*p) {
+            return false;
+        }
+        *end = '\0';
+        out->seg[out->n++] = start;
+    }
+    return out->n > 0;
+}
+
+/* Whether the graph has a File node for the repository path dir/name. */
+static bool rust_file_indexed(const cbm_pipeline_ctx_t *ctx, const char *dir, const char *name) {
+    char rel[PKGMAP_PATH_BUF];
+    int n = snprintf(rel, sizeof(rel), "%s%s%s", dir, dir[0] ? "/" : "", name);
+    if (n <= 0 || (size_t)n >= sizeof(rel)) {
+        return false;
+    }
+    char *qn = cbm_pipeline_fqn_compute(ctx->project_name, rel, "__file__");
+    const bool found = qn && cbm_gbuf_find_by_qn(ctx->gbuf, qn);
+    free(qn);
+    return found;
+}
+
+/* The directory of the nearest Cargo.toml above source_rel ("" = the
+ * repository root). False when no manifest is indexed above the file. */
+static bool rust_crate_dir(const cbm_pipeline_ctx_t *ctx, const char *source_rel, char *out,
+                           size_t outsz) {
+    int n = snprintf(out, outsz, "%s", source_rel);
+    if (n < 0 || (size_t)n >= outsz) {
+        return false;
+    }
+    for (;;) {
+        char *slash = strrchr(out, '/');
+        if (slash) {
+            *slash = '\0';
+        } else {
+            out[0] = '\0';
+        }
+        if (rust_file_indexed(ctx, out, "Cargo.toml")) {
+            return true;
+        }
+        if (!slash) {
+            return false;
+        }
+    }
+}
+
+/* The module root of the crate target holding source_rel in the package at
+ * crate_dir. *is_root: source_rel is the crate root itself, so its own module
+ * path is empty.
+ *
+ * It is src/ for the library and the main binary, and crate_dir for a package
+ * whose lib.rs or main.rs stands beside its Cargo.toml. Every file directly in
+ * src/bin/, tests/, benches/ or examples/ is a crate root of its own, and so
+ * is the main.rs of a directory there. A file beside Cargo.toml (build.rs) is
+ * one too. */
+static bool rust_module_root(const cbm_pipeline_ctx_t *ctx, const char *source_rel,
+                             const char *crate_dir, char *out, size_t outsz, bool *is_root) {
+    static const char bin_dir[] = "bin/";
+    const size_t dl = strlen(crate_dir);
+    const char *rel = source_rel + (dl ? dl + SKIP_ONE : 0);
+    const char *slash = strchr(rel, '/');
+    const bool in_src = slash && strncmp(rel, "src/", (size_t)(slash - rel) + SKIP_ONE) == 0;
+    const bool in_target =
+        slash && (strncmp(rel, "tests/", (size_t)(slash - rel) + SKIP_ONE) == 0 ||
+                  strncmp(rel, "benches/", (size_t)(slash - rel) + SKIP_ONE) == 0 ||
+                  strncmp(rel, "examples/", (size_t)(slash - rel) + SKIP_ONE) == 0);
+    bool own_roots = in_target;
+    if (!in_src && !in_target &&
+        (rust_file_indexed(ctx, crate_dir, "lib.rs") ||
+         rust_file_indexed(ctx, crate_dir, "main.rs"))) {
+        *is_root = false; /* rust_file_module makes lib.rs and main.rs "" */
+        return snprintf(out, outsz, "%s", crate_dir) < (int)outsz;
+    }
+    if (in_src && strncmp(slash + SKIP_ONE, bin_dir, sizeof(bin_dir) - SKIP_ONE) == 0) {
+        slash += sizeof(bin_dir) - SKIP_ONE;
+        own_roots = true;
+    }
+    size_t n = slash ? (size_t)(slash - source_rel) : dl;
+    if (n >= outsz) {
+        return false;
+    }
+    memcpy(out, source_rel, n);
+    out[n] = '\0';
+    *is_root = !slash;
+    const char *next = own_roots ? strchr(slash + SKIP_ONE, '/') : NULL;
+    if (own_roots && !next) {
+        *is_root = true;
+    } else if (next && (size_t)(next - source_rel) < outsz) {
+        const size_t sub = (size_t)(next - source_rel);
+        memcpy(out, source_rel, sub);
+        out[sub] = '\0';
+        if (!rust_file_indexed(ctx, out, "main.rs")) {
+            out[n] = '\0'; /* a shared module directory (tests/common/mod.rs) */
+        }
+    }
+    return true;
+}
+
+/* root/rel, or rel when root is the repository root (""). */
+static bool rust_join(char *out, size_t outsz, const char *root, const char *rel) {
+    int n = snprintf(out, outsz, "%s%s%s", root, root[0] && rel[0] ? "/" : "", rel);
+    return n >= 0 && (size_t)n < outsz;
+}
+
+/* The module path of the Rust file at path inside root, '/'-joined:
+ * root/a/b.rs and root/a/b/mod.rs are "a/b", root/lib.rs and root/main.rs
+ * are "". False when path is no .rs file under root. */
+static bool rust_file_module(const char *path, const char *root, char *out, size_t outsz) {
+    size_t rl = strlen(root);
+    if (!path || (rl && (strncmp(path, root, rl) != 0 || path[rl] != '/'))) {
+        return false;
+    }
+    const char *rel = path + (rl ? rl + SKIP_ONE : 0);
+    size_t n = strlen(rel);
+    if (n <= RUST_RS_EXT_LEN || strcmp(rel + n - RUST_RS_EXT_LEN, ".rs") != 0 ||
+        n - RUST_RS_EXT_LEN >= outsz) {
+        return false;
+    }
+    n -= RUST_RS_EXT_LEN;
+    memcpy(out, rel, n);
+    out[n] = '\0';
+    if (strcmp(out, "lib") == 0 || strcmp(out, "main") == 0 || strcmp(out, "mod") == 0) {
+        out[0] = '\0';
+    } else if (n > RUST_MOD_TAIL_LEN && strcmp(out + n - RUST_MOD_TAIL_LEN, "/mod") == 0) {
+        out[n - RUST_MOD_TAIL_LEN] = '\0';
+    }
+    return true;
+}
+
+/* The library root module of the package whose crate name is `name`, or NULL
+ * when no Cargo.toml of the tree declares one that is in the graph. */
+static const cbm_gbuf_node_t *rust_member_lib(const cbm_pipeline_ctx_t *ctx, const char *name) {
+    CBMHashTable *pkgmap = cbm_pipeline_get_pkgmap();
+    char key[PKGMAP_PATH_BUF];
+    int n = snprintf(key, sizeof(key), "%s%s", PKGMAP_RUST_CRATE_KEY, name);
+    if (!pkgmap || n <= 0 || (size_t)n >= sizeof(key)) {
+        return NULL;
+    }
+    const char *qn = (const char *)cbm_ht_get(pkgmap, key);
+    const cbm_gbuf_node_t *lib = qn ? cbm_gbuf_find_by_qn(ctx->gbuf, qn) : NULL;
+    return lib && lib->file_path && ends_with(lib->file_path, ".rs") ? lib : NULL;
+}
+
+/* The module root (the directory of the library root) of that package. */
+static bool rust_member_root(const cbm_pipeline_ctx_t *ctx, const char *name, char *out,
+                             size_t outsz) {
+    const cbm_gbuf_node_t *lib = rust_member_lib(ctx, name);
+    if (!lib) {
+        return false;
+    }
+    const char *slash = strrchr(lib->file_path, '/');
+    const size_t n = slash ? (size_t)(slash - lib->file_path) : 0;
+    if (n >= outsz) {
+        return false;
+    }
+    memcpy(out, lib->file_path, n);
+    out[n] = '\0';
+    return true;
+}
+
+/* Whether `name` is a child module of the module at root/own: a file
+ * root/own/name.rs or root/own/name/mod.rs is indexed. */
+static bool rust_child_module(const cbm_pipeline_ctx_t *ctx, const char *root, const char *own,
+                              const char *name) {
+    char dir[PKGMAP_PATH_BUF];
+    char file[PKGMAP_PATH_BUF];
+    if (!rust_join(dir, sizeof(dir), root, own)) {
+        return false;
+    }
+    for (const char *tail : {".rs", "/mod.rs"}) {
+        int n = snprintf(file, sizeof(file), "%s%s", name, tail);
+        if (n > 0 && (size_t)n < sizeof(file) && rust_file_indexed(ctx, dir, file)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Append the segments seg[from..n) to u->path and record each one with the
+ * module path above it. False when nothing is named. */
+static bool rust_use_finish(rust_use_t *u, int from) {
+    if (!u->p.glob && from >= u->p.n) {
+        return false; /* `use super;`, `use crate::{self}`: no item */
+    }
+    size_t len = strlen(u->path);
+    u->from = from;
+    u->base_len = len;
+    int nseg = len ? SKIP_ONE : 0;
+    for (size_t i = 0; i < len; i++) {
+        nseg += u->path[i] == '/';
+    }
+    rust_cand_t seen[RUST_USE_MAX_SEGS];
+    int nseen = 0;
+    for (int i = from; i < u->p.n; i++) {
+        seen[nseen++] = (rust_cand_t){u->p.seg[i], len, nseg++};
+        int n = snprintf(u->path + len, sizeof(u->path) - len, "%s%s", len ? "/" : "", u->p.seg[i]);
+        if (n < 0 || (size_t)n >= sizeof(u->path) - len) {
+            return false;
+        }
+        len += (size_t)n;
+    }
+    u->has_leaf = !u->p.glob;
+    u->ncands = 0;
+    for (int i = nseen - SKIP_ONE; i >= 0 && u->ncands < RUST_USE_CANDS; i--) {
+        u->cands[u->ncands++] = seen[i];
+    }
+    return true;
+}
+
+/* Classify one Rust import of source_rel and, for SCOPED, fill *u. */
+static rust_use_kind_t rust_use_scope(const cbm_pipeline_ctx_t *ctx, const char *source_rel,
+                                      const char *module_path, rust_use_t *u) {
+    char crate_dir[PKGMAP_PATH_BUF];
+    char own[PKGMAP_PATH_BUF] = "";
+    bool is_root = false;
+    if (!source_rel || !rust_path_split(module_path, &u->p) ||
+        !rust_crate_dir(ctx, source_rel, crate_dir, sizeof(crate_dir)) ||
+        !rust_module_root(ctx, source_rel, crate_dir, u->root, sizeof(u->root), &is_root) ||
+        (!is_root && !rust_file_module(source_rel, u->root, own, sizeof(own)))) {
+        return RUST_USE_UNSCOPED;
+    }
+    u->path[0] = '\0';
+    u->ncands = 0;
+    const char *head = u->p.seg[0];
+    int from = SKIP_ONE;
+    if (!u->p.global && strcmp(head, "crate") == 0) {
+        /* the crate root: path starts empty */
+    } else if (!u->p.global && strcmp(head, "self") == 0) {
+        snprintf(u->path, sizeof(u->path), "%s", own);
+    } else if (!u->p.global && strcmp(head, "super") == 0) {
+        snprintf(u->path, sizeof(u->path), "%s", own);
+        for (from = 0; from < u->p.n && strcmp(u->p.seg[from], "super") == 0; from++) {
+            if (!u->path[0]) {
+                return RUST_USE_NO_TARGET; /* above the crate root */
+            }
+            char *up = strrchr(u->path, '/');
+            *(up ? up : u->path) = '\0';
+        }
+    } else if (!u->p.global && rust_child_module(ctx, u->root, own, head)) {
+        snprintf(u->path, sizeof(u->path), "%s", own);
+        from = 0;
+    } else if (!rust_member_root(ctx, head, u->root, sizeof(u->root))) {
+        return RUST_USE_NO_TARGET; /* std, core, a dependency */
+    } else if (from >= u->p.n) {
+        return RUST_USE_CRATE;
+    } else {
+        is_root = false; /* another crate's root */
+    }
+    u->source_is_root = is_root;
+    return rust_use_finish(u, from) ? RUST_USE_SCOPED : RUST_USE_NO_TARGET;
+}
+
+/* How well a definition in the module cand_mod fits the module path
+ * want[0..want_len): leading segments in common, and segments it adds. */
+static void rust_module_fit(const char *cand_mod, const char *want, size_t want_len, int *common,
+                            int *extra) {
+    *common = 0;
+    *extra = 0;
+    const char *a = cand_mod;
+    size_t bi = 0;
+    bool diverged = false;
+    while (*a) {
+        size_t al = strcspn(a, "/");
+        size_t bl = 0;
+        while (bi + bl < want_len && want[bi + bl] != '/') {
+            bl++;
+        }
+        if (!diverged && bi < want_len && al == bl && strncmp(a, want + bi, al) == 0) {
+            (*common)++;
+            bi += bl + (bi + bl < want_len ? SKIP_ONE : 0);
+        } else {
+            diverged = true;
+            (*extra)++;
+        }
+        a += al + (a[al] ? SKIP_ONE : 0);
+    }
+}
+
+typedef struct {
+    const cbm_gbuf_node_t *node;
+    int extra; /* module segments below the named module */
+    bool tied; /* another definition of the name fits with the same extra */
+} rust_pick_t;
+
+/* What a segment of a use path can name. */
+typedef enum {
+    RUST_PICK_ITEM = 0, /* the last segment: a function, a type or a module */
+    RUST_PICK_TYPE,     /* a segment before it: a module or a type, never a function */
+    RUST_PICK_VALUE,    /* the last segment again: a const or a static */
+} rust_pick_kind_t;
+
+/* A `use` names an item of a module; a method is reached through its type and
+ * is never a candidate. Without this a method of the name in the module's own
+ * file beat the function: `Project::process` sorts before `process`, and a
+ * `Budget::unconstrained` in `mod.rs` sits one level above the submodule's
+ * `fn unconstrained`. */
+static bool rust_pick_label(const char *label, rust_pick_kind_t kind) {
+    switch (kind) {
+    case RUST_PICK_TYPE:
+        return cbm_label_is_type_like(label);
+    case RUST_PICK_VALUE:
+        return strcmp(label, "Variable") == 0;
+    case RUST_PICK_ITEM:
+        break;
+    }
+    return import_targetable_label(label) && strcmp(label, "Method") != 0;
+}
+
+/* The definition named c->name inside the module subtree the path names above
+ * it (the module itself or a submodule that re-exports through it): fewest
+ * extra segments, then smallest QN; `tied` reports a second definition at the
+ * same depth. */
+static rust_pick_t rust_use_pick(const cbm_pipeline_ctx_t *ctx, const char *source_file_qn,
+                                 const rust_use_t *u, const rust_cand_t *c, rust_pick_kind_t kind) {
+    rust_pick_t best = {NULL, 0, false};
+    const cbm_gbuf_node_t **hits = NULL;
+    int n = 0;
+    if (cbm_gbuf_find_by_name(ctx->gbuf, c->name, &hits, &n) != 0 || !hits) {
+        return best;
+    }
+    for (int i = 0; i < n; i++) {
+        const cbm_gbuf_node_t *cand = hits[i];
+        char cand_mod[PKGMAP_PATH_BUF];
+        if (!cand || !cand->qualified_name || !cand->label || !rust_pick_label(cand->label, kind) ||
+            cbm_node_props_generated(cand->properties_json) ||
+            (source_file_qn && strcmp(cand->qualified_name, source_file_qn) == 0) ||
+            !rust_file_module(cand->file_path, u->root, cand_mod, sizeof(cand_mod))) {
+            continue;
+        }
+        int common = 0;
+        int extra = 0;
+        rust_module_fit(cand_mod, u->path, c->mod_len, &common, &extra);
+        if (common != c->nmod) {
+            continue;
+        }
+        if (!best.node || extra < best.extra) {
+            best = (rust_pick_t){cand, extra, false};
+        } else if (extra == best.extra) {
+            best.tied = true;
+            if (strcmp(cand->qualified_name, best.node->qualified_name) < 0) {
+                best.node = cand;
+            }
+        }
+    }
+    return best;
+}
+
+/* Resolve a SCOPED Rust import inside u->root, never outside it: the item at
+ * its module, else the module the full path names (`use crate::a::b;`, a
+ * glob), else the item re-exported from a submodule of its module, else the
+ * type an associated item or enum variant belongs to. Nothing else: an item
+ * the crate re-exports from another crate is no item of this crate.
+ *
+ * A submodule item is taken only when it is the one definition of the name at
+ * its depth. Which of two the module re-exports is written in its `pub use`
+ * lines, which this does not read: `sync::Semaphore` can be
+ * `sync/semaphore.rs`'s while the smallest QN names a private type of that
+ * name in `sync/batch_semaphore.rs`. Two candidates are no target. */
+static const cbm_gbuf_node_t *rust_use_resolve(const cbm_pipeline_ctx_t *ctx,
+                                               const char *source_rel, const char *source_file_qn,
+                                               const rust_use_t *u) {
+    rust_pick_t leaf = {NULL, 0, false};
+    if (u->has_leaf) {
+        leaf = rust_use_pick(ctx, source_file_qn, u, &u->cands[0], RUST_PICK_ITEM);
+        if (leaf.node && leaf.extra == 0) {
+            return leaf.node;
+        }
+        if (leaf.tied) {
+            leaf.node = NULL;
+        }
+    }
+    char work[PKGMAP_PATH_BUF];
+    if (u->path[0] && rust_join(work, sizeof(work), u->root, u->path)) {
+        const cbm_gbuf_node_t *mod = resolve_module_prefixes(ctx, source_rel, source_file_qn, work,
+                                                             strlen(work), true, false);
+        if (mod) {
+            return mod;
+        }
+    }
+    if (!u->path[0] && u->p.glob) { /* `use crate::*`, `use super::*` */
+        for (const char *file : {"lib", "main"}) {
+            char *qn = rust_join(work, sizeof(work), u->root, file)
+                           ? cbm_pipeline_fqn_module(ctx->project_name, work)
+                           : NULL;
+            const cbm_gbuf_node_t *root = qn ? cbm_gbuf_find_by_qn(ctx->gbuf, qn) : NULL;
+            free(qn);
+            if (root) {
+                return root;
+            }
+        }
+    }
+    if (leaf.node) {
+        return leaf.node;
+    }
+    if (u->has_leaf) {
+        rust_pick_t value = rust_use_pick(ctx, source_file_qn, u, &u->cands[0], RUST_PICK_VALUE);
+        if (value.node && (value.extra == 0 || !value.tied)) {
+            return value.node;
+        }
+    }
+    for (int i = u->has_leaf ? SKIP_ONE : 0; i < u->ncands; i++) {
+        rust_pick_t owner = rust_use_pick(ctx, source_file_qn, u, &u->cands[i], RUST_PICK_TYPE);
+        if (owner.node && (owner.extra == 0 || !owner.tied)) {
+            return owner.node;
+        }
+    }
+    return NULL;
+}
+
+/* ── Rust re-exports (fork-side) ───────────────────────────────────── */
+
+/* `pub use mise_util::cmd;` gives cmd's items a second path, and a child module
+ * reads what its parent imports (`use super::Settings;`). Neither path names a
+ * definition, so rust_use_resolve finds nothing there. What a module imports is
+ * its file's IMPORTS edges: the walk below takes the path one segment at a time
+ * and follows them. (Upstream reads the `use` records its doc-link index keeps,
+ * 37cab91b0; this fork has no such index.) */
+enum { RUST_WALK_MAX = 32, RUST_REEXPORT_ROUNDS = 8 };
+
+typedef struct {
+    std::string file;
+    int left; /* segments still to resolve there */
+} rust_walk_step_t;
+
+typedef struct {
+    const cbm_pipeline_ctx_t *ctx;
+    std::string root_file; /* the crate's root file when it is not lib.rs or main.rs */
+    std::vector<rust_walk_step_t> steps; /* visited: a cycle ends there */
+} rust_walk_t;
+
+/* The definition `name` of the file, inline modules included (a QN does not
+ * carry them). */
+static const cbm_gbuf_node_t *rust_file_item(const cbm_pipeline_ctx_t *ctx, const char *file,
+                                             const char *name, rust_pick_kind_t kind) {
+    const cbm_gbuf_node_t **hits = NULL;
+    int n = 0;
+    const cbm_gbuf_node_t *best = NULL;
+    if (cbm_gbuf_find_by_name(ctx->gbuf, name, &hits, &n) != 0) {
+        return NULL;
+    }
+    for (int i = 0; i < n; i++) {
+        const cbm_gbuf_node_t *cand = hits[i];
+        if (cand->file_path && strcmp(cand->file_path, file) == 0 && cand->label &&
+            !node_is_module_like(cand) && rust_pick_label(cand->label, kind) &&
+            (!best || strcmp(cand->qualified_name, best->qualified_name) < 0)) {
+            best = cand;
+        }
+    }
+    return best;
+}
+
+static const cbm_gbuf_node_t *rust_file_module_node(const cbm_pipeline_ctx_t *ctx,
+                                                    const char *file) {
+    char *qn = cbm_pipeline_fqn_module(ctx->project_name, file);
+    const cbm_gbuf_node_t *node = qn ? cbm_gbuf_find_by_qn(ctx->gbuf, qn) : NULL;
+    free(qn);
+    return node;
+}
+
+/* The file of the child module `name` of the module `file`, or "": beside a
+ * crate root and a mod.rs, else in the directory of the file's name. */
+static std::string rust_child_file(const rust_walk_t *walk, const std::string &file,
+                                   const char *name) {
+    const size_t slash = file.rfind('/');
+    const size_t base = slash == std::string::npos ? 0 : slash + SKIP_ONE;
+    const std::string stem = file.substr(base, file.size() - base - RUST_RS_EXT_LEN);
+    std::string dir = file.substr(0, slash == std::string::npos ? 0 : slash);
+    if (stem != "mod" && stem != "lib" && stem != "main" && file != walk->root_file) {
+        dir = dir.empty() ? stem : dir + "/" + stem;
+    }
+    for (const char *tail : {".rs", "/mod.rs"}) {
+        const std::string rel = std::string(name) + tail;
+        if (rust_file_indexed(walk->ctx, dir.c_str(), rel.c_str())) {
+            return dir.empty() ? rel : dir + "/" + rel;
+        }
+    }
+    return {};
+}
+
+static const cbm_gbuf_node_t *rust_walk(rust_walk_t *walk, const std::string &file,
+                                        const char *const *seg, int n, bool glob);
+
+/* What the module `file` imports under the name seg[0], followed by the rest
+ * of the path. A name bound by several globs with different answers has none. */
+static const cbm_gbuf_node_t *rust_walk_imports(rust_walk_t *walk, const std::string &file,
+                                                const char *const *seg, int n, bool glob) {
+    const cbm_gbuf_t *gbuf = walk->ctx->gbuf;
+    char *qn = cbm_pipeline_fqn_compute(walk->ctx->project_name, file.c_str(), "__file__");
+    const cbm_gbuf_node_t *node = qn ? cbm_gbuf_find_by_qn(gbuf, qn) : NULL;
+    free(qn);
+    const cbm_gbuf_edge_t **edges = NULL;
+    int count = 0;
+    if (!node ||
+        cbm_gbuf_find_edges_by_source_type(gbuf, node->id, "IMPORTS", &edges, &count) != 0) {
+        return NULL;
+    }
+    const bool last = n == SKIP_ONE && !glob;
+    const cbm_gbuf_node_t *found = NULL;
+    for (const bool star : {false, true}) {
+        for (int i = 0; i < count; i++) {
+            const cbm_gbuf_node_t *target = cbm_gbuf_find_by_id(gbuf, edges[i]->target_id);
+            if (!target || !target->file_path || !ends_with(target->file_path, ".rs") ||
+                import_edge_name(edges[i]) != (star ? "*" : seg[0])) {
+                continue;
+            }
+            const cbm_gbuf_node_t *hit = NULL;
+            if (star) {
+                hit = node_is_module_like(target) ? rust_walk(walk, target->file_path, seg, n, glob)
+                                                  : NULL;
+            } else if (last) {
+                hit = target;
+            } else if (node_is_module_like(target)) {
+                hit = rust_walk(walk, target->file_path, seg + SKIP_ONE, n - SKIP_ONE, glob);
+            } else if (cbm_label_is_type_like(target->label)) {
+                hit = target;
+            }
+            if (found && hit && hit != found) {
+                return NULL;
+            }
+            found = hit ? hit : found;
+        }
+        if (found) {
+            return found;
+        }
+    }
+    return NULL;
+}
+
+/* The node the path seg[0..n) names when it is read in the module `file`. An
+ * associated item or an enum variant is its type; a glob names the module. */
+static const cbm_gbuf_node_t *rust_walk(rust_walk_t *walk, const std::string &file,
+                                        const char *const *seg, int n, bool glob) {
+    const cbm_pipeline_ctx_t *ctx = walk->ctx;
+    if (n == 0) {
+        return glob ? rust_file_module_node(ctx, file.c_str()) : NULL;
+    }
+    if (walk->steps.size() >= RUST_WALK_MAX ||
+        std::any_of(walk->steps.begin(), walk->steps.end(),
+                    [&](const rust_walk_step_t &s) { return s.left == n && s.file == file; })) {
+        return NULL;
+    }
+    walk->steps.push_back({file, n});
+
+    const bool last = n == SKIP_ONE && !glob;
+    const cbm_gbuf_node_t *item =
+        rust_file_item(ctx, file.c_str(), seg[0], last ? RUST_PICK_ITEM : RUST_PICK_TYPE);
+    if (last && item) {
+        return item;
+    }
+    const std::string child = rust_child_file(walk, file, seg[0]);
+    if (!child.empty()) {
+        return last ? rust_file_module_node(ctx, child.c_str())
+                    : rust_walk(walk, child, seg + SKIP_ONE, n - SKIP_ONE, glob);
+    }
+    if (!item && last) {
+        item = rust_file_item(ctx, file.c_str(), seg[0], RUST_PICK_VALUE);
+    }
+    if (!item) {
+        item = rust_walk_imports(walk, file, seg, n, glob);
+    }
+    if (!item && !last && !glob) { /* `mod sealed { pub struct Conn; }` in this file */
+        item = rust_file_item(ctx, file.c_str(), seg[n - SKIP_ONE], RUST_PICK_ITEM);
+    }
+    return item;
+}
+
+/* The type a scoped path ends in, when neither its module nor what that module
+ * imports shows it: a `mod` or `pub use` wrapped in a macro (tokio's
+ * `cfg_net! { pub mod unix; }`) leaves nothing to follow. The compiler accepted
+ * the path, so the type is taken when the crate has exactly one of the name and
+ * it lies below the path's first module: `io::unix::AsyncFd` is
+ * `io/async_fd.rs`'s, while `io::Error` is not `time/error.rs`'s but std's.
+ * Functions, macros and modules are not taken: their names repeat what the crate
+ * re-exports from others (`tokio::join!` and `io::join`). */
+static const cbm_gbuf_node_t *rust_crate_type(const cbm_pipeline_ctx_t *ctx, const rust_use_t *u) {
+    const char *name = u->has_leaf ? u->cands[0].name : "";
+    if (name[0] < 'A' || name[0] > 'Z') {
+        return NULL;
+    }
+    const cbm_gbuf_node_t **hits = NULL;
+    int n = 0;
+    const cbm_gbuf_node_t *only = NULL;
+    int common = 0;
+    if (cbm_gbuf_find_by_name(ctx->gbuf, name, &hits, &n) != 0) {
+        return NULL;
+    }
+    for (int i = 0; i < n; i++) {
+        char mod[PKGMAP_PATH_BUF];
+        if (hits[i]->label && rust_pick_label(hits[i]->label, RUST_PICK_TYPE) &&
+            rust_file_module(hits[i]->file_path, u->root, mod, sizeof(mod))) {
+            if (only) {
+                return NULL;
+            }
+            only = hits[i];
+            int extra = 0;
+            rust_module_fit(mod, u->path, u->cands[0].mod_len, &common, &extra);
+        }
+    }
+    return common > 0 ? only : NULL;
+}
+
+/* The target of an import rust_use_resolve has none for. `imports_only`: just
+ * what the re-exports show, without the crate's only type of the name. */
+static const cbm_gbuf_node_t *rust_reexport(const cbm_pipeline_ctx_t *ctx, const char *source_rel,
+                                            const CBMImport *imp, bool imports_only) {
+    rust_use_t u;
+    if (!source_rel || !imp || !imp->module_path || !ends_with(source_rel, ".rs") ||
+        rust_use_scope(ctx, source_rel, imp->module_path, &u) != RUST_USE_SCOPED) {
+        return NULL;
+    }
+    const std::string module(u.path, u.base_len);
+    std::vector<std::string> starts;
+    if (!module.empty()) {
+        starts = {module + ".rs", module + "/mod.rs"};
+    } else if (u.source_is_root) {
+        starts = {strrchr(source_rel, '/') ? strrchr(source_rel, '/') + SKIP_ONE : source_rel};
+    } else {
+        starts = {"lib.rs", "main.rs"};
+    }
+    for (const std::string &start : starts) {
+        if (!rust_file_indexed(ctx, u.root, start.c_str())) {
+            continue;
+        }
+        const std::string file = u.root[0] ? std::string(u.root) + "/" + start : start;
+        rust_walk_t walk = {ctx, u.source_is_root ? file : "", {}};
+        const cbm_gbuf_node_t *hit =
+            rust_walk(&walk, file, u.p.seg + u.from, u.p.n - u.from, u.p.glob);
+        if (hit) {
+            return hit;
+        }
+    }
+    return imports_only ? NULL : rust_crate_type(ctx, &u);
+}
+
+const cbm_gbuf_node_t *cbm_pipeline_rust_reexport(const cbm_pipeline_ctx_t *ctx,
+                                                  const char *source_rel, const CBMImport *imp) {
+    return rust_reexport(ctx, source_rel, imp, false);
+}
+
+int cbm_pipeline_link_rust_reexports(const cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
+                                     int file_count, CBMFileResult *const *results) {
+    struct Pending {
+        int file;
+        const CBMImport *imp;
+        const cbm_gbuf_node_t *source;
+        const cbm_gbuf_node_t *target;
+    };
+    std::vector<Pending> pending;
+    for (int i = 0; i < file_count; i++) {
+        if (files[i].language != CBM_LANG_RUST || !results[i] || results[i]->imports.count == 0) {
+            continue;
+        }
+        char *qn = cbm_pipeline_fqn_compute(ctx->project_name, files[i].rel_path, "__file__");
+        const cbm_gbuf_node_t *source = qn ? cbm_gbuf_find_by_qn(ctx->gbuf, qn) : NULL;
+        for (int j = 0; source && j < results[i]->imports.count; j++) {
+            const CBMImport *imp = &results[i]->imports.items[j];
+            rust_use_t u;
+            if (imp->module_path &&
+                rust_use_scope(ctx, files[i].rel_path, imp->module_path, &u) == RUST_USE_SCOPED &&
+                !rust_use_resolve(ctx, files[i].rel_path, qn, &u)) {
+                pending.push_back({i, imp, source, NULL});
+            }
+        }
+        free(qn);
+    }
+    /* A re-export can name a re-export. Each round reads the edges as the round
+     * before left them, so the answer does not depend on the file order. */
+    int linked = 0;
+    bool imports_only = true;
+    for (int round = 0; round < RUST_REEXPORT_ROUNDS && !pending.empty(); round++) {
+        for (Pending &p : pending) {
+            p.target = rust_reexport(ctx, files[p.file].rel_path, p.imp, imports_only);
+        }
+        const size_t before = pending.size();
+        for (const Pending &p : pending) {
+            if (!p.target || p.target == p.source) {
+                continue;
+            }
+            char name[CBM_SZ_128];
+            char props[CBM_SZ_256];
+            cbm_json_escape(name, sizeof(name), p.imp->local_name ? p.imp->local_name : "");
+            int n = snprintf(props, sizeof(props), "{\"local_name\":\"%s\"}", name);
+            cbm_gbuf_set_edge_writer(ctx->gbuf, NULL, files[p.file].rel_path);
+            cbm_gbuf_insert_edge(ctx->gbuf, p.source->id, p.target->id, "IMPORTS",
+                                 cbm_json_props_checked(props, n, sizeof(props)));
+            cbm_gbuf_set_edge_writer(ctx->gbuf, NULL, NULL);
+            linked++;
+        }
+        std::erase_if(pending, [](const Pending &p) { return p.target != NULL; });
+        if (pending.size() == before) {
+            if (!imports_only) {
+                break;
+            }
+            imports_only = false;
+        }
+    }
+    return linked;
+}
+
 /* Language-generic strategies retain their ordering. A PHP `use` that has no
  * declared-namespace answer (a global `use Closure;`, or a run without a
  * complete namespace map) restricts candidates to PHP files BEFORE any winner
@@ -3108,6 +4047,23 @@ static const cbm_gbuf_node_t *resolve_import_strategies(
             resolve_declared_import(ctx, source_rel, source_file_qn, imp, namespace_map);
         if (file) {
             return file;
+        }
+    }
+
+    /* Rust: a `use` path names an item of one crate, never a same-named
+     * definition of another crate (see rust_use_scope). Before Strategy 1,
+     * which reads the path's head as any manifest's package name. */
+    if (src_lang == CBM_LANG_RUST && !php_only) {
+        rust_use_t ru;
+        switch (rust_use_scope(ctx, source_rel, imp->module_path, &ru)) {
+        case RUST_USE_NO_TARGET:
+            return NULL;
+        case RUST_USE_CRATE:
+            return rust_member_lib(ctx, ru.p.seg[0]);
+        case RUST_USE_SCOPED:
+            return rust_use_resolve(ctx, source_rel, source_file_qn, &ru);
+        case RUST_USE_UNSCOPED:
+            break;
         }
     }
 
@@ -3412,21 +4368,8 @@ static const cbm_gbuf_node_t *resolve_import_strategies(
         if (body[0]) {
             char work[1024];
             snprintf(work, sizeof(work), "%s", body);
-            for (;;) {
-                char *rqn = cbm_pipeline_resolve_module(ctx, source_rel, work);
-                const cbm_gbuf_node_t *n = rqn ? cbm_gbuf_find_by_qn(ctx->gbuf, rqn) : NULL;
-                free(rqn);
-                if (n && (!php_only || node_in_php_file(n)) && import_targetable_label(n->label) &&
-                    (!source_file_qn || !n->qualified_name ||
-                     strcmp(n->qualified_name, source_file_qn) != 0)) {
-                    return n;
-                }
-                char *sl = strrchr(work, '/');
-                if (!sl) {
-                    break;
-                }
-                *sl = '\0';
-            }
+            return resolve_module_prefixes(ctx, source_rel, source_file_qn, work, 0, false,
+                                           php_only);
         }
     }
 

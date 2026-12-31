@@ -157,6 +157,9 @@ static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path, CBMLa
             const cbm_gbuf_node_t *target =
                 cbm_pipeline_resolve_import_node(ctx, rel_path, file_qn, imp, NULL);
             if (!target) {
+                target = cbm_pipeline_rust_reexport(ctx, rel_path, imp);
+            }
+            if (!target) {
                 continue;
             }
             keys[count] =
