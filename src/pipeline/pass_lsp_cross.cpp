@@ -29,6 +29,7 @@
 #include "foundation/constants.h"
 #include "foundation/hash_table.h"
 #include "foundation/log.h"
+#include "foundation/platform.h" /* cbm_safe_getenv */
 #include "foundation/compat_fs.h"
 
 #include <stdint.h>
@@ -2344,7 +2345,7 @@ static bool pxc_build_rust_manifest(const cbm_pipeline_ctx_t *ctx, CBMArena *mar
 }
 
 int cbm_pipeline_pass_lsp_cross(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
-                                int file_count, CBMFileResult **cache) {
+                                int file_count, CBMFileResult **cache, const bool *context_only) {
     if (!ctx || !files || file_count <= 0 || !cache)
         return 0;
 
@@ -2418,7 +2419,7 @@ int cbm_pipeline_pass_lsp_cross(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *
     int per_lang_calls = 0;
 
     for (int i = 0; i < file_count; i++) {
-        if (!cache[i])
+        if (!cache[i] || (context_only && context_only[i]))
             continue;
         CBMLanguage lang = files[i].language;
         if ((lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA) &&
@@ -2721,4 +2722,67 @@ CBMLSPDef *cbm_pxc_filter_defs_for_file(const CBMModuleDefIndex *idx, CBMLSPDef 
     *out_count = n;
     free(selected);
     return out;
+}
+
+/* ── The project as the resolvers see it ─────────────────────────── */
+
+static CBMLanguage pxc_family(CBMLanguage lang) {
+    switch (lang) {
+    case CBM_LANG_C:
+    case CBM_LANG_CUDA:
+        return CBM_LANG_CPP;
+    case CBM_LANG_JAVASCRIPT:
+    case CBM_LANG_TSX:
+        return CBM_LANG_TYPESCRIPT;
+    case CBM_LANG_KOTLIN:
+        return CBM_LANG_JAVA;
+    default:
+        return lang;
+    }
+}
+
+bool cbm_pxc_same_family(CBMLanguage a, CBMLanguage b) {
+    return pxc_family(a) == pxc_family(b);
+}
+
+void cbm_pxc_project_build(cbm_pxc_project_t *out, const cbm_pipeline_ctx_t *ctx,
+                           const cbm_file_info_t *files, int file_count, CBMFileResult **cache) {
+    *out = {};
+    cbm_arena_init(&out->arena);
+    char env[CBM_SZ_16];
+    if (cbm_safe_getenv("CBM_DISABLE_LSP_CROSS", env, sizeof(env), nullptr)) {
+        cbm_log_info("lsp_cross.skipped", "reason", "CBM_DISABLE_LSP_CROSS env set");
+        return;
+    }
+    out->def_modules = (char **)calloc((size_t)file_count + 1, sizeof(char *));
+    if (!out->def_modules) {
+        return;
+    }
+    out->file_count = file_count;
+    out->defs = cbm_pxc_collect_all_defs(ctx, cache, files, file_count, ctx->project_name,
+                                         out->def_modules, &out->def_count);
+    if (!out->defs) {
+        return;
+    }
+    out->index = cbm_pxc_build_module_def_index(out->defs, out->def_count);
+    CBMCrossLspRegistries *r = &out->registries;
+    r->go = cbm_go_build_cross_registry(&out->arena, out->defs, out->def_count);
+    r->python = cbm_py_build_cross_registry(&out->arena, out->defs, out->def_count);
+    r->c = cbm_c_build_cross_registry(&out->arena, out->defs, out->def_count);
+    r->cs = cbm_cs_build_cross_registry(&out->arena, out->defs, out->def_count);
+    r->ts = cbm_ts_build_cross_registry(&out->arena, out->defs, out->def_count);
+    r->java = cbm_java_build_cross_registry(&out->arena, out->defs, out->def_count);
+    /* Rust: built lazily, on the first rust file that sees every definition,
+     * inside cbm_parallel_resolve. */
+}
+
+void cbm_pxc_project_free(cbm_pxc_project_t *project) {
+    cbm_pxc_free_module_def_index(project->index);
+    cbm_arena_destroy(&project->arena);
+    free(project->defs);
+    for (int i = 0; project->def_modules && i < project->file_count; i++) {
+        free(project->def_modules[i]);
+    }
+    free(project->def_modules);
+    *project = {};
 }

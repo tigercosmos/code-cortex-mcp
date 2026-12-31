@@ -23,6 +23,7 @@ enum { CBM_DIR_PERMS = 0755, PL_RING = 4, PL_RING_MASK = 3, PL_SEQ_PASSES = 6, P
 #include "pipeline/artifact.h"
 #include "pipeline/branch_slots.h"
 #include "pipeline/pipeline_internal.h"
+#include "pipeline/file_defs.h"
 #include "pipeline/pass_lsp_cross.h"
 #include "pipeline/worker_pool.h"
 #include "graph_buffer/graph_buffer.h"
@@ -87,6 +88,7 @@ void cbm_pipeline_unlock(void) {
 struct cbm_pipeline {
     char *repo_path;
     char *db_path;
+    std::vector<cbm::FileDefs> *file_defs; /* what this full run stores; NULL before */
     /* Snapshot of the artifact export failure of THIS run (upstream #1665):
      * set only when the post-publish export fails, cleared at run start. The
      * MCP layer reads it to attribute a failed run to artifact export without
@@ -472,6 +474,7 @@ void cbm_pipeline_free(cbm_pipeline_t *p) {
         return;
     }
     cbm_db_lease_release(p->index_lease);
+    delete p->file_defs;
     free(p->repo_path);
     free(p->db_path);
     free(p->project_name);
@@ -1392,7 +1395,32 @@ static int seq_pass_lsp_cross_dispatch(cbm_pipeline_ctx_t *ctx, const cbm_file_i
     if (!ctx || !ctx->result_cache)
         return 0;
     /* Cross-file LSP runs in every mode. */
-    return cbm_pipeline_pass_lsp_cross(ctx, files, file_count, ctx->result_cache);
+    return cbm_pipeline_pass_lsp_cross(ctx, files, file_count, ctx->result_cache, NULL);
+}
+
+/* The files' definitions, for dump_and_persist_hashes to store. */
+static void keep_file_defs(cbm_pipeline_t *p, const cbm_file_info_t *files, int file_count,
+                           CBMFileResult *const *cache) {
+    struct timespec t;
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+    delete p->file_defs;
+    p->file_defs = new std::vector<cbm::FileDefs>(cbm::pack_file_defs(files, file_count, cache));
+    cbm_log_info("pass.timing", "pass", "file_defs", "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
+}
+
+void cbm_pipeline_release_seq_cross(cbm_pipeline_ctx_t *ctx) {
+    if (ctx->seq_cross_arena_live) {
+        cbm_arena_destroy(&ctx->seq_cross_arena);
+        ctx->seq_cross_arena_live = false;
+    }
+    if (ctx->seq_cross_def_modules) {
+        for (int i = 0; i < ctx->seq_cross_def_module_count; i++) {
+            free(ctx->seq_cross_def_modules[i]);
+        }
+        free(ctx->seq_cross_def_modules);
+        ctx->seq_cross_def_modules = NULL;
+        ctx->seq_cross_def_module_count = 0;
+    }
 }
 
 /* Run the sequential pipeline path: definitions, k8s, lsp_cross, calls, usages, semantic. */
@@ -1447,6 +1475,9 @@ static int run_sequential_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
         cbm_pipeline_infra_routes(p->gbuf, files, seq_cache, file_count);
     }
     if (seq_cache) {
+        if (rc == 0) {
+            keep_file_defs(p, files, file_count, seq_cache);
+        }
         for (int i = 0; i < file_count; i++) {
             if (seq_cache[i]) {
                 cbm_free_result(seq_cache[i]);
@@ -1459,18 +1490,7 @@ static int run_sequential_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
      * borrowed registry-owned strings that the calls pass read above. The
      * module-QN strings the registries borrow (parked on the ctx by the pass
      * for exactly this lifetime) go with them. */
-    if (ctx->seq_cross_arena_live) {
-        cbm_arena_destroy(&ctx->seq_cross_arena);
-        ctx->seq_cross_arena_live = false;
-    }
-    if (ctx->seq_cross_def_modules) {
-        for (int i = 0; i < ctx->seq_cross_def_module_count; i++) {
-            free(ctx->seq_cross_def_modules[i]);
-        }
-        free(ctx->seq_cross_def_modules);
-        ctx->seq_cross_def_modules = NULL;
-        ctx->seq_cross_def_module_count = 0;
-    }
+    cbm_pipeline_release_seq_cross(ctx);
     /* Destroy this thread's TLS parser: the sequential path parses on the
      * CALLING thread (usually main), and a parser left alive here was
      * allocated in the current tree-sitter allocator epoch. A later
@@ -1576,72 +1596,20 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
      * on large TS projects — see #340/#344); with cross-LSP off, all_defs
      * stays NULL and the fused resolver simply no-ops cross-file resolution
      * (per-file LSP already ran during extract). */
-    char cbm_lsp_cross_env[CBM_SZ_16];
-    const bool run_cross_lsp = cbm_safe_getenv("CBM_DISABLE_LSP_CROSS", cbm_lsp_cross_env,
-                                               sizeof(cbm_lsp_cross_env), nullptr) == nullptr;
-    if (!run_cross_lsp) {
-        cbm_log_info("lsp_cross.skipped", "reason", "CBM_DISABLE_LSP_CROSS env set");
-    }
-    char **def_modules = NULL;
-    int def_count = 0;
-    CBMLSPDef *all_defs = NULL;
-    if (run_cross_lsp) {
-        def_modules = (char **)calloc((size_t)file_count, sizeof(char *));
-        all_defs = def_modules
-                       ? cbm_pxc_collect_all_defs(ctx, cache, files, file_count, ctx->project_name,
-                                                  def_modules, &def_count)
-                       : NULL;
-    }
-    /* Build inverted index: module_qn → defs. The fused resolve_worker
-     * uses this to filter the global all_defs[] down to just the defs
-     * each file actually needs (own_module + imported modules) — the
-     * gopls "package summary" pattern. Drops per-file registry build
-     * cost from O(all_defs) to O(relevant_defs), typically 50-100×
-     * smaller per file. */
-    CBMModuleDefIndex *module_def_index =
-        all_defs ? cbm_pxc_build_module_def_index(all_defs, def_count) : NULL;
-    /* Tier 2 full: pre-build per-language cross-LSP registries.
-     * Built ONCE here; shared READ-ONLY across all files of that language
-     * during resolve. Per-file work is then: parse + AST walk + O(1) lookups
-     * — no registry build, no Phase 1b mutations. Languages added so far:
-     * Go, Python, C/C++, C#, TS/JS, Java. Others (Kotlin, PHP) fall back to
-     * per-file. */
-    CBMArena cross_lsp_arena;
-    cbm_arena_init(&cross_lsp_arena);
-    CBMCrossLspRegistries cross_registries = {0};
-    if (all_defs) {
-        cross_registries.go = cbm_go_build_cross_registry(&cross_lsp_arena, all_defs, def_count);
-        cross_registries.python =
-            cbm_py_build_cross_registry(&cross_lsp_arena, all_defs, def_count);
-        cross_registries.c = cbm_c_build_cross_registry(&cross_lsp_arena, all_defs, def_count);
-        cross_registries.cs = cbm_cs_build_cross_registry(&cross_lsp_arena, all_defs, def_count);
-        cross_registries.ts = cbm_ts_build_cross_registry(&cross_lsp_arena, all_defs, def_count);
-        cross_registries.java =
-            cbm_java_build_cross_registry(&cross_lsp_arena, all_defs, def_count);
-        /* Rust: NOT built here. The shared all_defs registry is built LAZILY on the
-         * first NULL-filter rust file (the amplifier files) inside cbm_parallel_resolve
-         * — repos whose rust files all filter to subsets never pay the build/RSS. */
-    }
+    cbm_pxc_project_t cross;
+    cbm_pxc_project_build(&cross, ctx, files, file_count, cache);
     cbm_log_info("pass.timing", "pass", "lsp_cross_prepare", "elapsed_ms",
                  itoa_buf((int)elapsed_ms(*t)));
     log_phase_mem("lsp_cross_prepare");
     cbm_pipeline_mem_profile("lsp_cross_prepare", p->gbuf, cache, file_count);
     cbm_clock_gettime(CLOCK_MONOTONIC, t);
-    rc = cbm_parallel_resolve(ctx, files, file_count, cache, &shared_ids, worker_count, all_defs,
-                              def_count, def_modules, module_def_index, &cross_registries);
+    rc = cbm_parallel_resolve(ctx, files, file_count, cache, &shared_ids, worker_count, cross.defs,
+                              cross.def_count, cross.def_modules, cross.index, &cross.registries);
     cbm_log_info("pass.timing", "pass", "parallel_resolve", "elapsed_ms",
                  itoa_buf((int)elapsed_ms(*t)));
     log_phase_mem("parallel_resolve");
     cbm_pipeline_mem_profile("post_resolve", p->gbuf, cache, file_count);
-    cbm_pxc_free_module_def_index(module_def_index);
-    cbm_arena_destroy(&cross_lsp_arena); /* releases all per-lang registries */
-    free(all_defs);
-    if (def_modules) {
-        for (int i = 0; i < file_count; i++) {
-            free(def_modules[i]);
-        }
-        free(def_modules);
-    }
+    cbm_pxc_project_free(&cross);
     cbm_pipeline_sync_next_id(p->gbuf, &shared_ids);
     /* The sequential calls pass ends with the FastAPI Depends() pass; the
      * parallel resolve does not, so run it here while the results (or the
@@ -1652,6 +1620,9 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
         ctx->result_cache = NULL;
     }
     cbm_pipeline_infra_routes(p->gbuf, files, cache, file_count);
+    if (rc == 0 && !check_cancel(p)) {
+        keep_file_defs(p, files, file_count, cache);
+    }
     for (int i = 0; i < file_count; i++) {
         if (cache[i]) {
             cbm_free_result(cache[i]);
@@ -1735,8 +1706,11 @@ static int try_incremental_or_delete_db(cbm_pipeline_t *p, cbm_file_info_t *file
             cbm_log_info("pipeline.route", "path", "incremental", "stored_hashes",
                          itoa_buf(hash_count));
             int rc = cbm_pipeline_run_incremental(p, db_path, files, file_count);
-            free(db_path);
-            return rc;
+            if (rc != CBM_INCREMENTAL_NEEDS_FULL) {
+                free(db_path);
+                return rc;
+            }
+            cbm_log_info("pipeline.route", "path", "file_defs_reindex");
         } else if (hash_count > 0) {
             cbm_log_info("pipeline.route", "path", "mode_change_reindex", "stored_hashes",
                          itoa_buf(hash_count), "discovered", itoa_buf(file_count));
@@ -1866,6 +1840,11 @@ static int dump_and_persist_hashes(cbm_pipeline_t *p, const cbm_file_info_t *fil
                           p->project_name);
         }
         CBM_PROF_END_N("persist", "4_file_hashes", t_fh, file_count);
+
+        if (p->file_defs && !cbm::save_file_defs(hash_store, p->project_name, *p->file_defs)) {
+            /* The next update finds them missing and takes the full route. */
+            cbm_log_error("pipeline.err", "phase", "persist_file_defs", "project", p->project_name);
+        }
 
         /* Coverage rows (#963): a full run's file_errors plus the by-design
          * discovery exclusions are the complete coverage truth for the

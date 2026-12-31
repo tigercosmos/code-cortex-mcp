@@ -17392,7 +17392,8 @@ static const ParityFile g_parity_files[] = {
 
 typedef std::map<std::string, int> ParityGraph;
 
-/* Every node ("label qn") and every edge ("type source -> target") but CALLS. */
+/* Every node ("label qn") and every edge ("type source -> target") but the
+ * similarity scores. */
 static ParityGraph parity_graph(const std::string &db_path) {
     ParityGraph graph;
     sqlite3 *db = NULL;
@@ -17401,7 +17402,7 @@ static ParityGraph parity_graph(const std::string &db_path) {
              {"SELECT label || ' ' || qualified_name FROM nodes",
               "SELECT e.type || ' ' || s.qualified_name || ' -> ' || t.qualified_name FROM edges e "
               "JOIN nodes s ON s.id=e.source_id JOIN nodes t ON t.id=e.target_id "
-              "WHERE e.type NOT IN ('CALLS','SIMILAR_TO','SEMANTICALLY_RELATED')",
+              "WHERE e.type NOT IN ('SIMILAR_TO','SEMANTICALLY_RELATED')",
               "SELECT 'INVALID ' || id FROM edges WHERE NOT json_valid(properties)"}) {
             sqlite3_stmt *st = NULL;
             if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK) {
@@ -17595,6 +17596,161 @@ TEST(incremental_update_matches_full_index_sequential) {
 
 TEST(incremental_update_matches_full_index_parallel) {
     ASSERT_EQ(parity_failures(40), 0);
+    PASS();
+}
+
+/* Calls that only the types of ANOTHER file resolve, per language: an update
+ * reads the edited file alone, so it needs the stored definitions of the rest.
+ * Each callee name has two candidates, which a guess by name cannot tell apart. */
+static const ParityFile g_typed_call_files[] = {
+    {"go/go.mod", "module ex\n\ngo 1.21\n"},
+    {"go/d/d.go", "package d\n\ntype Disk struct{}\n\nfunc (d *Disk) Flush() {}\n\n"
+                  "type Mem struct{}\n\nfunc (m *Mem) Flush() {}\n\n"
+                  "type Pair struct {\n\tA *Disk\n\tB *Mem\n}\n"},
+    {"go/u/u.go", "package u\n\nimport \"ex/d\"\n\nfunc Use(p *d.Pair) {\n\tp.B.Flush()\n}\n"},
+    {"py/shapes.py", "class Disk:\n    def flush(self):\n        return 1\n\n\n"
+                     "class Mem:\n    def flush(self):\n        return 2\n\n\n"
+                     "def other():\n    return Disk()\n"},
+    {"py/use.py", "from py.shapes import Mem\n\n\ndef use():\n    m = Mem()\n    m.flush()\n"},
+    {"cc/s.h", "class Disk { public: void Sync(); };\nclass Mem { public: void Sync(); };\n"
+               "struct Pair { Disk *a; Mem *b; };\n"},
+    {"cc/s.cc", "#include \"s.h\"\nvoid Disk::Sync() {}\nvoid Mem::Sync() {}\n"},
+    {"cc/u.cc", "#include \"s.h\"\nvoid UseMem(Mem *m) { m->Sync(); }\n"},
+    {"ts/s.ts", "export class Disk { drop() { return 1; } }\n"
+                "export class Mem { drop() { return 2; } }\n"
+                "export function open(): Mem { return new Mem(); }\n"},
+    {"ts/u.ts", "import { open } from './s';\nexport function useIt() { const m = open(); m.drop(); }\n"},
+    {"jv/Disk.java", "package jv;\npublic class Disk { public void close2() {} }\n"},
+    {"jv/Mem.java", "package jv;\npublic class Mem { public void close2() {} }\n"},
+    {"jv/Pair.java", "package jv;\npublic class Pair { public Mem mem() { return new Mem(); } }\n"},
+    {"jv/Use.java",
+     "package jv;\npublic class Use { void go(Mem m) { m.close2(); } }\n"},
+};
+
+static int typed_call_failures(int pad_files) {
+    ParityRepo repo(pad_files);
+    for (const ParityFile &f : g_typed_call_files) {
+        repo.put(f.path, f.text);
+    }
+    if (repo.index(repo.base_db) != 0) {
+        return -1;
+    }
+    ParityGraph graph = parity_graph(repo.base_db);
+    int bad = 0;
+    for (const char *part : {"Use -> ", ".use -> ", "UseMem -> ", "useIt -> ", "Use.go -> "}) {
+        bool typed = false;
+        for (const auto &item : graph) {
+            typed = typed || (item.first.rfind("CALLS ", 0) == 0 &&
+                              item.first.find(part) != std::string::npos &&
+                              item.first.find(".Mem.") != std::string::npos);
+        }
+        if (!typed) {
+            printf("    the base graph has no typed call '%s Mem'\n", part);
+            bad++;
+        }
+    }
+    for (const ParityFile &f : g_typed_call_files) {
+        if (strcmp(f.path, "go/go.mod") == 0) {
+            continue;
+        }
+        bool hash = strcmp(strrchr(f.path, '.'), ".py") == 0;
+        repo.put(f.path, std::string(f.text) + (hash ? "# edited\n" : "// edited\n"));
+        bad += repo.diff(f.path, &graph) != 0;
+        repo.put(f.path, f.text);
+    }
+    return bad;
+}
+
+TEST(incremental_update_keeps_typed_calls_sequential) {
+    ASSERT_EQ(typed_call_failures(0), 0);
+    PASS();
+}
+
+TEST(incremental_update_keeps_typed_calls_parallel) {
+    ASSERT_EQ(typed_call_failures(40), 0);
+    PASS();
+}
+
+static std::atomic<int> g_defs_full_route{0};
+static void file_defs_route_sink(const char *line) {
+    if (line && strstr(line, "path=file_defs_reindex")) {
+        g_defs_full_route.fetch_add(1);
+    }
+}
+
+/* An update whose stored definitions are gone or damaged must not resolve
+ * without them: it takes the full route, keeps the ADR, and stores them again.
+ * A second update is incremental. So is one of a file no record is needed for. */
+TEST(incremental_update_without_stored_definitions_rebuilds) {
+    ParityRepo repo(0);
+    for (const ParityFile &f : g_typed_call_files) {
+        repo.put(f.path, f.text);
+    }
+    ASSERT_EQ(repo.index(repo.base_db), 0);
+    cbm_store_t *st = cbm_store_open_path(repo.base_db.c_str());
+    ASSERT_NOT_NULL(st);
+    char *project = cbm_project_name_from_path(repo.src.c_str());
+    int adr_rc = cbm_store_adr_store(st, project, "KEEP-THIS-ADR");
+    cbm_store_close(st);
+    ASSERT_EQ(adr_rc, CBM_STORE_OK);
+    static const struct {
+        const char *damage;
+        const char *edit;
+        int full;
+    } cases[] = {
+        {"DELETE FROM file_defs WHERE rel_path='go/d/d.go'", "go/u/u.go", 1},
+        {"UPDATE file_defs SET data=zeroblob(length(data)) WHERE rel_path='go/d/d.go'", "go/u/u.go",
+         1},
+        {"UPDATE file_defs SET raw_len=raw_len+1 WHERE rel_path='go/d/d.go'", "go/u/u.go", 1},
+        {"UPDATE file_defs SET raw_len=2147483647 WHERE rel_path='go/d/d.go'", "go/u/u.go", 1},
+        {"DELETE FROM file_defs WHERE rel_path='go/d/d.go'", "py/use.py", 0},
+        {"SELECT 1", "go/u/u.go", 0},
+    };
+    int bad = 0;
+    int n = 0;
+    for (const auto &c : cases) {
+        std::string db = repo.root + "/damaged" + std::to_string(n++) + ".db";
+        std::ofstream(db, std::ios::binary)
+            << std::ifstream(repo.base_db, std::ios::binary).rdbuf();
+        sqlite3 *h = NULL;
+        ASSERT_EQ(sqlite3_open(db.c_str(), &h), SQLITE_OK);
+        ASSERT_EQ(sqlite3_exec(h, c.damage, NULL, NULL, NULL), SQLITE_OK);
+        sqlite3_close(h);
+        for (const ParityFile &f : g_typed_call_files) {
+            if (strcmp(f.path, c.edit) == 0) {
+                repo.put(f.path, std::string(f.text) + (strstr(f.path, ".py") ? "#e\n" : "//e\n"));
+            }
+        }
+        g_defs_full_route.store(0);
+        CBMLogLevel level = cbm_log_get_level();
+        cbm_log_set_level(CBM_LOG_INFO);
+        cbm_log_set_sink(file_defs_route_sink);
+        int rc = repo.index(db);
+        cbm_log_set_sink(NULL);
+        cbm_log_set_level(level);
+        cbm_adr_t adr = {};
+        st = cbm_store_open_path(db.c_str());
+        bool adr_kept = st && cbm_store_adr_get(st, project, &adr) == CBM_STORE_OK && adr.content &&
+                        strcmp(adr.content, "KEEP-THIS-ADR") == 0;
+        cbm_store_adr_free(&adr);
+        cbm_store_close(st);
+        ParityGraph graph = parity_graph(db);
+        bool typed = false;
+        for (const auto &item : graph) {
+            typed = typed || (item.first.rfind("CALLS ", 0) == 0 &&
+                              item.first.find("Mem.Flush") != std::string::npos);
+        }
+        if (rc != 0 || g_defs_full_route.load() != c.full || !adr_kept || !typed) {
+            printf("    %s: rc=%d full=%d adr=%d typed=%d\n", c.damage, rc,
+                   g_defs_full_route.load(), adr_kept, typed);
+            bad++;
+        }
+        for (const ParityFile &f : g_typed_call_files) {
+            repo.put(f.path, f.text);
+        }
+    }
+    free(project);
+    ASSERT_EQ(bad, 0);
     PASS();
 }
 
@@ -22781,6 +22937,9 @@ SUITE(pipeline) {
     RUN_TEST(incremental_stem_mark_change_rebuilds);
     RUN_TEST(incremental_update_matches_full_index_sequential);
     RUN_TEST(incremental_update_matches_full_index_parallel);
+    RUN_TEST(incremental_update_keeps_typed_calls_sequential);
+    RUN_TEST(incremental_update_keeps_typed_calls_parallel);
+    RUN_TEST(incremental_update_without_stored_definitions_rebuilds);
 #ifdef _WIN32
     RUN_TEST(pipeline_lease_windows_ambiguous_missing_and_replaced_names);
     RUN_TEST(pipeline_lease_windows_extended_component_is_not_retargeted);

@@ -58,8 +58,10 @@ typedef struct cbm_store cbm_store_t;
  *     Python writes and references kept in their own scope, package re-exports
  *     followed; Go calls on foreign receivers and declared gRPC services;
  *     `written_by` on edges their source's file did not write, Folder chains
- *     without gaps (2026-12-30 upstream sync). */
-#define CBM_INDEX_FORMAT_VERSION 8
+ *     without gaps (2026-12-30 upstream sync).
+ * 9 = the file_defs table: an incremental update resolves against the
+ *     definitions of the unchanged files. */
+#define CBM_INDEX_FORMAT_VERSION 9
 
 /* ── Data structures ────────────────────────────────────────────── */
 
@@ -664,6 +666,26 @@ int cbm_store_coverage_get(cbm_store_t *s, const char *project, cbm_coverage_row
 void cbm_store_coverage_shadow_project(char *dst, size_t dstsz, const char *project);
 
 void cbm_store_free_coverage(cbm_coverage_row_t *rows, int count);
+
+/* ── Stored definitions of a file ───────────────────────────────── */
+
+/* One opaque record per file (src/pipeline/file_defs.h). `data` is borrowed. */
+typedef struct {
+    const char *rel_path;
+    const void *data;
+    int len;
+    int raw_len; /* of the uncompressed record */
+} cbm_file_defs_row_t;
+
+/* Replace the project's records in one transaction. */
+int cbm_store_file_defs_replace(cbm_store_t *s, const char *project,
+                                const cbm_file_defs_row_t *rows, int count);
+
+/* Call `fn` for each record, in rel_path order; what it gets is borrowed. */
+typedef void (*cbm_file_defs_fn)(const char *rel_path, const void *data, int len, int raw_len,
+                                 void *userdata);
+int cbm_store_file_defs_each(cbm_store_t *s, const char *project, cbm_file_defs_fn fn,
+                             void *userdata);
 
 /* ── Search ─────────────────────────────────────────────────────── */
 

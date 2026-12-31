@@ -846,8 +846,12 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
 /* Cross-file LSP type-aware call resolution pass. Augments per-file
  * resolved_calls with cross-file resolutions before call edges are emitted.
  * Implementation: src/pipeline/pass_lsp_cross.c. */
+/* Files marked in `context_only` (NULL = none) give their definitions and are
+ * not resolved themselves. The caller releases what the results borrow with
+ * cbm_pipeline_release_seq_cross once the calls pass is done. */
 int cbm_pipeline_pass_lsp_cross(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
-                                int file_count, CBMFileResult **cache);
+                                int file_count, CBMFileResult **cache, const bool *context_only);
+void cbm_pipeline_release_seq_cross(cbm_pipeline_ctx_t *ctx);
 
 /* Sub-passes called from pass_calls: pattern-based edge extraction */
 void cbm_pipeline_pass_fastapi_depends(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
@@ -947,6 +951,9 @@ int cbm_scan_project_env_urls_excluded(const char *root_path, cbm_env_binding_t 
 /* Run incremental re-index on an existing disk DB.
  * Classifies files by mtime+size, deletes changed nodes, re-parses changed
  * files, merges into disk DB. Returns 0 on success. */
+/* Returned when the database lacks the stored definitions of an unchanged file
+ * (file_defs.h). Nothing was written; the caller takes the full route. */
+enum { CBM_INCREMENTAL_NEEDS_FULL = 1 };
 int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_file_info_t *files,
                                  int file_count);
 

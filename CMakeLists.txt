@@ -369,6 +369,7 @@ cbm_add_cxx_library(cbm_pipeline  SOURCES
     src/pipeline/registry.cpp
     src/pipeline/pipeline.cpp
     src/pipeline/result_snapshot.cpp
+    src/pipeline/file_defs.cpp
     src/pipeline/result_store.cpp
     src/pipeline/pipeline_incremental.cpp
     src/pipeline/branch_slots.cpp

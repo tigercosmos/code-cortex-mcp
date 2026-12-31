@@ -383,35 +383,55 @@ CBMFileResult *decode_result_snapshot(std::span<const std::byte> input, size_t m
     return decode_impl(input, max_bytes, error, max_arena_capacity, CBM_ARENA_DEFAULT_BLOCK_SIZE);
 }
 
+/* What both projections keep. The definitions live in `definitions`, the rest
+ * is borrowed from `result`. */
+static CBMFileResult project_definitions(const CBMFileResult &result,
+                                         std::vector<CBMDefinition> &definitions) {
+    CBMFileResult summary = {};
+    definitions.reserve(result.defs.count);
+    for (int i = 0; i < result.defs.count; ++i) {
+        const auto &src = result.defs.items[i];
+        CBMDefinition def = {};
+        def.name = src.name;
+        def.qualified_name = src.qualified_name;
+        def.label = src.label;
+        def.parent_class = src.parent_class;
+        def.return_type = src.return_type;
+        def.declaration_key = src.declaration_key;
+        def.alias_target = src.alias_target;
+        def.value_type = src.value_type;         /* Go package-level value type */
+        def.go_embedded = src.go_embedded;       /* Go struct embedded types */
+        def.go_type_params = src.go_type_params; /* Go type parameter names */
+        def.param_types = src.param_types;
+        def.base_classes = src.base_classes;
+        definitions.push_back(def);
+    }
+    summary.defs = {definitions.data(), result.defs.count, result.defs.count};
+    summary.module_qn = result.module_qn;
+    summary.namespace_name = result.namespace_name;
+    summary.imports = result.imports;
+    summary.field_types = result.field_types; /* Python cross-file field fold (#1277) */
+    return summary;
+}
+
+bool encode_definitions_snapshot(const CBMFileResult &result, std::vector<std::byte> &output,
+                                 size_t max_bytes, std::string &error) {
+    std::vector<CBMDefinition> definitions;
+    return encode_result_snapshot(project_definitions(result, definitions), output, max_bytes,
+                                  error);
+}
+
+CBMFileResult *decode_definitions_snapshot(std::span<const std::byte> input, size_t max_bytes,
+                                           std::string &error) {
+    return decode_impl(input, max_bytes, error, SIZE_MAX, 4096);
+}
+
 CBMFileResult *make_registry_summary(const CBMFileResult &result, size_t max_bytes,
                                      std::string &error) {
     try {
-        CBMFileResult summary = {};
         std::vector<CBMDefinition> definitions;
-        definitions.reserve(result.defs.count);
-        for (int i = 0; i < result.defs.count; ++i) {
-            const auto &src = result.defs.items[i];
-            CBMDefinition def = {};
-            def.name = src.name;
-            def.qualified_name = src.qualified_name;
-            def.label = src.label;
-            def.parent_class = src.parent_class;
-            def.return_type = src.return_type;
-            def.declaration_key = src.declaration_key;
-            def.alias_target = src.alias_target;
-            def.value_type = src.value_type;         /* Go package-level value type */
-            def.go_embedded = src.go_embedded;       /* Go struct embedded types */
-            def.go_type_params = src.go_type_params; /* Go type parameter names */
-            def.param_types = src.param_types;
-            def.base_classes = src.base_classes;
-            definitions.push_back(def);
-        }
-        summary.defs = {definitions.data(), result.defs.count, result.defs.count};
-        summary.module_qn = result.module_qn;
-        summary.namespace_name = result.namespace_name;
-        summary.imports = result.imports;
+        CBMFileResult summary = project_definitions(result, definitions);
         summary.channels = result.channels;
-        summary.field_types = result.field_types; /* Python cross-file field fold (#1277) */
         summary.env_accesses = result.env_accesses;
         summary.infra_bindings = result.infra_bindings;
         summary.string_refs = result.string_refs;

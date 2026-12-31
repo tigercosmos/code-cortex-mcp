@@ -125,6 +125,30 @@ typedef struct {
      * LAZILY inside cbm_parallel_resolve (first NULL-filter rust file), not eagerly. */
 } CBMCrossLspRegistries;
 
+/* What the parallel resolve needs of the whole project: every definition, the
+ * index by module and the shared registries. `files` and `cache` are the
+ * project in discovery order. A full index passes all its results, an
+ * incremental update the changed files' results among the stored definitions
+ * of the others (file_defs.h). `cache` must outlive `out`. With
+ * CBM_DISABLE_LSP_CROSS set, or no definition at all, `out` stays empty and the
+ * cross-file step does nothing. */
+typedef struct {
+    CBMLSPDef *defs;
+    int def_count;
+    char **def_modules; /* per entry of `files` */
+    int file_count;
+    CBMModuleDefIndex *index;
+    CBMArena arena; /* owns the registries */
+    CBMCrossLspRegistries registries;
+} cbm_pxc_project_t;
+
+void cbm_pxc_project_build(cbm_pxc_project_t *out, const cbm_pipeline_ctx_t *ctx,
+                           const cbm_file_info_t *files, int file_count, CBMFileResult **cache);
+void cbm_pxc_project_free(cbm_pxc_project_t *project);
+
+/* Whether a file of language `a` can be resolved against definitions of `b`. */
+bool cbm_pxc_same_family(CBMLanguage a, CBMLanguage b);
+
 /* Per-file registry-build cost: how many defs the per-file cross-LSP path
  * actually registered, and how often the module filter failed. */
 void cbm_pxc_filter_stats(uint64_t *defs_registered, uint64_t *build_files, uint64_t *filter_files,

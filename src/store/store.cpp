@@ -394,6 +394,15 @@ static int init_schema(cbm_store_t *s) {
         "  kind TEXT NOT NULL,"
         "  detail TEXT DEFAULT '',"
         "  PRIMARY KEY (project, rel_path, kind)"
+        ");"
+        /* What each file defines, for the cross-file resolution of an
+         * incremental update (src/pipeline/file_defs.h). */
+        "CREATE TABLE IF NOT EXISTS file_defs ("
+        "  project TEXT NOT NULL,"
+        "  rel_path TEXT NOT NULL,"
+        "  raw_len INTEGER NOT NULL,"
+        "  data BLOB NOT NULL,"
+        "  PRIMARY KEY (project, rel_path)"
         ");";
 
     int rc = exec_sql(s, ddl);
@@ -3384,6 +3393,71 @@ void cbm_store_free_coverage(cbm_coverage_row_t *rows, int count) {
         free((char *)rows[i].detail);
     }
     free(rows);
+}
+
+/* ── Stored definitions of a file ───────────────────────────────── */
+
+int cbm_store_file_defs_replace(cbm_store_t *s, const char *project,
+                                const cbm_file_defs_row_t *rows, int count) {
+    if (!s || !s->db || !project || exec_sql(s, "BEGIN;") != CBM_STORE_OK) {
+        return CBM_STORE_ERR;
+    }
+    sqlite3_stmt *del = NULL;
+    sqlite3_stmt *ins = NULL;
+    bool ok = sqlite3_prepare_v2(s->db, "DELETE FROM file_defs WHERE project = ?1;", CBM_NOT_FOUND,
+                                 &del, NULL) == SQLITE_OK &&
+              sqlite3_prepare_v2(s->db,
+                                 "INSERT OR REPLACE INTO file_defs (project, rel_path, raw_len, "
+                                 "data) VALUES (?1, ?2, ?3, ?4);",
+                                 CBM_NOT_FOUND, &ins, NULL) == SQLITE_OK;
+    if (ok) {
+        bind_text(del, SKIP_ONE, project);
+        ok = sqlite3_step(del) == SQLITE_DONE;
+    }
+    for (int i = 0; ok && i < count; i++) {
+        bind_text(ins, SKIP_ONE, project);
+        bind_text(ins, ST_COL_2, rows[i].rel_path);
+        sqlite3_bind_int(ins, ST_COL_3, rows[i].raw_len);
+        /* A zero-length blob, not NULL, for a file that gave no result. */
+        sqlite3_bind_blob(ins, CBM_SZ_4, rows[i].len > 0 ? rows[i].data : "", rows[i].len,
+                          SQLITE_STATIC);
+        ok = sqlite3_step(ins) == SQLITE_DONE;
+        sqlite3_reset(ins);
+    }
+    if (!ok) {
+        store_set_error_sqlite(s, "file_defs replace");
+    }
+    sqlite3_finalize(del);
+    sqlite3_finalize(ins);
+    if (!ok) {
+        (void)exec_sql(s, "ROLLBACK;");
+        return CBM_STORE_ERR;
+    }
+    return exec_sql(s, "COMMIT;");
+}
+
+int cbm_store_file_defs_each(cbm_store_t *s, const char *project, cbm_file_defs_fn fn,
+                             void *userdata) {
+    sqlite3_stmt *stmt = NULL;
+    if (!s || !s->db || !project ||
+        sqlite3_prepare_v2(s->db,
+                           "SELECT rel_path, data, raw_len FROM file_defs WHERE project = ?1 "
+                           "ORDER BY rel_path;",
+                           CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+        return CBM_STORE_ERR;
+    }
+    bind_text(stmt, SKIP_ONE, project);
+    int rc;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        const char *rel_path = (const char *)sqlite3_column_text(stmt, 0);
+        const void *data = sqlite3_column_blob(stmt, SKIP_ONE);
+        int len = sqlite3_column_bytes(stmt, SKIP_ONE);
+        if (rel_path) {
+            fn(rel_path, data ? data : "", len, sqlite3_column_int(stmt, CBM_SZ_2), userdata);
+        }
+    }
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_DONE ? CBM_STORE_OK : CBM_STORE_ERR;
 }
 
 /* ── FindNodesByFileOverlap ─────────────────────────────────────── */
