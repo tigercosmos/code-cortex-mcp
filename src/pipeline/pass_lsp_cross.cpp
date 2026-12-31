@@ -38,6 +38,7 @@
 #include <string.h>
 #include <algorithm>
 #include <filesystem>
+#include <map>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -1601,6 +1602,174 @@ static const char *pxc_go_identities(CBMArena *arena, const CBMDefinition *src,
     return out;
 }
 
+/* The names a Python package has because its __init__.py imports them
+ * (`from ._client import Client`, `from .models import *`): `pkg.Client` is
+ * defined in another module, so no definition carries that QN. Each becomes a
+ * CBMLSPDef labelled "Reexport" that points at the definition.
+ *
+ * Read from the IMPORTS edges of the __init__.py, which name the definition
+ * itself, also through other packages (cbm_pipeline_import_order). An edge to
+ * a module or a package under its own name is a star import or `from . import
+ * mod`, which look alike there: the public top-level names of that module are
+ * taken, except where the package has a node of that name. For `from . import
+ * mod` they are too many, but no program that runs spells them. An explicit
+ * import goes before a star; two stars that disagree name nothing. */
+class PxcPyExports {
+  public:
+    PxcPyExports(const cbm_gbuf_t *gbuf, const char *project, CBMFileResult **cache,
+                 const cbm_file_info_t *files, int file_count)
+        : gbuf_(gbuf), project_(project), cache_(cache), files_(files) {
+        for (int i = 0; i < file_count; i++) {
+            if (cache[i] && files[i].language == CBM_LANG_PYTHON && is_init(files[i].rel_path)) {
+                inits_.push_back(i);
+            }
+        }
+    }
+
+    /* defs with the re-exports appended; *count grows. The array is unchanged
+     * when it cannot grow. */
+    CBMLSPDef *append(CBMLSPDef *defs, int *count) {
+        if (inits_.empty()) {
+            return defs;
+        }
+        for (int i = 0; i < *count; i++) {
+            const CBMLSPDef &d = defs[i];
+            if (d.lang == CBM_LANG_PYTHON && d.short_name[0] != '_' && is_target(d.label)) {
+                std::string_view qn = d.qualified_name;
+                size_t dot = qn.rfind('.');
+                if (dot != std::string_view::npos && qn.substr(dot + 1) == d.short_name) {
+                    members_[qn.substr(0, dot)].push_back(&d);
+                }
+            }
+        }
+        std::vector<CBMLSPDef> found;
+        for (int fi : inits_) {
+            std::string package = package_qn(files_[fi].rel_path);
+            CBMArena *arena = &cache_[fi]->arena;
+            const char *module = cbm_arena_strdup(arena, package.c_str());
+            for (const auto &[name, target] : of(package)) {
+                std::string qn = package + "." + name;
+                if (!module || !target || cbm_gbuf_find_by_qn(gbuf_, qn.c_str())) {
+                    continue;
+                }
+                CBMLSPDef d = {};
+                d.qualified_name =
+                    cbm_arena_sprintf(arena, "%s" CBM_PY_REEXPORT_SEP "%s", module, name.c_str());
+                d.short_name = cbm_arena_strdup(arena, name.c_str());
+                d.alias_target = cbm_arena_strdup(arena, target);
+                d.label = "Reexport";
+                d.def_module_qn = module;
+                d.lang = CBM_LANG_PYTHON;
+                if (d.qualified_name && d.short_name && d.alias_target) {
+                    found.push_back(d);
+                }
+            }
+        }
+        if (found.empty()) {
+            return defs;
+        }
+        auto *grown =
+            (CBMLSPDef *)realloc(defs, ((size_t)*count + found.size()) * sizeof(CBMLSPDef));
+        if (!grown) {
+            return defs;
+        }
+        std::copy(found.begin(), found.end(), grown + *count);
+        *count += (int)found.size();
+        return grown;
+    }
+
+  private:
+    /* name -> the definition's QN; NULL: two answers. Ordered, so that the
+     * registry does not depend on hashing. */
+    using Names = std::map<std::string, const char *>;
+
+    static bool is_init(const char *rel) {
+        static constexpr std::string_view leaf = "__init__.py";
+        std::string_view path = rel ? rel : "";
+        return path.ends_with(leaf) &&
+               (path.size() == leaf.size() || path[path.size() - leaf.size() - 1] == '/');
+    }
+
+    static bool is_target(const char *label) {
+        return cbm_label_is_type_like(label) || strcmp(label, "Function") == 0;
+    }
+
+    std::string package_qn(const char *init_rel) const {
+        std::string dir = std::filesystem::path(init_rel).parent_path().generic_string();
+        char *qn = cbm_pipeline_fqn_folder(project_, dir.c_str());
+        std::string out = qn ? qn : "";
+        free(qn);
+        return out;
+    }
+
+    const Names &of(const std::string &package) {
+        auto [it, added] = packages_.try_emplace(package);
+        if (!added) {
+            return it->second; /* done, or a cycle: what is known so far */
+        }
+        Names explicit_names;
+        Names star_names;
+        const cbm_gbuf_node_t *folder = cbm_gbuf_find_by_qn(gbuf_, package.c_str());
+        const char **keys = NULL;
+        const char **vals = NULL;
+        int n = 0;
+        if (folder && folder->file_path) {
+            std::string init = std::string(folder->file_path) + "/__init__.py";
+            pxc_build_import_map(gbuf_, project_, init.c_str(), &keys, &vals, &n);
+        }
+        for (int i = 0; i < n; i++) {
+            const cbm_gbuf_node_t *target = cbm_gbuf_find_by_qn(gbuf_, vals[i]);
+            if (!target || !target->label) {
+                continue;
+            }
+            if (is_target(target->label)) {
+                add(explicit_names, keys[i], target->qualified_name);
+                continue;
+            }
+            bool is_package = strcmp(target->label, "Folder") == 0;
+            if ((!is_package && strcmp(target->label, "Module") != 0 &&
+                 strcmp(target->label, "File") != 0) ||
+                strcmp(pxc_last_component(target->qualified_name), keys[i]) != 0) {
+                continue;
+            }
+            auto members = members_.find(target->qualified_name);
+            if (members != members_.end()) {
+                for (const CBMLSPDef *d : members->second) {
+                    add(star_names, d->short_name, d->qualified_name);
+                }
+            }
+            if (is_package) {
+                const Names inner = of(target->qualified_name); /* a copy: of() may rehash */
+                for (const auto &[name, qn] : inner) {
+                    if (name[0] != '_') {
+                        add(star_names, name.c_str(), qn);
+                    }
+                }
+            }
+        }
+        pxc_free_import_map(keys, vals, n);
+        explicit_names.merge(star_names);
+        Names &out = packages_[package];
+        out = std::move(explicit_names);
+        return out;
+    }
+
+    static void add(Names &names, const char *name, const char *qn) {
+        auto [it, added] = names.try_emplace(name, qn);
+        if (!added && (!it->second || !qn || strcmp(it->second, qn) != 0)) {
+            it->second = NULL;
+        }
+    }
+
+    const cbm_gbuf_t *gbuf_;
+    const char *project_;
+    CBMFileResult **cache_;
+    const cbm_file_info_t *files_;
+    std::vector<int> inits_;
+    std::unordered_map<std::string_view, std::vector<const CBMLSPDef *>> members_;
+    std::unordered_map<std::string, Names> packages_;
+};
+
 CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMFileResult **cache,
                                     const cbm_file_info_t *files, int file_count,
                                     const char *project_name, char **def_modules, int *out_count) {
@@ -1722,6 +1891,9 @@ CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMFileResult
     PxcCppIncludes includes(cache, files, file_count);
     pxc_attach_cpp_identity(cache, file_count, defs, idx, def_files, includes);
     PxcCppBases(cache, file_count, defs, idx, def_files, includes).resolve_all();
+    if (ctx && ctx->gbuf) {
+        defs = PxcPyExports(ctx->gbuf, project_name, cache, files, file_count).append(defs, &idx);
+    }
     *out_count = idx;
     return defs;
 }

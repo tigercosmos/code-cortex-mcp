@@ -302,8 +302,32 @@ static void py_bind_dotted_prefixes(PyLSPContext* ctx, const char* qn) {
     }
 }
 
+/* The QN an import binds. The pipeline resolves `from pkg import mod` and
+ * `import pkg.mod` to the package when no node stands for the name; the
+ * import's own path then says which of its modules is meant. */
+static const char* py_import_target(PyLSPContext* ctx, const char* local, const char* qn) {
+    const char* tail = strrchr(qn, '.');
+    if (!tail) return qn;
+    for (int i = 0; ctx->file_imports && i < ctx->file_imports->count; i++) {
+        const CBMImport* imp = &ctx->file_imports->items[i];
+        if (!imp->local_name || !imp->module_path || strcmp(imp->local_name, local) != 0) continue;
+        const char* leaf = strrchr(imp->module_path, '.');
+        if (!leaf || !leaf[1] || strcmp(leaf, tail) == 0) return qn;
+        const char* mod = cbm_arena_sprintf(ctx->arena, "%s%s", qn, leaf);
+        const char* prefix = mod ? cbm_arena_sprintf(ctx->arena, "%s.", mod) : NULL;
+        bool is_module = prefix && !cbm_registry_lookup_type(ctx->registry, qn) &&
+                         !cbm_registry_lookup_func(ctx->registry, qn) &&
+                         !cbm_registry_lookup_type(ctx->registry, mod) &&
+                         !cbm_registry_lookup_func(ctx->registry, mod) &&
+                         cbm_registry_has_func_qn_prefix(ctx->registry, prefix, NULL);
+        return is_module ? mod : qn;
+    }
+    return qn;
+}
+
 /* The type an import binds its local name to. */
 static const CBMType* py_import_type(PyLSPContext* ctx, const char* local, const char* qn) {
+    qn = py_import_target(ctx, local, qn);
     // `from X import Y` binds NAMED(X.Y): attribute resolution upgrades it to
     // the module, class or function the registry holds. An ALIASED binding
     // (`from X import Y as Z`, `import a.b as z`) has a dotted path as well,
@@ -1006,6 +1030,47 @@ static const CBMType* py_substitute_self(PyLSPContext* ctx, const CBMType* t,
     return t;
 }
 
+/* What `mod.attr` names when `mod` is a project module or package: a class, a
+ * function (as registered at its definition, a package's re-exports followed)
+ * or, when neither, a submodule. All fields NULL: nothing known. */
+typedef struct {
+    const CBMRegisteredType* type;
+    const CBMRegisteredFunc* func;
+    const char* module_qn;
+} PyModuleMember;
+
+static PyModuleMember py_module_member(PyLSPContext* ctx, const char* mod, const char* attr) {
+    PyModuleMember m = {NULL, NULL, NULL};
+    if (!mod || !attr) return m;
+    const char* qn = cbm_arena_sprintf(ctx->arena, "%s.%s", mod, attr);
+    m.type = cbm_registry_lookup_type(ctx->registry, qn);
+    if (!m.type) m.func = cbm_registry_lookup_func(ctx->registry, qn);
+    if (m.type || m.func || !qn) return m;
+    const CBMRegisteredType* reexport = cbm_registry_lookup_type(ctx->registry,
+        cbm_arena_sprintf(ctx->arena, "%s" CBM_PY_REEXPORT_SEP "%s", mod, attr));
+    if (reexport && reexport->alias_of) {
+        m.type = cbm_registry_lookup_type(ctx->registry, reexport->alias_of);
+        if (!m.type) m.func = cbm_registry_lookup_func(ctx->registry, reexport->alias_of);
+        return m;
+    }
+    const char* prefix = cbm_arena_sprintf(ctx->arena, "%s.", qn);
+    if (prefix && cbm_registry_has_func_qn_prefix(ctx->registry, prefix, NULL)) m.module_qn = qn;
+    return m;
+}
+
+/* The module `type` is, or NULL. `import pkg` and `from pkg import mod` bind
+ * NAMED(<QN>), as an imported class does (py_import_type); a QN no class and
+ * no function carries is a module's. */
+static const char* py_module_of(const PyLSPContext* ctx, const CBMType* type) {
+    if (type->kind == CBM_TYPE_MODULE) return type->data.module.module_qn;
+    if (type->kind != CBM_TYPE_NAMED) return NULL;
+    const char* qn = type->data.named.qualified_name;
+    if (!qn || cbm_registry_lookup_type(ctx->registry, qn) ||
+        cbm_registry_lookup_func(ctx->registry, qn))
+        return NULL;
+    return qn;
+}
+
 /* If `func_qn` is a registered function, return its return type. When
  * called on a receiver, pass receiver_qn to substitute Self return
  * types; pass NULL otherwise. */
@@ -1301,6 +1366,10 @@ static const CBMType* py_eval_expr_type_uncached(PyLSPContext* ctx, TSNode node)
             }
             if (field_matches == 1 && field_hit) return field_hit;
         }
+        // `pkg.Class`, `pkg.mod`; a function is no value whose type we know.
+        const PyModuleMember m = py_module_member(ctx, py_module_of(ctx, obj_type), attr_name);
+        if (m.type) return cbm_type_named(ctx->arena, m.type->qualified_name);
+        if (m.module_qn) return cbm_type_module(ctx->arena, m.module_qn);
         return cbm_type_unknown();
     }
 
@@ -1525,6 +1594,11 @@ static const CBMType* py_eval_expr_type_uncached(PyLSPContext* ctx, TSNode node)
                 if (f) return py_func_return_type_recv(ctx, f->qualified_name,
                     obj_type->data.named.qualified_name);
             }
+            // `pkg.Class()` is an instance, `pkg.make()` what make declares.
+            const PyModuleMember m =
+                py_module_member(ctx, py_module_of(ctx, obj_type), attr_name);
+            if (m.type) return cbm_type_named(ctx->arena, m.type->qualified_name);
+            if (m.func) return py_func_return_type(ctx, m.func->qualified_name);
         }
         return cbm_type_unknown();
     }
@@ -4592,6 +4666,12 @@ static bool py_def_is_type(const CBMLSPDef* d) {
            strcmp(d->label, "Interface") == 0 || strcmp(d->label, "Protocol") == 0;
 }
 
+/* A re-export is looked up as an alias (py_module_member); its label keeps it
+ * out of every other consumer of the definitions. */
+static bool py_def_is_reexport(const CBMLSPDef* d) {
+    return strcmp(d->label, "Reexport") == 0 && d->alias_target;
+}
+
 static bool py_def_is_func(const CBMLSPDef* d) {
     return strcmp(d->label, "Function") == 0 || strcmp(d->label, "Method") == 0;
 }
@@ -4604,6 +4684,7 @@ static void py_register_def_type(CBMArena* arena, CBMTypeRegistry* reg, CBMLSPDe
     rt.is_interface = d->is_interface ||
         strcmp(d->label, "Interface") == 0 ||
         strcmp(d->label, "Protocol") == 0;
+    if (py_def_is_reexport(d)) rt.alias_of = d->alias_target; /* borrowed */
     rt.embedded_types = py_split_pipe(arena, d->embedded_types);
     if (d->method_names_str && d->method_names_str[0]) {
         rt.method_names = py_split_pipe(arena, d->method_names_str);
@@ -4654,7 +4735,7 @@ static void py_register_lsp_defs(CBMArena* arena, CBMTypeRegistry* reg,
     for (int i = 0; i < def_count; i++) {
         CBMLSPDef* d = &defs[i];
         if (!d->qualified_name || !d->short_name || !d->label) continue;
-        if (py_def_is_type(d)) {
+        if (py_def_is_type(d) || py_def_is_reexport(d)) {
             py_register_def_type(arena, reg, d);
         }
         if (py_def_is_func(d)) {
@@ -4748,7 +4829,7 @@ CBMTypeRegistry* cbm_py_build_cross_registry(
         CBMLSPDef* d = &defs[i];
         if (d->lang != CBM_LANG_PYTHON) continue;
         if (!d->qualified_name || !d->short_name || !d->label) continue;
-        if (py_def_is_type(d)) {
+        if (py_def_is_type(d) || py_def_is_reexport(d)) {
             py_register_def_type(arena, reg, d);
         }
     }

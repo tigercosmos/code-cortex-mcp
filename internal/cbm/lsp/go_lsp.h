@@ -120,7 +120,8 @@ typedef struct {
     int cpp_visible_type_count;
     /* Go only (upstream #2033): raw aliased type text of `type A = B` ("B"),
      * qualified by the registrar against def_module_qn like return_types.
-     * NULL = not an identity alias. */
+     * NULL = not an identity alias. Python, label "Reexport"
+     * (CBM_PY_REEXPORT_SEP): the QN of the class or function meant. */
     const char *alias_target;
     /* Go only (fork-side stand-in for upstream's type_scope identities):
      * "spelling=QN|..." for the package-qualified type spellings this def's

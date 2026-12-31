@@ -17766,6 +17766,68 @@ TEST(python_call_on_declared_return_of_another_file_parallel) {
     PASS();
 }
 
+/* `import pkg; pkg.Client().fetch()`: a class or a function named through the
+ * module object, defined there or re-exported by the package's __init__.py.
+ * wide/decoy.py has every method name too, so no guess by name can answer. */
+static int py_module_member_failures(int pad_files) {
+    return py_typed_call_failures(
+        {{"httpq/_client.py", "class Base:\n    def close(self):\n        return 0\n\n\n"
+                              "class Client(Base):\n    def fetch(self):\n        return 1\n\n"
+                              "    def send(self) -> \"Response\":\n        return Response()\n"
+                              "\n\nclass Response:\n    def body(self):\n        return {}\n"
+                              "\n\ndef get(url) -> Response:\n    return Client().send()\n"
+                              "\n\nclass Session:\n    def __init__(self):\n"
+                              "        self.n = 1\n"},
+         {"httpq/sub/deep.py", "class Deep:\n    def dive(self):\n        return 1\n"},
+         {"httpq/sub/__init__.py", "from .deep import *\n"},
+         {"httpq/two.py", "class Twice:\n    def spin(self):\n        return 1\n"},
+         {"httpq/three.py", "class Twice:\n    def spin(self):\n        return 2\n"},
+         {"httpq/__init__.py", "from ._client import *\nfrom .sub import *\n"
+                               "from .two import *\nfrom .three import *\n"
+                               "from ._client import get as fetch_url\n"
+                               "from ._client import Session\n\n\n"
+                               "def session():\n    return Session()\n"},
+         {"solo.py", "class Client:\n    def fetch(self):\n        return 3\n"},
+         {"wide/decoy.py",
+          "class Client:\n    def fetch(self):\n        return 2\n\n"
+          "    def close(self):\n        return 3\n\n    def send(self):\n        return 4\n"
+          "\n\nclass Response:\n    def body(self):\n        return 1\n\n\n"
+          "class Diver:\n    def dive(self):\n        return 1\n"},
+         {"app.py",
+          "import httpq\nimport httpq as hq\nimport solo\n"
+          "from httpq import _client as mod\n\n\n"
+          "def direct():\n    return httpq.Client().fetch()\n\n\n"
+          "def inherited():\n    c = hq.Client()\n    c.close()\n\n\n"
+          "def returned():\n    return httpq.get('x').body()\n\n\n"
+          "def renamed():\n    r = httpq.fetch_url('x')\n    r.body()\n\n\n"
+          "def star():\n    d = httpq.Deep()\n    d.dive()\n\n\n"
+          "def submodule():\n    return mod.Client().send().body()\n\n\n"
+          "def one_file():\n    return solo.Client().fetch()\n\n\n"
+          "def shadowed(httpq):\n    return httpq.Client().fetch()\n\n\n"
+          "def disagree():\n    return httpq.Twice().spin()\n"}},
+        {"app.direct -> httpq._client.Client.fetch", "!app.direct -> wide.decoy.Client.fetch",
+         "app.inherited -> httpq._client.Base.close", "httpq.session -> httpq._client.Session.__init__",
+         "app.returned -> httpq._client.Response.body",
+         "app.renamed -> httpq._client.Response.body", "app.star -> httpq.sub.deep.Deep.dive",
+         "app.submodule -> httpq._client.Client.send",
+         "app.submodule -> httpq._client.Response.body", "app.one_file -> solo.Client.fetch",
+         "!app.one_file -> httpq._client.Client.fetch",
+         "!app.shadowed -> httpq._client.Client.fetch", "!app.disagree -> httpq.two.Twice.spin",
+         "!app.disagree -> httpq.three.Twice.spin"},
+        {{"app.py", "import httpq\n\n\ndef added():\n    httpq.Client().send().body()\n"}},
+        pad_files);
+}
+
+TEST(python_call_through_a_module_object_sequential) {
+    ASSERT_EQ(py_module_member_failures(0), 0);
+    PASS();
+}
+
+TEST(python_call_through_a_module_object_parallel) {
+    ASSERT_EQ(py_module_member_failures(40), 0);
+    PASS();
+}
+
 static std::atomic<int> g_defs_full_route{0};
 static void file_defs_route_sink(const char *line) {
     if (line && strstr(line, "path=file_defs_reindex")) {
@@ -23036,6 +23098,8 @@ SUITE(pipeline) {
     RUN_TEST(incremental_update_keeps_typed_calls_parallel);
     RUN_TEST(python_call_on_declared_return_of_another_file_sequential);
     RUN_TEST(python_call_on_declared_return_of_another_file_parallel);
+    RUN_TEST(python_call_through_a_module_object_sequential);
+    RUN_TEST(python_call_through_a_module_object_parallel);
     RUN_TEST(incremental_update_without_stored_definitions_rebuilds);
 #ifdef _WIN32
     RUN_TEST(pipeline_lease_windows_ambiguous_missing_and_replaced_names);

@@ -281,6 +281,12 @@ typedef struct {
 bool cbm_batch_py_lsp_cross(CBMArena *arena, CBMBatchPyLSPFile *files, int file_count,
                             CBMResolvedCallArray *out);
 
+/* "<package>" CBM_PY_REEXPORT_SEP "<name>": the QN of a CBMLSPDef labelled
+ * "Reexport", a name the package's __init__.py imports from elsewhere. No
+ * Python name can spell it, so nothing but a lookup of the package's members
+ * finds it. */
+#define CBM_PY_REEXPORT_SEP ".<reexport>."
+
 #ifdef __cplusplus
 }
 #endif
