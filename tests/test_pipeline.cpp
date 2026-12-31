@@ -17708,6 +17708,25 @@ static const ParityFile g_typed_call_files[] = {
     {"jv/Pair.java", "package jv;\npublic class Pair { public Mem mem() { return new Mem(); } }\n"},
     {"jv/Use.java",
      "package jv;\npublic class Use { void go(Mem m) { m.close2(); } }\n"},
+    /* The receiver is what a method of another file returns, a name that only
+     * the scope of that file explains. */
+    {"jw/Mem.java", "package jw;\npublic class Mem { public void close2() {} }\n"},
+    {"jx/Chain.java", "package jx;\nimport jv.Pair;\n"
+                      "public class Chain { void go(Pair p) { p.mem().close2(); } }\n"},
+    {"kv/Store.kt", "package kv\n\n"
+                    "class Disk {\n    fun shut() {}\n    fun turn(): Mem = Mem()\n}\n\n"
+                    "class Mem {\n    fun shut() {}\n    fun turn(): Disk = Disk()\n}\n\n"
+                    "class Pair { fun mem(): Mem? = Mem() }\n"},
+    {"kw/Use.kt", "package kw\n\nimport kv.Pair\n\n"
+                  "class KtChain {\n    fun go(p: Pair) { p.mem()?.shut() }\n"
+                  "    fun both(m: kv.Mem) { m.turn().turn() }\n}\n"},
+    {"cs/Store.cs", "namespace Cs.Data {\n  public class Disk { public void Shut3() {} }\n"
+                    "  public class Mem { public void Shut3() {} }\n"
+                    "  public class Pair {\n    public Mem GetMem() { return new Mem(); }\n"
+                    "    public Task<Mem> LoadMem() { return null; }\n  }\n}\n"},
+    {"cs/Use.cs", "using Cs.Data;\nnamespace Cs.App {\n  public class CsChain {\n"
+                  "    void Go(Pair p) { p.GetMem().Shut3(); }\n"
+                  "    async Task Wait(Pair p) { (await p.LoadMem()).Shut3(); }\n  }\n}\n"},
 };
 
 static int typed_call_failures(int pad_files) {
@@ -17729,6 +17748,33 @@ static int typed_call_failures(int pad_files) {
         }
         if (!typed) {
             printf("    the base graph has no typed call '%s Mem'\n", part);
+            bad++;
+        }
+    }
+    /* The class is the one the declaring file means, not its namesake of
+     * another package. */
+    static const struct {
+        const char *caller;
+        const char *callee;
+    } chained[] = {{".jx.Chain.go -> ", ".jv.Mem.close2"},
+                   {".KtChain.go -> ", ".kv.Store.Mem.shut"},
+                   /* Two typed callees of one name: the first, not a guess. */
+                   {".KtChain.both -> ", ".kv.Store.Mem.turn"},
+                   {".CsChain.Go -> ", ".cs.Store.Mem.Shut3"},
+                   {".CsChain.Wait -> ", ".cs.Store.Mem.Shut3"}};
+    for (const auto &c : chained) {
+        int right = 0;
+        int calls = 0;
+        const char *leaf = strrchr(c.callee, '.');
+        for (const auto &item : graph) {
+            if (item.first.rfind("CALLS ", 0) == 0 &&
+                item.first.find(c.caller) != std::string::npos && item.first.ends_with(leaf)) {
+                calls++;
+                right += item.first.ends_with(c.callee);
+            }
+        }
+        if (calls != 1 || right != 1) {
+            printf("    %s%s: %d calls, %d right\n", c.caller, c.callee, calls, right);
             bad++;
         }
     }

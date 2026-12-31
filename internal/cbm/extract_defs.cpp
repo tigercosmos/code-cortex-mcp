@@ -4736,6 +4736,37 @@ static char *c_declared_return_type(CBMExtractCtx *ctx, TSNode func_node, TSNode
     return out.buf;
 }
 
+/* The declared return type of a Kotlin function, as written: its grammar names no
+ * field for it, so it is the first type after the parameters. NULL for a function
+ * that declares none. */
+static char *kotlin_return_type(CBMExtractCtx *ctx, TSNode func_node) {
+    static const char *const types[] = {"user_type",
+                                        "nullable_type",
+                                        "non_nullable_type",
+                                        "parenthesized_type",
+                                        "function_type",
+                                        "type",
+                                        NULL};
+    bool after_params = false;
+    char *text = NULL;
+    TSTreeCursor cursor = ts_tree_cursor_new(func_node);
+    for (bool ok = ts_tree_cursor_goto_first_child(&cursor); ok && !text;
+         ok = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        TSNode child = ts_tree_cursor_current_node(&cursor);
+        const char *kind = ts_node_type(child);
+        if (strcmp(kind, "function_body") == 0) {
+            break;
+        }
+        if (strcmp(kind, "function_value_parameters") == 0) {
+            after_params = true;
+        } else if (after_params && cbm_kind_in_set(child, (const char **)types)) {
+            text = cbm_node_text(ctx->arena, child, ctx->source);
+        }
+    }
+    ts_tree_cursor_delete(&cursor);
+    return text;
+}
+
 // C++: resolve trailing return type (auto f() -> Type) on a declarator node.
 // Updates def->return_type and def->return_types if trailing type found.
 static void resolve_cpp_trailing_return(CBMArena *a, TSNode func_node, const char *source,
@@ -5625,6 +5656,9 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
             def.return_types = extract_return_types(a, rt, ctx->source, ctx->language);
             break;
         }
+    }
+    if (ctx->language == CBM_LANG_KOTLIN) {
+        def.return_type = kotlin_return_type(ctx, func_node);
     }
 
     // C++: trailing return type (auto f() -> Type)
@@ -7288,6 +7322,9 @@ static void push_method_def(CBMExtractCtx *ctx, TSNode child, TSNode class_node,
                 break;
             }
         }
+    }
+    if (ctx->language == CBM_LANG_KOTLIN) {
+        def.return_type = kotlin_return_type(ctx, child);
     }
 
     // C++: trailing return type (auto method() -> Type)

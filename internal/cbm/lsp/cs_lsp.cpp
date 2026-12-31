@@ -2927,17 +2927,124 @@ void cbm_run_cs_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
 
 /* ── cross-file entry ───────────────────────────────────────────── */
 
-/* Register one batch of CBMLSPDef[] into a registry. Shared by the
- * per-file cross-LSP path and the Tier 2 pre-built registry builder.
+/* A definition that registers as a type. */
+static bool cs_def_is_type(const CBMLSPDef *d) {
+    return d->label && (strcmp(d->label, "Class") == 0 || strcmp(d->label, "Interface") == 0 ||
+                        strcmp(d->label, "Struct") == 0 || strcmp(d->label, "Record") == 0 ||
+                        strcmp(d->label, "Enum") == 0 || strcmp(d->label, "Type") == 0);
+}
+
+/* The registered type a return type written in `d`'s file names, or NULL. The
+ * text is read far from its `using` directives, so the name decides: one
+ * registered type of it, or among namesakes the one that shares more of the
+ * leading QN segments with `d` than any other does. Of the parts of a partial
+ * class (JToken.cs, JToken.Async.cs) it is the one in the file of its name. */
+static const char *cs_cross_type_qn(const CBMTypeRegistry *reg, const CBMLSPDef *d,
+                                    const char *name) {
+    CBMTypeShortIter it;
+    cbm_registry_types_by_short_name(reg, name, &it);
+    size_t name_len = strlen(name);
+    const char *best = NULL;
+    int best_rank = -1;
+    bool tied = false;
+    for (int i; (i = cbm_type_short_iter_next(&it)) >= 0;) {
+        const CBMRegisteredType *t = &reg->types[i];
+        if (!t->qualified_name || !t->short_name || strcmp(t->short_name, name) != 0 ||
+            (best && strcmp(best, t->qualified_name) == 0)) {
+            continue;
+        }
+        int rank = 0;
+        const char *q = t->qualified_name;
+        for (const char *m = d->qualified_name; *m && *m == *q; m++, q++) {
+            rank += *m == '.' ? 2 : 0;
+        }
+        /* `<folder>.JToken.JToken` */
+        size_t len = strlen(t->qualified_name);
+        const char *file = len > 2 * name_len + 1 ? t->qualified_name + len - 2 * name_len - 2 : "";
+        rank += file[0] == '.' && strncmp(file + 1, name, name_len) == 0;
+        if (rank > best_rank) {
+            best_rank = rank;
+            best = t->qualified_name;
+            tied = false;
+        } else if (rank == best_rank) {
+            tied = true;
+        }
+    }
+    return tied ? NULL : best;
+}
+
+/* Parse the text of a cross-file return type: a predefined type, a registered
+ * one, or either with type arguments (`Task<Mem>`, which an `await` unwraps).
+ * Arrays, tuples, pointers and names nobody registered stay unknown. */
+static const CBMType *cs_cross_return_type(CBMArena *arena, const CBMTypeRegistry *reg,
+                                           const CBMLSPDef *d, const char *text, int depth) {
+    enum { CS_CROSS_TYPE_DEPTH = 8 };
+    const char *t = cs_strip_global(text);
+    while (t && isspace((unsigned char)*t))
+        t++;
+    if (!t || !*t || depth > CS_CROSS_TYPE_DEPTH)
+        return cbm_type_unknown();
+    size_t len = strlen(t);
+    while (len > 0 && (isspace((unsigned char)t[len - 1]) || t[len - 1] == '?'))
+        len--;
+    size_t head = 0;
+    while (head < len && (isalnum((unsigned char)t[head]) || t[head] == '_' || t[head] == '.' ||
+                          (t[head] & 0x80))) {
+        head++;
+    }
+    bool generic = head > 0 && head < len && t[head] == '<' && t[len - 1] == '>';
+    if (head == 0 || (head < len && !generic))
+        return cbm_type_unknown();
+    const char *name = cbm_arena_strndup(arena, t, head);
+    if (!name)
+        return cbm_type_unknown();
+    const char *qn = cs_predefined_alias(name);
+    if (!qn)
+        qn = cs_cross_type_qn(reg, d, cs_short_name(name));
+    if (!qn)
+        return cbm_type_unknown();
+    if (!generic)
+        return cbm_type_named(arena, qn);
+
+    int count = 1;
+    int level = 0;
+    for (size_t i = head + 1; i + 1 < len; i++) {
+        level += (t[i] == '<' || t[i] == '(') - (t[i] == '>' || t[i] == ')');
+        count += t[i] == ',' && level == 0;
+    }
+    const CBMType **args =
+        (const CBMType **)cbm_arena_alloc(arena, (size_t)(count + 1) * sizeof(*args));
+    if (!args)
+        return cbm_type_named(arena, qn);
+    int n = 0;
+    size_t start = head + 1;
+    level = 0;
+    for (size_t i = start; i < len; i++) {
+        bool last = i + 1 == len;
+        if (last || (t[i] == ',' && level == 0)) {
+            const char *arg = cbm_arena_strndup(arena, t + start, i - start);
+            args[n++] = cs_cross_return_type(arena, reg, d, arg, depth + 1);
+            start = i + 1;
+        }
+        level += (t[i] == '<' || t[i] == '(') - (t[i] == '>' || t[i] == ')');
+    }
+    args[n] = NULL;
+    return cbm_type_template(arena, qn, args, n);
+}
+
+enum { CS_REGISTER_TYPES = 1, CS_REGISTER_FUNCS = 2 };
+
+/* Register one batch of CBMLSPDef[] into a registry, the types, the functions
+ * or both (`what`). Shared by the per-file cross-LSP path and the Tier 2
+ * pre-built registry builder.
  * Def-driven (no per-file AST mutation) so deterministic per def set. */
-static void cs_register_lsp_defs(CBMArena *arena, CBMTypeRegistry *reg,
-                                 CBMLSPDef *defs, int def_count) {
+static void cs_register_lsp_defs(CBMArena *arena, CBMTypeRegistry *reg, CBMLSPDef *defs,
+                                 int def_count, int what) {
     for (int i = 0; i < def_count; i++) {
         CBMLSPDef *d = &defs[i];
-        if (!d->qualified_name || !d->short_name || !d->label) continue;
-        if (strcmp(d->label, "Class") == 0 || strcmp(d->label, "Interface") == 0 ||
-            strcmp(d->label, "Struct") == 0 || strcmp(d->label, "Record") == 0 ||
-            strcmp(d->label, "Enum") == 0 || strcmp(d->label, "Type") == 0) {
+        if (!d->qualified_name || !d->short_name || !d->label)
+            continue;
+        if ((what & CS_REGISTER_TYPES) && cs_def_is_type(d)) {
             CBMRegisteredType rt;
             memset(&rt, 0, sizeof(rt));
             rt.qualified_name = d->qualified_name;
@@ -2968,7 +3075,8 @@ static void cs_register_lsp_defs(CBMArena *arena, CBMTypeRegistry *reg,
             }
             cbm_registry_add_type(reg, rt);
         }
-        if (strcmp(d->label, "Function") == 0 || strcmp(d->label, "Method") == 0) {
+        if ((what & CS_REGISTER_FUNCS) &&
+            (strcmp(d->label, "Function") == 0 || strcmp(d->label, "Method") == 0)) {
             CBMRegisteredFunc rf;
             memset(&rf, 0, sizeof(rf));
             rf.qualified_name = d->qualified_name;
@@ -2980,7 +3088,7 @@ static void cs_register_lsp_defs(CBMArena *arena, CBMTypeRegistry *reg,
             const CBMType **rets =
                 (const CBMType **)cbm_arena_alloc(arena, 2 * sizeof(const CBMType *));
             if (rets) {
-                rets[0] = cbm_type_unknown();
+                rets[0] = cs_cross_return_type(arena, reg, d, d->return_types, 0);
                 rets[1] = NULL;
             }
             rf.signature = cbm_type_func(arena, NULL, NULL, rets);
@@ -2992,14 +3100,6 @@ static void cs_register_lsp_defs(CBMArena *arena, CBMTypeRegistry *reg,
 /* Tier 2: build a project-wide C# registry ONCE from all defs (filters
  * by lang). Shared READ-ONLY across resolve workers. Def-driven →
  * identical entries to the per-file build, zero quality loss. */
-/* True iff a CS def registers as a TYPE — MUST mirror cs_register_lsp_defs' own
- * label branch exactly, or the two-phase split below silently mis-buckets. */
-static bool cs_def_is_type(const CBMLSPDef *d) {
-    return d->label && (strcmp(d->label, "Class") == 0 || strcmp(d->label, "Interface") == 0 ||
-                        strcmp(d->label, "Struct") == 0 || strcmp(d->label, "Record") == 0 ||
-                        strcmp(d->label, "Enum") == 0 || strcmp(d->label, "Type") == 0);
-}
-
 CBMTypeRegistry *cbm_cs_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, int def_count) {
     if (!arena) return NULL;
     CBMTypeRegistry *reg = (CBMTypeRegistry *)cbm_arena_alloc(arena, sizeof(*reg));
@@ -3029,9 +3129,9 @@ CBMTypeRegistry *cbm_cs_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, i
         for (int i = 0; i < def_count; i++) {
             if (defs[i].lang == CBM_LANG_CSHARP && !cs_def_is_type(&defs[i])) cs[total++] = defs[i];
         }
-        cs_register_lsp_defs(arena, reg, cs, type_count);
+        cs_register_lsp_defs(arena, reg, cs, type_count, CS_REGISTER_TYPES);
         cbm_registry_finalize(reg);
-        cs_register_lsp_defs(arena, reg, cs + type_count, total - type_count);
+        cs_register_lsp_defs(arena, reg, cs + type_count, total - type_count, CS_REGISTER_FUNCS);
     }
     cbm_registry_finalize(reg);
     reg->read_only = true; /* seal: shared Tier-2 registry is read-only during resolve */
@@ -3080,7 +3180,10 @@ void cbm_run_cs_lsp_cross(CBMArena *arena, const char *source, int source_len,
     CBMTypeRegistry reg;
     cbm_registry_init(&reg, arena);
     cbm_csharp_stdlib_register(&reg, arena);
-    cs_register_lsp_defs(arena, &reg, defs, def_count);
+    /* The types first, indexed: a function's return type is looked up by name. */
+    cs_register_lsp_defs(arena, &reg, defs, def_count, CS_REGISTER_TYPES);
+    cbm_registry_index_types_into(&reg, arena);
+    cs_register_lsp_defs(arena, &reg, defs, def_count, CS_REGISTER_FUNCS);
 
     /* Parse if needed. */
     TSTree *tree = cached_tree;

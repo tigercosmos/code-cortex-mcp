@@ -260,12 +260,45 @@ static inline const CBMResolvedCall *cbm_pipeline_find_lsp_resolution(
         if (!cbm_pipeline_qn_class_method_tail_eq(rc->caller_qn, call_tail)) {
             continue;
         }
-        if (best_tail) {
+        /* Two callers that share the tail say nothing about this one. Two
+         * callees of one caller (`a.plus(b).plus(c)`) are both its calls: the
+         * first stands, as among exact callers. */
+        if (best_tail && strcmp(best_tail->caller_qn, rc->caller_qn) != 0) {
             return NULL;
         }
-        best_tail = rc;
+        if (!best_tail || rc->confidence > best_tail->confidence) {
+            best_tail = rc;
+        }
     }
     return best_tail;
+}
+
+/* Whether graph node `qn`, whose Class.method tail is that of `callee_qn`
+ * (`tail` points into callee_qn), lies in the package callee_qn names before the
+ * tail, directly or in one file of it. */
+static inline bool cbm_pipeline_qn_in_package(const char *qn, const char *callee_qn,
+                                              const char *tail) {
+    size_t package_len = (size_t)(tail - callee_qn);
+    size_t qn_len = strlen(qn);
+    size_t tail_len = strlen(tail);
+    if (package_len < 2 || qn_len <= tail_len) {
+        return false;
+    }
+    size_t end = qn_len - tail_len; /* both lengths count the dot before the tail */
+    for (int file = 0; file < 2; file++) {
+        if (end > package_len && qn[end - package_len - 1] == '.' &&
+            strncmp(qn + end - package_len, callee_qn, package_len) == 0) {
+            return true;
+        }
+        end--;
+        while (end > 0 && qn[end - 1] != '.') {
+            end--;
+        }
+        if (end == 0) {
+            break;
+        }
+    }
+    return false;
 }
 
 /* Resolve an LSP-emitted callee_qn to a graph-buffer node.
@@ -279,7 +312,9 @@ static inline const CBMResolvedCall *cbm_pipeline_find_lsp_resolution(
  *      cbm_pipeline_lsp_allow_tail_match), use the exact node-name index
  *      to narrow candidates by short method name and accept exactly one
  *      Function/Method whose qualified_name has the same Class.method
- *      tail.
+ *      tail. Of several, the one that lies in the package the QN names:
+ *      `com.x.Mem.close` is <root>.com.x.Mem.close in Java and
+ *      <root>.com.x.<File>.Mem.close in Kotlin.
  *
  * Returns the matching node, or NULL if neither lookup hits. */
 static inline const cbm_gbuf_node_t *cbm_pipeline_lsp_target_node(const cbm_gbuf_t *gbuf,
@@ -348,6 +383,9 @@ static inline const cbm_gbuf_node_t *cbm_pipeline_lsp_target_node(const cbm_gbuf
     }
 
     const cbm_gbuf_node_t *match = NULL;
+    const cbm_gbuf_node_t *packaged = NULL;
+    int matches = 0;
+    int packaged_count = 0;
     for (int i = 0; i < hit_count; i++) {
         const cbm_gbuf_node_t *cand = hits[i];
         if (!cand || !cand->label || !cand->qualified_name) {
@@ -359,12 +397,14 @@ static inline const cbm_gbuf_node_t *cbm_pipeline_lsp_target_node(const cbm_gbuf
         if (!cbm_pipeline_qn_class_method_tail_eq(cand->qualified_name, callee_tail)) {
             continue;
         }
-        if (match) {
-            return NULL;
-        }
         match = cand;
+        matches++;
+        if (cbm_pipeline_qn_in_package(cand->qualified_name, callee_qn, callee_tail)) {
+            packaged = cand;
+            packaged_count++;
+        }
     }
-    return match;
+    return matches == 1 ? match : packaged_count == 1 ? packaged : NULL;
 }
 
 /* Rust (#2053): true when the Rust LSP positively resolved a call to a

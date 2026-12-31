@@ -1768,6 +1768,179 @@ class PxcPyExports {
     std::unordered_map<std::string, Names> packages_;
 };
 
+/* ── Java and Kotlin type names in the declaring file's scope ─────────
+ *
+ * A definition carries its return type and its supertypes as the source spells
+ * them, and the JVM registrars read them far from that source: the Java one
+ * qualified a bare `Mem` with the graph module, a name no type is registered
+ * under, so the receiver of `p.mem().close2()` had no type whenever Pair was
+ * declared in another file; the Kotlin one took the declaring package, also for
+ * an imported type. Both take a dotted name as it stands, so each name is
+ * replaced here, once per index, by the `<package>.<Type>` the declaring file
+ * means (pxc_jvm_type_qn). A name no rule settles stays as written. */
+class PxcJvmTypes {
+  public:
+    PxcJvmTypes(CBMFileResult **cache, CBMLSPDef *defs, int def_count,
+                const std::vector<int> &def_files)
+        : cache_(cache), defs_(defs), def_count_(def_count), def_files_(def_files) {}
+
+    void resolve_all() {
+        for (int i = 0; i < def_count_; i++) {
+            if (pxc_is_jvm_lang(defs_[i].lang) && defs_[i].qualified_name &&
+                cbm_label_is_type_like(defs_[i].label)) {
+                types_.insert(defs_[i].qualified_name);
+            }
+        }
+        if (types_.empty()) {
+            return;
+        }
+        for (int i = 0; i < def_count_; i++) {
+            CBMLSPDef &d = defs_[i];
+            if (!pxc_is_jvm_lang(d.lang)) {
+                continue;
+            }
+            enter(def_files_[i]);
+            d.return_types = rewrite(d.return_types, true);
+            d.embedded_types = rewrite(d.embedded_types, false);
+        }
+    }
+
+  private:
+    static bool name_char(char c) {
+        return isalnum((unsigned char)c) || c == '_' || c == '$' || (c & 0x80);
+    }
+
+    bool known(const std::string &qn) const {
+        return types_.find(std::string_view(qn)) != types_.end();
+    }
+
+    /* The imports of file `fi`, by the name each one binds. */
+    void enter(int fi) {
+        if (fi == file_) {
+            return;
+        }
+        file_ = fi;
+        single_.clear();
+        packages_.clear();
+        const CBMFileResult *r = cache_[fi];
+        package_ = r->namespace_name ? r->namespace_name : "";
+        for (int i = 0; i < r->imports.count; i++) {
+            const CBMImport &imp = r->imports.items[i];
+            if (!imp.module_path || !imp.module_path[0]) {
+                continue;
+            }
+            std::string_view path = imp.module_path;
+            path = path.substr(0, path.find(" as "));
+            if (path.size() > 2 && path.substr(path.size() - 2) == ".*") {
+                path.remove_suffix(2);
+            } else if (imp.local_name) {
+                single_.emplace(imp.local_name, path);
+            }
+            packages_.push_back(path); /* Java writes `a.b.*` as `a.b` */
+        }
+    }
+
+    /* The registered type a dotted path names: a nested type is registered
+     * directly under the package. Empty when the project has none. */
+    std::string registered(std::string_view path) const {
+        std::string qn(path);
+        size_t last = qn.rfind('.');
+        while (last != std::string::npos) {
+            if (known(qn)) {
+                return qn;
+            }
+            size_t outer = last > 0 ? qn.rfind('.', last - 1) : std::string::npos;
+            if (outer == std::string::npos) {
+                break;
+            }
+            qn.erase(outer, last - outer);
+            last = outer;
+        }
+        return "";
+    }
+
+    /* What a name of the entered file means, or empty. An explicit import wins
+     * over the package, the package over an import on demand (JLS 6.4.1). */
+    std::string resolve(std::string_view name) const {
+        size_t dot = name.find('.');
+        std::string_view head = name.substr(0, dot);
+        std::string_view rest = dot == std::string_view::npos ? "" : name.substr(dot);
+        auto it = single_.find(head);
+        if (it != single_.end()) {
+            std::string path = std::string(it->second) + std::string(rest);
+            std::string qn = registered(path);
+            /* A type of a library, by the name its import gives. */
+            size_t last = it->second.rfind('.');
+            bool type = last != std::string_view::npos && last + 1 < it->second.size() &&
+                        isupper((unsigned char)it->second[last + 1]);
+            return !qn.empty() ? qn : type ? path : "";
+        }
+        if (!package_.empty()) {
+            std::string qn = registered(std::string(package_) + "." + std::string(name));
+            if (!qn.empty()) {
+                return qn;
+            }
+        }
+        for (std::string_view package : packages_) {
+            std::string qn = std::string(package) + "." + std::string(name);
+            if (known(qn)) {
+                return qn;
+            }
+        }
+        return dot == std::string_view::npos ? "" : registered(name);
+    }
+
+    /* `text` with every type name replaced; without the type arguments when
+     * they are not wanted (a supertype is looked up by its name). */
+    const char *rewrite(const char *text, bool keep_args) {
+        if (!text || !text[0]) {
+            return text;
+        }
+        std::string out;
+        bool changed = false;
+        int depth = 0;
+        for (const char *p = text; *p;) {
+            if (!keep_args && (*p == '<' || *p == '>')) {
+                depth += *p == '<' ? 1 : -1;
+                changed = true;
+                p++;
+                continue;
+            }
+            if (depth > 0) {
+                p++;
+                continue;
+            }
+            if (!name_char(*p) || isdigit((unsigned char)*p) || (p > text && p[-1] == '@')) {
+                out += *p++;
+                continue;
+            }
+            const char *end = p;
+            while (name_char(*end) || (*end == '.' && name_char(end[1]))) {
+                end++;
+            }
+            std::string qn = resolve(std::string_view(p, (size_t)(end - p)));
+            changed = changed || !qn.empty();
+            out.append(qn.empty() ? std::string_view(p, (size_t)(end - p)) : std::string_view(qn));
+            p = end;
+        }
+        if (!changed) {
+            return text;
+        }
+        const char *kept = cbm_arena_strndup(&cache_[file_]->arena, out.c_str(), out.size());
+        return kept ? kept : text;
+    }
+
+    CBMFileResult **cache_;
+    CBMLSPDef *defs_;
+    int def_count_;
+    const std::vector<int> &def_files_;
+    std::unordered_set<std::string_view> types_;
+    int file_ = -1;
+    std::string_view package_;
+    std::unordered_map<std::string_view, std::string_view> single_;
+    std::vector<std::string_view> packages_;
+};
+
 CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMFileResult **cache,
                                     const cbm_file_info_t *files, int file_count,
                                     const char *project_name, char **def_modules, int *out_count) {
@@ -1894,6 +2067,7 @@ CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMFileResult
     if (ctx && ctx->gbuf) {
         defs = PxcPyExports(ctx->gbuf, project_name, cache, files, file_count).append(defs, &idx);
     }
+    PxcJvmTypes(cache, defs, idx, def_files).resolve_all();
     *out_count = idx;
     return defs;
 }
@@ -3035,6 +3209,25 @@ CBMLSPDef *cbm_pxc_filter_defs_for_file(const CBMModuleDefIndex *idx, CBMLSPDef 
     pxc_mark_module_defs(idx, selected, all_defs, caller_lang, own_module, &total);
     for (int i = 0; i < imp_count; i++) {
         pxc_mark_module_defs(idx, selected, all_defs, caller_lang, imp_qns[i], &total);
+    }
+    /* A JVM import names `<package>.<Type>[.<member>]`: the definitions of that
+     * package, as those of the caller's own, so that what an imported type's
+     * method returns is known too. */
+    for (int i = 0; pxc_is_jvm_lang(caller_lang) && idx->namespace_ht && i < imp_count; i++) {
+        std::string package = imp_qns[i] ? imp_qns[i] : "";
+        for (int cut = 0; cut < 2; cut++) {
+            size_t dot = package.rfind('.');
+            if (dot == std::string::npos) {
+                break;
+            }
+            package.resize(dot);
+            pxc_module_entry_t *e =
+                (pxc_module_entry_t *)cbm_ht_get(idx->namespace_ht, package.c_str());
+            if (e) {
+                total += pxc_mark_entry_defs(selected, e, all_defs, caller_lang);
+                break;
+            }
+        }
     }
     if (pxc_is_jvm_lang(caller_lang) && caller_namespace && caller_namespace[0] &&
         idx->namespace_ht) {

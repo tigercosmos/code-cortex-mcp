@@ -2470,8 +2470,7 @@ static const CBMType *kt_eval_navigation_expression_type(KotlinLSPContext *ctx, 
             if (is_member) {
                 /* A member call on an `object`/`companion object` singleton is a
                  * static dispatch; on a regular class instance it is a method. */
-                const CBMRegisteredType *recv_rt =
-                    cbm_registry_lookup_type(ctx->registry, recv_qn);
+                const CBMRegisteredType *recv_rt = cbm_registry_lookup_type(ctx->registry, recv_qn);
                 strat = (recv_rt && recv_rt->is_object) ? "lsp_kt_static" : "lsp_kt_method";
             }
             /* A call through the lambda implicit parameter `it` (e.g. inside
@@ -4221,8 +4220,16 @@ static const CBMType *kt_cross_return_type(CBMArena *arena, const CBMLSPDef *d) 
     const char *text = d->return_types;
     const char *bar = strchr(text, '|');
     const char *first = bar ? cbm_arena_strndup(arena, text, (size_t)(bar - text)) : text;
-    if (!first || !first[0]) {
+    if (!first || !first[0] || first[0] == '(') { /* `(Int) -> Unit` names no type */
         return NULL;
+    }
+    /* `Box<Mem>?` is a Box: a type is registered by its bare name. */
+    size_t bare = strcspn(first, "<?");
+    if (bare > 0 && first[bare]) {
+        first = cbm_arena_strndup(arena, first, bare);
+        if (!first) {
+            return NULL;
+        }
     }
     if (!strchr(first, '.')) {
         const char *builtin = kt_cross_builtin_return_qn(first);
