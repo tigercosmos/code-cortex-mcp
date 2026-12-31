@@ -1452,6 +1452,35 @@ TEST(jlsp_interface_default_method) {
     PASS();
 }
 
+/* A decorator implements the interface it delegates to: `inner.area2()` inside
+ * Framed.area2 calls another instance, so it is the interface's method and not
+ * the one implementer this file shows, which is the calling class itself. */
+TEST(jlsp_interface_decorator_does_not_call_itself) {
+    const char *src = "public class Main {\n"
+                      "  interface Shape2 {\n"
+                      "    int area2();\n"
+                      "  }\n"
+                      "  static class Framed implements Shape2 {\n"
+                      "    private Shape2 inner;\n"
+                      "    public int area2() { return inner.area2(); }\n"
+                      "    public int twice() { return inner.area2(); }\n"
+                      "  }\n"
+                      "}\n";
+    CBMFileResult *r = extract_java(src);
+    ASSERT_NOT_NULL(r);
+    int to_interface = 0;
+    int to_self = 0;
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const char *callee = r->resolved_calls.items[i].callee_qn;
+        to_interface += callee && strstr(callee, "Shape2.area2") != NULL;
+        to_self += callee && strstr(callee, "Framed.area2") != NULL;
+    }
+    cbm_free_result(r);
+    ASSERT_EQ(to_interface, 2);
+    ASSERT_EQ(to_self, 0);
+    PASS();
+}
+
 TEST(jlsp_file_path) {
     const char *src =
         "public class Main {\n"
@@ -1946,6 +1975,7 @@ void suite_java_lsp(void) {
     RUN_TEST(jlsp_record_call);
     RUN_TEST(jlsp_inner_class);
     RUN_TEST(jlsp_interface_default_method);
+    RUN_TEST(jlsp_interface_decorator_does_not_call_itself);
     RUN_TEST(jlsp_file_path);
     RUN_TEST(jlsp_deeply_nested_chain);
 

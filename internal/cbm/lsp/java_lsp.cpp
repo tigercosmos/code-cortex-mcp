@@ -119,10 +119,10 @@ static const char *JAVA_PRIMITIVES[] = {"boolean", "byte",  "char",   "short", "
                                         "long",    "float", "double", "void",  NULL};
 
 [[maybe_unused]] static const char *JAVA_BOXED[] = {"java.lang.Boolean",   "java.lang.Byte",
-                                   "java.lang.Character", "java.lang.Short",
-                                   "java.lang.Integer",   "java.lang.Long",
-                                   "java.lang.Float",     "java.lang.Double",
-                                   "java.lang.Void",      NULL};
+                                                    "java.lang.Character", "java.lang.Short",
+                                                    "java.lang.Integer",   "java.lang.Long",
+                                                    "java.lang.Float",     "java.lang.Double",
+                                                    "java.lang.Void",      NULL};
 
 static bool is_java_primitive(const char *name) {
     if (!name)
@@ -1880,6 +1880,17 @@ static bool java_emit_interface_resolution(JavaLSPContext *ctx, const char *ifac
                                            const char *mname) {
     int impl_count = 0;
     const char *sole_impl = java_find_sole_impl(ctx, iface_qn, mname, &impl_count);
+    /* A class that implements the interface and delegates through a field of
+     * that type (a decorator) calls another instance, never itself: the one
+     * implementer its file shows is no evidence there, and the call binds the
+     * interface's own method, as javac binds it (upstream 3a05d01c5, there for
+     * the calling method only). */
+    for (int i = 0; sole_impl && i < ctx->enclosing_class_depth; i++) {
+        if (ctx->enclosing_class_stack[i] &&
+            strcmp(ctx->enclosing_class_stack[i], sole_impl) == 0) {
+            return false;
+        }
+    }
     if (impl_count == 1 && sole_impl) {
         const CBMRegisteredFunc *cf = cbm_registry_lookup_method(ctx->registry, sole_impl, mname);
         const char *target =
@@ -3701,9 +3712,11 @@ static bool java_def_is_jvm(const CBMLSPDef *d) {
 }
 
 CBMTypeRegistry *cbm_java_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, int def_count) {
-    if (!arena) return NULL;
+    if (!arena)
+        return NULL;
     CBMTypeRegistry *reg = (CBMTypeRegistry *)cbm_arena_alloc(arena, sizeof(*reg));
-    if (!reg) return NULL;
+    if (!reg)
+        return NULL;
     cbm_registry_init(reg, arena);
     cbm_java_stdlib_register(reg, arena);
 
@@ -3723,18 +3736,21 @@ CBMTypeRegistry *cbm_java_build_cross_registry(CBMArena *arena, CBMLSPDef *defs,
      * independence the per-file path already guarantees. */
     if (def_count > 0) {
         CBMLSPDef *jvm = (CBMLSPDef *)cbm_arena_alloc(arena, (size_t)def_count * sizeof(*jvm));
-        if (!jvm) return NULL;
+        if (!jvm)
+            return NULL;
         /* Stable two-pass partition: types in defs[] order, then funcs in
          * defs[] order. Func registration order is load-bearing — overload ties
          * resolve to the FIRST registered QN match — so no swap-based
          * partition. */
         int total = 0;
         for (int i = 0; i < def_count; i++) {
-            if (java_def_is_jvm(&defs[i]) && java_def_is_type(&defs[i])) jvm[total++] = defs[i];
+            if (java_def_is_jvm(&defs[i]) && java_def_is_type(&defs[i]))
+                jvm[total++] = defs[i];
         }
         int type_count = total;
         for (int i = 0; i < def_count; i++) {
-            if (java_def_is_jvm(&defs[i]) && !java_def_is_type(&defs[i])) jvm[total++] = defs[i];
+            if (java_def_is_jvm(&defs[i]) && !java_def_is_type(&defs[i]))
+                jvm[total++] = defs[i];
         }
         java_register_lsp_defs(arena, reg, jvm, type_count);
         cbm_registry_finalize(reg);
@@ -3761,7 +3777,8 @@ void cbm_run_java_lsp_cross_with_registry(CBMArena *arena, CBMFileResult *result
                                           CBMTypeRegistry *reg, const char **import_names,
                                           const char **import_qns, int import_count,
                                           TSTree *cached_tree, CBMResolvedCallArray *out) {
-    if (!arena || !result || !source || !reg || !out) return;
+    if (!arena || !result || !source || !reg || !out)
+        return;
 
     CBMTypeRegistry overlay;
     cbm_registry_init(&overlay, arena);
@@ -3800,14 +3817,16 @@ void cbm_run_java_lsp_cross_with_registry(CBMArena *arena, CBMFileResult *result
     TSNode root = ts_tree_root_node(tree);
 
     for (int i = 0; i < import_count; i++) {
-        if (!import_names[i] || !import_qns[i]) continue;
+        if (!import_names[i] || !import_qns[i])
+            continue;
         java_lsp_add_import(&ctx, import_names[i], import_qns[i], CBM_JAVA_IMPORT_TYPE);
     }
 
     java_lsp_process_file(&ctx, root);
     cbm_arena_destroy(&idx_arena);
 
-    if (owns_tree) ts_tree_delete(tree);
+    if (owns_tree)
+        ts_tree_delete(tree);
 }
 
 void cbm_run_java_lsp_cross(CBMArena *arena, const char *source, int source_len,
