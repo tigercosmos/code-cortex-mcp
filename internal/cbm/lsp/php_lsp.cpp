@@ -756,32 +756,119 @@ static char *php_doc_from_comment(PHPLSPContext *ctx, TSNode c) {
     return NULL;
 }
 
-/* Walk siblings backwards from `node` to find a leading PHPDoc comment
- * ("/**...*​/"). Returns cleaned doc text or NULL. */
-static char *fetch_leading_phpdoc(PHPLSPContext *ctx, TSNode node) {
-    TSNode parent = ts_node_parent(node);
-    if (ts_node_is_null(parent)) return NULL;
-    uint32_t nc = ts_node_child_count(parent);
-    /* Find index of node within parent. */
-    int idx = -1;
-    for (uint32_t i = 0; i < nc; i++) {
-        TSNode c = ts_node_child(parent, i);
-        if (ts_node_eq(c, node)) {
-            idx = (int)i;
-            break;
+/* The functions and methods of a file that a comment is written before, by start
+ * byte. Finding that comment from the declaration lists its siblings, and in
+ * tree-sitter each step of that starts from the first one: 8,000 documented
+ * functions took half a minute. */
+struct php_doc_index {
+    uint32_t *at;
+    TSNode *doc;
+    int count;
+    int cap;
+};
+
+static bool php_doc_index_add(CBMArena *arena, struct php_doc_index *index, uint32_t at,
+                              TSNode doc) {
+    if (index->count == index->cap) {
+        int cap = index->cap ? index->cap * 2 : 64;
+        uint32_t *ats = (uint32_t *)cbm_arena_alloc(arena, (size_t)cap * sizeof(*ats));
+        TSNode *docs = (TSNode *)cbm_arena_alloc(arena, (size_t)cap * sizeof(*docs));
+        if (!ats || !docs) return false;
+        if (index->count > 0) {
+            memcpy(ats, index->at, (size_t)index->count * sizeof(*ats));
+            memcpy(docs, index->doc, (size_t)index->count * sizeof(*docs));
+        }
+        index->at = ats;
+        index->doc = docs;
+        index->cap = cap;
+    }
+    index->at[index->count] = at;
+    index->doc[index->count] = doc;
+    index->count++;
+    return true;
+}
+
+static bool php_source_has_phpdoc(const PHPLSPContext *ctx) {
+    for (int i = 0; ctx->source && i + 2 < ctx->source_len; i++) {
+        if (ctx->source[i] == '/' && ctx->source[i + 1] == '*' && ctx->source[i + 2] == '*') {
+            return true;
         }
     }
-    if (idx <= 0) return NULL;
-    for (int i = idx - 1; i >= 0; i--) {
-        TSNode c = ts_node_child(parent, (uint32_t)i);
-        if (ts_node_is_null(c)) continue;
-        const char *k = ts_node_type(c);
-        if (strcmp(k, "comment") == 0) return php_doc_from_comment(ctx, c);
-        /* Skip whitespace-only or attributes; stop at any other node. */
-        if (strcmp(k, "attribute_list") == 0 || strcmp(k, "attribute_group") == 0) continue;
-        return NULL;
+    return false;
+}
+
+/* One cursor pass over the file, in source order, so the entries are sorted.
+ * An allocation failure ends it early: the later declarations have no doc. */
+static void php_doc_index_build(PHPLSPContext *ctx, struct php_doc_index *index, TSNode root) {
+    TSNode inline_before[64];
+    TSNode *before = inline_before; /* per level: the sibling before, attributes aside */
+    int cap = 64;
+    int level = 0;
+    before[0] = TSNode{};
+    TSTreeCursor cur = ts_tree_cursor_new(root);
+    for (bool more = true; more;) {
+        TSNode n = ts_tree_cursor_current_node(&cur);
+        const char *k = ts_node_type(n);
+        CBM_LSP_WORK(1);
+        if ((strcmp(k, "function_definition") == 0 || strcmp(k, "method_declaration") == 0 ||
+             strcmp(k, "function_static_declaration") == 0) &&
+            !ts_node_is_null(before[level]) && strcmp(ts_node_type(before[level]), "comment") == 0 &&
+            !php_doc_index_add(ctx->arena, index, ts_node_start_byte(n), before[level])) {
+            break;
+        }
+        if (ts_node_child_count(n) > 0 &&
+            cbm_walk_stack_reserve((void **)&before, &cap, level + 2, sizeof(*before),
+                                   inline_before, "php_doc_index") &&
+            ts_tree_cursor_goto_first_child(&cur)) {
+            before[++level] = TSNode{};
+            continue;
+        }
+        for (;;) {
+            TSNode done = ts_tree_cursor_current_node(&cur);
+            const char *dk = ts_node_type(done);
+            if (strcmp(dk, "attribute_list") != 0 && strcmp(dk, "attribute_group") != 0) {
+                before[level] = done;
+            }
+            if (ts_tree_cursor_goto_next_sibling(&cur)) break;
+            if (level == 0 || !ts_tree_cursor_goto_parent(&cur)) {
+                more = false;
+                break;
+            }
+            level--;
+        }
     }
-    return NULL;
+    ts_tree_cursor_delete(&cur);
+    cbm_walk_stack_release(before, inline_before);
+}
+
+/* The cleaned text of the PHPDoc comment written before the function or method
+ * `node`, attribute lists aside, or NULL. */
+static char *fetch_leading_phpdoc(PHPLSPContext *ctx, TSNode node) {
+    if (!ctx->doc_index) {
+        struct php_doc_index *index =
+            (struct php_doc_index *)cbm_arena_alloc(ctx->arena, sizeof(*index));
+        if (!index) return NULL;
+        memset(index, 0, sizeof(*index));
+        if (php_source_has_phpdoc(ctx)) {
+            php_doc_index_build(ctx, index, ts_tree_root_node(node.tree));
+        }
+        ctx->doc_index = index;
+    }
+    const struct php_doc_index *index = ctx->doc_index;
+    uint32_t at = ts_node_start_byte(node);
+    int lo = 0;
+    int hi = index->count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        CBM_LSP_WORK(1);
+        if (index->at[mid] < at) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo < index->count && index->at[lo] == at ? php_doc_from_comment(ctx, index->doc[lo])
+                                                    : NULL;
 }
 
 /* ── expression evaluation ──────────────────────────────────────── */
@@ -2351,9 +2438,10 @@ static void process_class_decl(PHPLSPContext *ctx, TSNode node) {
     TSNode body = ts_node_child_by_field_name(node, "body", 4);
     if (ts_node_is_null(body)) body = child_named(node, "declaration_list");
     if (!ts_node_is_null(body)) {
-        uint32_t nc = ts_node_child_count(body);
+        uint32_t nc = 0;
+        TSNode *members = cbm_lsp_collect_children(ctx->arena, body, &nc);
         for (uint32_t i = 0; i < nc; i++) {
-            TSNode c = ts_node_child(body, i);
+            TSNode c = members[i];
             if (ts_node_is_null(c)) continue;
             const char *k = ts_node_type(c);
             if (strcmp(k, "method_declaration") == 0) {
@@ -2562,9 +2650,10 @@ void php_lsp_process_file(PHPLSPContext *ctx, TSNode root) {
                 } else if (strcmp(bk, "declaration_list") == 0 ||
                            strcmp(bk, "compound_statement") == 0) {
                     /* Walk children of the body node. */
-                    uint32_t bn = ts_node_child_count(bc);
+                    uint32_t bn = 0;
+                    TSNode *inner = cbm_lsp_collect_children(ctx->arena, bc, &bn);
                     for (uint32_t bi = 0; bi < bn; bi++) {
-                        TSNode bcc = ts_node_child(bc, bi);
+                        TSNode bcc = inner[bi];
                         if (ts_node_is_null(bcc) || !ts_node_is_named(bcc)) continue;
                         const char *bbk = ts_node_type(bcc);
                         if (strcmp(bbk, "class_declaration") == 0 ||
@@ -3702,9 +3791,10 @@ static void process_class_for_fields(PHPLSPContext *ctx, CBMTypeRegistry *reg, T
     if (ts_node_is_null(body)) body = child_named(class_node, "enum_declaration_list");
     if (ts_node_is_null(body)) return;
 
-    uint32_t nc = ts_node_child_count(body);
+    uint32_t nc = 0;
+    TSNode *members = cbm_lsp_collect_children(ctx->arena, body, &nc);
     for (uint32_t i = 0; i < nc; i++) {
-        TSNode c = ts_node_child(body, i);
+        TSNode c = members[i];
         if (ts_node_is_null(c) || !ts_node_is_named(c)) continue;
         const char *k = ts_node_type(c);
         if (strcmp(k, "property_declaration") == 0) {

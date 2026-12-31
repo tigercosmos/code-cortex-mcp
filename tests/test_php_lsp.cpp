@@ -5618,6 +5618,66 @@ TEST(phplsp_class_fields_work_linear_issue2388) {
     PASS();
 }
 
+/* The PHPDoc of a function is the comment right before it, attributes aside: not
+ * one that a statement follows, a plain comment, or the doc of its neighbour. */
+TEST(phplsp_function_phpdoc_is_the_comment_before_it) {
+    CBMFileResult *r = extract_php(
+        "<?php\nclass B { public function tap(): int { return 1; } }\n"
+        "/** @param B $b */\nfunction direct($b) { $b->tap(); }\n"
+        "function neighbour($b) { $b->tap(); }\n"
+        "/** @param B $b */\n#[Attr]\nfunction attributed($b) { $b->tap(); }\n"
+        "/* @param B $b */\nfunction plain($b) { $b->tap(); }\n"
+        "/** @param B $b */\n$gap = 1;\nfunction gapped($b) { $b->tap(); }\n"
+        "if ($gap) {\n    /** @param B $b */\n    function nested($b) { $b->tap(); }\n}\n"
+        "class W {\n    /** @param B $b */\n    public function method($b) { $b->tap(); }\n"
+        "    /** @return B */\n    public function make() { return new B(); }\n"
+        "    public function use(): void { $this->make()->tap(); }\n}\n");
+    ASSERT(r);
+    ASSERT_EQ(count_resolved_suffix(r, ".direct", "B.tap"), 1);
+    ASSERT_EQ(count_resolved_suffix(r, ".neighbour", "B.tap"), 0);
+    ASSERT_EQ(count_resolved_suffix(r, ".attributed", "B.tap"), 1);
+    ASSERT_EQ(count_resolved_suffix(r, ".plain", "B.tap"), 0);
+    ASSERT_EQ(count_resolved_suffix(r, ".gapped", "B.tap"), 0);
+    ASSERT_EQ(count_resolved_suffix(r, "W.method", "B.tap"), 1);
+    ASSERT_EQ(count_resolved_suffix(r, "W.use", "B.tap"), 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* The LSP work of `n` documented functions; `calls` = how many were typed. */
+static uint64_t phplsp_documented_functions_work(int n, int *calls) {
+    std::string src = "<?php\nclass B { public function tap(): int { return 1; } }\n";
+    for (int i = 0; i < n; i++) {
+        src += "/** @param B $b */\nfunction f" + std::to_string(i) + "($b) { $b->tap(); }\n";
+    }
+    (void)cbm_lsp_work_take();
+    CBMFileResult *r = extract_php(src.c_str());
+    uint64_t work = cbm_lsp_work_take();
+    *calls = 0;
+    for (int i = 0; r && i < r->resolved_calls.count; i++) {
+        *calls += r->resolved_calls.items[i].callee_qn &&
+                  strstr(r->resolved_calls.items[i].callee_qn, "B.tap") != NULL;
+    }
+    cbm_free_result(r);
+    return work;
+}
+
+/* Each function listed its siblings to find its PHPDoc. The comments are now
+ * indexed in one pass: four times the functions, at most five times the work. */
+TEST(phplsp_function_phpdoc_work_is_linear) {
+    int calls_small = 0;
+    int calls_big = 0;
+    uint64_t small_work = phplsp_documented_functions_work(500, &calls_small);
+    uint64_t big_work = phplsp_documented_functions_work(2000, &calls_big);
+    ASSERT_EQ(calls_small, 500);
+    ASSERT_EQ(calls_big, 2000);
+    ASSERT(small_work > 500);
+    ASSERT(big_work <= 5 * small_work);
+    PASS();
+}
+#endif
+
 /* ── Suite ─────────────────────────────────────────────────────── */
 
 SUITE(php_lsp) {
@@ -5648,8 +5708,10 @@ SUITE(php_lsp) {
     RUN_TEST(phplsp_phpdoc_property_class_tag);
     RUN_TEST(phplsp_phpdoc_method_class_tag);
     RUN_TEST(phplsp_trait_method_flattened);
+    RUN_TEST(phplsp_function_phpdoc_is_the_comment_before_it);
 #ifdef CBM_ENABLE_TEST_SEAMS
     RUN_TEST(phplsp_single_file_lookup_work_is_linear_f12);
+    RUN_TEST(phplsp_function_phpdoc_work_is_linear);
     RUN_TEST(phplsp_trait_collision_shapes_bounded_work_issue765);
     RUN_TEST(phplsp_trait_flatten_work_is_linear_issue1265);
 #endif

@@ -79,6 +79,10 @@ typedef struct {
      * NULL outside it. Zero via memset. */
     struct php_trait_index *trait_index;
 
+    /* The comment before each function and method of the file (php_lsp.cpp,
+     * struct php_doc_index), built on the first question. Zero via memset. */
+    struct php_doc_index *doc_index;
+
     /* Debug mode (CBM_LSP_DEBUG env). */
     bool debug;
 } PHPLSPContext;
