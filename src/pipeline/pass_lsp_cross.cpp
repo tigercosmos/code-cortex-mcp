@@ -610,6 +610,17 @@ static bool pxc_file_has_base_classes(const CBMFileResult *file) {
     return false;
 }
 
+/* The same for the declared types pxc_resolve_py_return_types and
+ * pxc_fold_py_field_types resolve. */
+static bool pxc_py_file_declares_types(const CBMFileResult *file) {
+    for (int di = 0; di < file->defs.count; di++) {
+        if (file->defs.items[di].return_type) {
+            return true;
+        }
+    }
+    return file->field_types.count > 0;
+}
+
 /* Python annotation text -> the one type name it declares, or NULL. Strips a
  * string-literal forward reference and unwraps `Optional[X]`, `X | None` and
  * `None | X`; anything else with brackets, commas or a real union (generics,
@@ -659,6 +670,50 @@ static const char *pxc_py_annotation_type_name(CBMArena *arena, const char *text
         }
     }
     return cbm_arena_strndup(arena, text, n);
+}
+
+/* Python: the declared return types of the file's functions, as QNs. The raw
+ * annotation is a name of the DECLARING file, which no other file can look up,
+ * so a call through an import had no type. Resolved like the annotated fields
+ * below; an annotation that names no known project type keeps its text.
+ *
+ * Definitions under one QN (`@overload` variants, a property and its setter)
+ * share the one type they declare; an unannotated one and a `-> None` say
+ * nothing against it. Two types make none of them the function's. */
+static void pxc_resolve_py_return_types(CBMArena *arena, CBMLSPDef *defs, int start, int end,
+                                        const pxc_base_scope_t *bs, const char *module_qn) {
+    if (!bs || !bs->reg) {
+        return;
+    }
+    std::unordered_map<std::string_view, const char *> by_text; /* one lookup per spelling */
+    std::unordered_map<std::string_view, const char *> by_qn;   /* NULL: they disagree */
+    auto declares = [](const CBMLSPDef &d) {
+        return strcmp(d.label, "Function") == 0 || strcmp(d.label, "Method") == 0;
+    };
+    for (int i = start; i < end; i++) {
+        const CBMLSPDef &d = defs[i];
+        const char *text = d.return_types;
+        if (!declares(d) || !text || !text[0] || strcmp(text, "None") == 0) {
+            continue;
+        }
+        auto [known, fresh] = by_text.try_emplace(text, text);
+        if (fresh) {
+            const char *name = pxc_py_annotation_type_name(arena, text);
+            const char *qn = name ? pxc_resolve_base_qn(bs, name, module_qn, NULL) : NULL;
+            const char *own = qn ? cbm_arena_strdup(arena, qn) : NULL;
+            known->second = own ? own : text;
+        }
+        auto [type, first] = by_qn.try_emplace(d.qualified_name, known->second);
+        if (!first && type->second && strcmp(type->second, known->second) != 0) {
+            type->second = NULL;
+        }
+    }
+    for (int i = start; i < end && !by_qn.empty(); i++) {
+        auto type = by_qn.find(defs[i].qualified_name);
+        if (type != by_qn.end() && declares(defs[i])) {
+            defs[i].return_types = type->second;
+        }
+    }
 }
 
 /* Python: fold the file's annotated instance fields (result->field_types,
@@ -1587,7 +1642,8 @@ CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMFileResult
          * base-class resolution; built only for the languages that consume
          * resolved base QNs, only when the caller supplied a pipeline context
          * with a registry (NULL keeps the raw spelling), and only when some def
-         * in the file has a base class -- the map feeds nothing else. */
+         * in the file has a base class, or a declared type in Python -- the map
+         * feeds nothing else. */
         pxc_base_scope_t bs = {};
         bs.imports = &cache[fi]->imports;
         bs.project_name = project_name;
@@ -1597,7 +1653,7 @@ CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMFileResult
             bs.reg = ctx->registry;
             bs.gbuf = ctx->gbuf;
             if (pxc_file_has_base_classes(cache[fi]) ||
-                (files[fi].language == CBM_LANG_PYTHON && cache[fi]->field_types.count > 0)) {
+                (files[fi].language == CBM_LANG_PYTHON && pxc_py_file_declares_types(cache[fi]))) {
                 pxc_build_import_map(ctx->gbuf, project_name, files[fi].rel_path, &bs.imp_keys,
                                      &bs.imp_vals, &bs.imp_count);
             }
@@ -1631,6 +1687,8 @@ CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMFileResult
         if (files[fi].language == CBM_LANG_PYTHON) {
             pxc_fold_py_field_types(&cache[fi]->arena, cache[fi], defs, first_def, idx, &bs,
                                     def_modules[fi]);
+            pxc_resolve_py_return_types(&cache[fi]->arena, defs, first_def, idx, &bs,
+                                        def_modules[fi]);
         }
         cbm_registry_index_file_end();
         pxc_free_import_map(bs.imp_keys, bs.imp_vals, bs.imp_count); /* NULL-safe */

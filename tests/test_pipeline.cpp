@@ -17671,6 +17671,101 @@ TEST(incremental_update_keeps_typed_calls_parallel) {
     PASS();
 }
 
+/* Python calls whose receiver has its type from another file. `edges` lists
+ * the CALLS edges that must be there and, with '!', those that must not be;
+ * then every file is edited alone and must give the full index's graph. */
+static int py_typed_call_failures(const std::vector<ParityFile> &files,
+                                  const std::vector<const char *> &edges,
+                                  const std::vector<ParityFile> &edits, int pad_files) {
+    ParityRepo repo(pad_files);
+    for (const ParityFile &f : files) {
+        repo.put(f.path, f.text);
+    }
+    if (repo.index(repo.base_db) != 0) {
+        return -1;
+    }
+    char *project = cbm_project_name_from_path(repo.src.c_str());
+    std::string prefix = std::string(project ? project : "") + ".";
+    free(project);
+    ParityGraph graph = parity_graph(repo.base_db);
+    int bad = 0;
+    for (const char *edge : edges) {
+        bool absent = edge[0] == '!';
+        std::string text = edge + (absent ? 1 : 0);
+        size_t arrow = text.find(" -> ");
+        std::string key = "CALLS " + prefix + text.substr(0, arrow) + " -> " + prefix +
+                          text.substr(arrow + strlen(" -> "));
+        if ((graph.count(key) != 0) == absent) {
+            printf("    %s: %s\n", absent ? "wrong call" : "no call", text.c_str());
+            bad++;
+        }
+    }
+    auto update = [&](const ParityFile &f, const std::string &text) {
+        repo.put(f.path, text);
+        bad += repo.diff(f.path, &graph) != 0;
+        for (const ParityFile &old : files) {
+            if (strcmp(old.path, f.path) == 0) {
+                repo.put(old.path, old.text);
+            }
+        }
+    };
+    for (const ParityFile &f : files) {
+        update(f, std::string(f.text) + "# edited\n");
+    }
+    for (const ParityFile &f : edits) {
+        update(f, f.text);
+    }
+    return bad;
+}
+
+/* `m = make(); m.flush()`: the type make declares in its own file. */
+static int py_declared_return_failures(int pad_files) {
+    return py_typed_call_failures(
+        {{"rt/__init__.py", ""},
+         {"rt/kinds.py", "class Disk:\n    def flush(self):\n        return 1\n\n\n"
+                         "class Mem:\n    def flush(self):\n        return 2\n\n"
+                         "    def twin(self) -> \"Mem\":\n        return self\n"},
+         {"rt/shapes.py", "from typing import Literal, Optional, overload\n\n"
+                          "from rt.kinds import Disk, Mem as M\n\n\n"
+                          "def make() -> M:\n    return build()\n\n\n"
+                          "def maybe() -> Optional[M]:\n    return build()\n\n\n"
+                          "def quoted() -> \"M | None\":\n    return build()\n\n\n"
+                          "def many() -> list[M]:\n    return build()\n\n\n"
+                          "@overload\ndef pick(a: Literal[1]) -> M: ...\n@overload\n"
+                          "def pick(a: Literal[2]) -> Disk: ...\n"
+                          "def pick(a):\n    return build(a)\n\n\n"
+                          "@overload\ndef same(a: Literal[1]) -> M: ...\n@overload\n"
+                          "def same(a: str) -> M | None: ...\n"
+                          "def same(a):\n    return build(a)\n"},
+         {"rt/use.py",
+          "from rt.shapes import make, many, maybe, pick, quoted, same\n\n\n"
+          "def use_make():\n    m = make()\n    m.flush()\n\n\n"
+          "def use_chain():\n    make().twin().flush()\n\n\n"
+          "def use_maybe():\n    m = maybe()\n    m.flush()\n\n\n"
+          "def use_quoted():\n    m = quoted()\n    m.flush()\n\n\n"
+          "def use_many():\n    m = many()\n    m.flush()\n\n\n"
+          "def use_pick(a):\n    m = pick(a)\n    m.flush()\n\n\n"
+          "def use_same(a):\n    m = same(a)\n    m.flush()\n"}},
+        {"rt.use.use_make -> rt.kinds.Mem.flush", "!rt.use.use_make -> rt.kinds.Disk.flush",
+         "rt.use.use_chain -> rt.kinds.Mem.twin", "rt.use.use_chain -> rt.kinds.Mem.flush",
+         "rt.use.use_maybe -> rt.kinds.Mem.flush", "rt.use.use_quoted -> rt.kinds.Mem.flush",
+         "rt.use.use_same -> rt.kinds.Mem.flush", "!rt.use.use_many -> rt.kinds.Mem.flush",
+         "!rt.use.use_pick -> rt.kinds.Mem.flush", "!rt.use.use_pick -> rt.kinds.Disk.flush"},
+        {{"rt/use.py", "from rt.shapes import maybe\n\n\n"
+                       "def added():\n    m = maybe()\n    m.flush()\n"}},
+        pad_files);
+}
+
+TEST(python_call_on_declared_return_of_another_file_sequential) {
+    ASSERT_EQ(py_declared_return_failures(0), 0);
+    PASS();
+}
+
+TEST(python_call_on_declared_return_of_another_file_parallel) {
+    ASSERT_EQ(py_declared_return_failures(40), 0);
+    PASS();
+}
+
 static std::atomic<int> g_defs_full_route{0};
 static void file_defs_route_sink(const char *line) {
     if (line && strstr(line, "path=file_defs_reindex")) {
@@ -22939,6 +23034,8 @@ SUITE(pipeline) {
     RUN_TEST(incremental_update_matches_full_index_parallel);
     RUN_TEST(incremental_update_keeps_typed_calls_sequential);
     RUN_TEST(incremental_update_keeps_typed_calls_parallel);
+    RUN_TEST(python_call_on_declared_return_of_another_file_sequential);
+    RUN_TEST(python_call_on_declared_return_of_another_file_parallel);
     RUN_TEST(incremental_update_without_stored_definitions_rebuilds);
 #ifdef _WIN32
     RUN_TEST(pipeline_lease_windows_ambiguous_missing_and_replaced_names);

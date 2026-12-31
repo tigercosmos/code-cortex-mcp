@@ -1440,12 +1440,18 @@ static const CBMType* py_eval_expr_type_uncached(PyLSPContext* ctx, TSNode node)
                     if (rt || py_is_external_http_client(ctx,
                                   in_scope->data.named.qualified_name))
                         return in_scope;
-                    // An imported project function that returns such a client.
+                    // An imported function: its declared type, when that is
+                    // a known class or such a client. A bare name no class
+                    // answers for stays unknown.
                     const CBMRegisteredFunc* made = cbm_registry_lookup_func(ctx->registry,
                         in_scope->data.named.qualified_name);
                     const CBMType* ret = made
                         ? py_func_return_type(ctx, made->qualified_name) : NULL;
-                    if (ret && py_external_http_client(ctx, ret)) return ret;
+                    if (ret && (py_external_http_client(ctx, ret) ||
+                                (ret->kind == CBM_TYPE_NAMED &&
+                                 cbm_registry_lookup_type(ctx->registry,
+                                     ret->data.named.qualified_name))))
+                        return ret;
                 }
                 // CALLABLE in scope -> calling it returns its return type.
                 if (in_scope->kind == CBM_TYPE_CALLABLE) {
