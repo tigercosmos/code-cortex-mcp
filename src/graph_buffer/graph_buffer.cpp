@@ -1457,14 +1457,14 @@ static int edge_canon_cmp(const canon_rank_t *r, const cbm_gbuf_edge_t *a,
     if (ta != tb) {
         return ta < tb ? -1 : 1;
     }
-    int c = strcmp(a->type ? a->type : "", b->type ? b->type : "");
-    if (c != 0) {
-        return c;
+    const int by_type = strcmp(a->type ? a->type : "", b->type ? b->type : "");
+    if (by_type != 0) {
+        return by_type;
     }
-    c = strcmp(a->properties_json ? a->properties_json : "",
-               b->properties_json ? b->properties_json : "");
-    if (c != 0) {
-        return c;
+    const int by_properties = strcmp(a->properties_json ? a->properties_json : "",
+                                     b->properties_json ? b->properties_json : "");
+    if (by_properties != 0) {
+        return by_properties;
     }
     if (a->source_id != b->source_id) {
         return a->source_id < b->source_id ? -1 : 1;
