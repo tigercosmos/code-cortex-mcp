@@ -186,7 +186,7 @@ typedef struct {
     int seq_cross_def_module_count;
 
     /* True when the namespace map is built from a SUBSET of the project's
-     * files (incremental runs index only the changed files). Such a map
+     * files (an incremental run without the stored files). Such a map
      * cannot prove that a PHP namespace is undeclared, so PHP `use` imports
      * keep the generic (PHP-only) strategies and no vendor evidence is
      * recorded (#1186). */
@@ -341,6 +341,13 @@ void cbm_pipeline_php_classify_imports(const cbm_pipeline_ctx_t *ctx, CBMFileRes
 bool cbm_pipeline_php_vendor_name(const CBMFileResult *result, const char *name);
 bool cbm_pipeline_php_vendor_call(const CBMFileResult *result, const CBMCall *call);
 bool cbm_pipeline_php_vendor_ref(const CBMFileResult *result, const char *name);
+/* The project type that base `b` of `def` names by its full name
+ * (CBMDefinition.php_base_fqns). True when that decides the base: *out is the
+ * type, or NULL when no project file declares it (a vendor class), which must
+ * not bind a namesake. False (not PHP, a global name, no namespace map): keep
+ * the lookup by short name. */
+bool cbm_pipeline_php_base_type(const cbm_gbuf_t *gbuf, const char *project_name,
+                                const CBMDefinition *def, int b, const cbm_gbuf_node_t **out);
 
 /* Build a namespace → File-node-QN map from a set of extraction results.
  * Each result that declared a namespace/package contributes one entry keyed by

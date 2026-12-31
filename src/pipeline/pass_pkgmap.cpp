@@ -3617,6 +3617,55 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
     return resolve_import_strategies(ctx, source_rel, source_file_qn, imp, namespace_map, true);
 }
 
+/* Whether `file_qn` is one of the lines of a namespace-map bucket. */
+static bool ns_bucket_has(const char *bucket, const char *file_qn) {
+    size_t len = strlen(file_qn);
+    for (const char *p = bucket; (p = strstr(p, file_qn)) != NULL; p += len) {
+        if ((p == bucket || p[-1] == '\n') && (p[len] == '\0' || p[len] == '\n')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool cbm_pipeline_php_base_type(const cbm_gbuf_t *gbuf, const char *project_name,
+                                const CBMDefinition *def, int b, const cbm_gbuf_node_t **out) {
+    *out = NULL;
+    CBMHashTable *namespace_map = cbm_pipeline_get_nsmap();
+    const char *fqn = def && def->php_base_fqns ? def->php_base_fqns[b] : NULL;
+    char key[CBM_SZ_1K];
+    if (!gbuf || !fqn || !namespace_map || !php_namespace_key(fqn, key, sizeof(key))) {
+        return false;
+    }
+    char *dot = strrchr(key, '.');
+    if (!dot || !dot[1]) {
+        return false; /* a class of the global namespace */
+    }
+    *dot = '\0';
+    const char *leaf = dot + 1;
+    const char *bucket = (const char *)cbm_ht_get(namespace_map, key);
+    const cbm_gbuf_node_t **hits = NULL;
+    int hit_count = 0;
+    if (!bucket || cbm_gbuf_find_by_name(gbuf, leaf, &hits, &hit_count) != 0 || !hits) {
+        return true;
+    }
+    for (int i = 0; i < hit_count; i++) {
+        const cbm_gbuf_node_t *hit = hits[i];
+        if (!hit || !hit->file_path || !hit->qualified_name ||
+            !cbm_label_is_type_like(hit->label) ||
+            strcmp(hit->qualified_name, def->qualified_name) == 0 || !node_in_php_file(hit) ||
+            (*out && strcmp((*out)->file_path, hit->file_path) <= 0)) {
+            continue;
+        }
+        char *file_qn = cbm_pipeline_fqn_compute(project_name, hit->file_path, "__file__");
+        if (file_qn && ns_bucket_has(bucket, file_qn)) {
+            *out = hit;
+        }
+        free(file_qn);
+    }
+    return true;
+}
+
 /* True when a PHP `use` is PROVEN to name a symbol outside the project: a
  * namespaced name whose namespace (and parent namespace) no project file
  * declares, judged against a namespace map that covers every project file.

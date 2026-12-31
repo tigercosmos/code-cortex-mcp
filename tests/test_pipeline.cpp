@@ -17727,6 +17727,11 @@ static const ParityFile g_typed_call_files[] = {
     {"cs/Use.cs", "using Cs.Data;\nnamespace Cs.App {\n  public class CsChain {\n"
                   "    void Go(Pair p) { p.GetMem().Shut3(); }\n"
                   "    async Task Wait(Pair p) { (await p.LoadMem()).Shut3(); }\n  }\n}\n"},
+    /* PHP: a base class by its full name, an alias of one, and a vendor one. */
+    {"ph/Shop/Kit.php", "<?php\nnamespace Shop;\nclass Kit {}\n"},
+    {"ph/Web/Kit.php", "<?php\nnamespace Web;\nclass Kit extends \\Shop\\Kit {}\n"},
+    {"ph/Web/Kid.php", "<?php\nnamespace Web;\nuse Shop\\Kit as ShopKit;\n"
+                       "class Kid extends ShopKit {}\nclass Odd extends \\Vendor\\Kit {}\n"},
 };
 
 static int typed_call_failures(int pad_files) {
@@ -17777,6 +17782,18 @@ static int typed_call_failures(int pad_files) {
             printf("    %s%s: %d calls, %d right\n", c.caller, c.callee, calls, right);
             bad++;
         }
+    }
+    std::string bases;
+    for (const auto &item : graph) {
+        if (item.first.rfind("INHERITS ", 0) == 0 && item.first.find(".ph.") != std::string::npos) {
+            bases += item.first.substr(item.first.rfind('.', item.first.find(" -> "))) + "\n";
+        }
+    }
+    if (std::count(bases.begin(), bases.end(), '\n') != 2 ||
+        bases.find(".Kit -> ") == std::string::npos || bases.find(".Kid -> ") == std::string::npos ||
+        bases.find("Web.Kit.Kit\n") != std::string::npos) {
+        printf("    the PHP bases are wrong:\n%s", bases.c_str());
+        bad++;
     }
     for (const ParityFile &f : g_typed_call_files) {
         if (strcmp(f.path, "go/go.mod") == 0) {

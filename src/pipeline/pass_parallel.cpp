@@ -3589,6 +3589,16 @@ static void resolve_def_inherits(resolve_ctx_t *rc, resolve_worker_state_t *ws,
         if (cbm_pipeline_php_vendor_ref(result, def->base_classes[b])) {
             continue;
         }
+        /* A namespaced PHP base by its full name. Mirrors pass_semantic.cpp. */
+        const cbm_gbuf_node_t *php_base = NULL;
+        if (cbm_pipeline_php_base_type(rc->main_gbuf, rc->project_name, def, b, &php_base)) {
+            if (php_base && node->id != php_base->id) {
+                cbm_gbuf_insert_edge(ws->local_edge_buf, node->id, php_base->id,
+                                     cbm_semantic_base_edge_type(php_base), "{}");
+                ws->semantic_resolved++;
+            }
+            continue;
+        }
         /* Same order as the sequential semantic pass: an earlier sibling of
          * the class body first (no external-base gate), then the registry. */
         const char *bqn = cbm_registry_resolve_python_class_body_base(

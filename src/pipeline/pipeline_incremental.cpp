@@ -1664,7 +1664,8 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
         /* Re-extracted files spell their Module QNs from the stem collisions
          * of the whole discovered set, as in a full run. */
         .stem_marks = &stem_marks,
-        .namespace_map_partial = true, /* maps are built from changed files only */
+        /* The stored files of each changed language are in the map too. */
+        .namespace_map_partial = context.files.empty(),
         .before_imports = incr_restore_imports,
         .before_imports_data = &edges,
         .project_files = context.files.data(),

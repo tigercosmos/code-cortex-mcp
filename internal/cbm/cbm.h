@@ -286,6 +286,13 @@ typedef struct {
      * cbm_cpp_suppress_foreign_member_call). Tail field: zero-init stays
      * valid. */
     const char *uncertain;
+    /* PHP only: each base_classes entry as the full name it stands for where
+     * the class is written (`\A\B\C`: the namespace and the `use` aliases
+     * applied), aligned with base_classes, which keeps the short names. NULL
+     * when no base is in a namespace, and in a file of several namespaces
+     * (upstream 4bc7d9dd, CBMDefTypeFacts.base_fqns). Tail field: zero-init
+     * stays valid. */
+    const char **php_base_fqns;
 } CBMDefinition;
 
 /* Node-properties key of CBMDefinition.uncertain. */
@@ -871,6 +878,9 @@ typedef struct {
         uint32_t close;
     } class_ends[CBM_CLASS_END_MEMO];
     int class_ends_next;
+    /* PHP: the namespaces and class aliases of the file (php_names_at), NULL
+     * until a class asks; allocated in `scratch`. */
+    void *php_names;
 } CBMExtractCtx;
 
 // --- Public API ---
