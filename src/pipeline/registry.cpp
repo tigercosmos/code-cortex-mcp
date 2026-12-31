@@ -1354,9 +1354,8 @@ bool cbm_suppress_same_module_bound_receiver(CBMLanguage lang, bool is_method,
 /* The weak-call guards above, with their language set in ONE place. Both the
  * sequential (pass_calls.cpp) and parallel (pass_parallel.cpp) resolvers call
  * this, so a language added here reaches both and they cannot diverge. The
- * member guard covers Python and the JS/TS family; the bare-call local-binding
- * guard is Python-only because only Python extraction sets
- * callee_is_locally_bound. */
+ * member guard and the bare-call local-binding guard cover Python and the JS/TS
+ * family, whose extraction sets callee_is_locally_bound. */
 bool cbm_suppress_weak_call(CBMLanguage lang, const CBMCall *call, const char *strategy) {
     bool member_lang = lang == CBM_LANG_PYTHON || lang == CBM_LANG_JAVASCRIPT ||
                        lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX ||
@@ -1367,7 +1366,16 @@ bool cbm_suppress_weak_call(CBMLanguage lang, const CBMCall *call, const char *s
                         * probe: 4,207 junk edges on JetBrains/Exposed). */
                        lang == CBM_LANG_HTML || lang == CBM_LANG_VUE || lang == CBM_LANG_SVELTE ||
                        lang == CBM_LANG_ASTRO;
-    bool local_binding_lang = lang == CBM_LANG_PYTHON;
+    bool js_family =
+        lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX;
+    bool local_binding_lang = lang == CBM_LANG_PYTHON || js_family;
+    /* `function Row({ icon: Badge }) { return <Badge/>; }` under `import { Badge }`: the
+     * local hides the import too. (A flagged JS/TS name is never the import itself:
+     * `require()` and AMD parameters are not flagged.) */
+    if (js_family && call->callee_is_locally_bound && strategy &&
+        (strcmp(strategy, "import_map") == 0 || strcmp(strategy, "import_map_suffix") == 0)) {
+        return true;
+    }
     bool weak_member = cbm_suppress_weak_member_match(member_lang, call->is_method, strategy) &&
                        !cbm_weak_member_unique_name_exempt(lang == CBM_LANG_PYTHON,
                                                            call->receiver_is_self_attribute,

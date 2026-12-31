@@ -751,7 +751,8 @@ bool cbm_weak_member_unique_name_exempt(bool is_python, bool receiver_is_self_at
 /* True when a resolved call's plain CALLS edge is weak-strategy noise: the
  * member guard (Python, JS/TS/TSX, and the HTML/Vue/Svelte/Astro hosts of
  * embedded scripts) less its Python self-attribute exemption, or the bare-call
- * local-binding guard (Python). The one owner of both language sets; the
+ * local-binding guard (Python and JS/TS/TSX, there also for an
+ * import the local hides). The one owner of both language sets; the
  * sequential and parallel resolvers both call it. */
 bool cbm_suppress_weak_call(CBMLanguage lang, const CBMCall *call, const char *strategy);
 

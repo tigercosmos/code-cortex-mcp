@@ -1965,11 +1965,19 @@ TEST(weak_call_guard_owns_language_set) {
     CBMCall bound = {};
     bound.callee_is_locally_bound = true;
     ASSERT_TRUE(cbm_suppress_weak_call(CBM_LANG_PYTHON, &bound, "unique_name"));
-    /* The local-binding guard is Python-only. */
-    ASSERT_FALSE(cbm_suppress_weak_call(CBM_LANG_JAVASCRIPT, &bound, "unique_name"));
+    ASSERT_TRUE(cbm_suppress_weak_call(CBM_LANG_JAVASCRIPT, &bound, "unique_name"));
+    ASSERT_TRUE(cbm_suppress_weak_call(CBM_LANG_TYPESCRIPT, &bound, "suffix_match"));
+    ASSERT_TRUE(cbm_suppress_weak_call(CBM_LANG_TSX, &bound, "field_type_hint"));
+    ASSERT_FALSE(cbm_suppress_weak_call(CBM_LANG_GO, &bound, "unique_name"));
+    /* A JS/TS local hides the import of its name; same-module and typed results stay. */
+    ASSERT_TRUE(cbm_suppress_weak_call(CBM_LANG_TSX, &bound, "import_map"));
+    ASSERT_FALSE(cbm_suppress_weak_call(CBM_LANG_PYTHON, &bound, "import_map"));
+    ASSERT_FALSE(cbm_suppress_weak_call(CBM_LANG_TSX, &bound, "same_module"));
+    ASSERT_FALSE(cbm_suppress_weak_call(CBM_LANG_TSX, &bound, "lsp_ts_local"));
 
     CBMCall plain = {};
     ASSERT_FALSE(cbm_suppress_weak_call(CBM_LANG_PYTHON, &plain, "suffix_match"));
+    ASSERT_FALSE(cbm_suppress_weak_call(CBM_LANG_TSX, &plain, "import_map"));
     PASS();
 }
 

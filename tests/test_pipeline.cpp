@@ -17905,6 +17905,34 @@ TEST(ts_index_file_calls_join_their_callers) {
     PASS();
 }
 
+/* #1355: a callee bound inside the function is never a same-named function of another
+ * file, nor the import it hides (Override). The controls resolve by the same weak
+ * guess: a name bound nowhere, and one taken out of a store object. */
+static const TsCallsCase g_ts_local_binding_calls = {
+    {{"ts1/far.ts", "export function submitForm() {}\nexport function setOpen() {}\n"
+                    "export function onDone() {}\nexport function item() {}\n"
+                    "export function unboundFn() {}\nexport function removeItem() {}\n"},
+     {"ts1/Badge.tsx", "export function Badge() { return <span/>; }\n"},
+     {"ts1/Form.tsx",
+      "import { Badge } from './Badge';\n"
+      "export function Form(onDone: any) {\n"
+      "  const submitForm = useCallback(() => 1, []);\n"
+      "  const [open, setOpen] = useState(false);\n"
+      "  const { removeItem } = useStore();\n"
+      "  submitForm(); setOpen(true); onDone(); unboundFn(); removeItem();\n"
+      "  return <Badge />;\n}\n"
+      "export function Override(Badge: any) { return <Badge />; }\n"},
+     {"ts1/loop.js", "function each(xs) { for (const item of xs) { item(); } }\n"
+                     "function mapped(xs) { return xs.map(item => item()); }\n"
+                     "module.exports = { each, mapped };\n"}},
+    {"Form.Form -> far.unboundFn", "Form.Form -> far.removeItem", "Form.Form -> Badge.Badge"}};
+
+TEST(pipeline_tsx_local_binding_not_bound_to_homonym_issue1355) {
+    ASSERT_EQ(ts_calls_failures(g_ts_local_binding_calls, 0), 0);
+    ASSERT_EQ(ts_calls_failures(g_ts_local_binding_calls, 40), 0);
+    PASS();
+}
+
 /* Methods of an imported generic, and calls in nested functions and object literals. */
 static const TsCallsCase g_ts_nested_generic_calls = {
     {{"ts1/repo.ts", "export class Base { save(): void {} }\n"
@@ -23197,6 +23225,7 @@ SUITE(pipeline) {
     RUN_TEST(python_call_through_a_module_object_parallel);
     RUN_TEST(ts_index_file_calls_join_their_callers);
     RUN_TEST(ts_nested_functions_call_imported_generic_methods);
+    RUN_TEST(pipeline_tsx_local_binding_not_bound_to_homonym_issue1355);
     RUN_TEST(incremental_update_without_stored_definitions_rebuilds);
 #ifdef _WIN32
     RUN_TEST(pipeline_lease_windows_ambiguous_missing_and_replaced_names);

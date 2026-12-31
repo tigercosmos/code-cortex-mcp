@@ -11587,6 +11587,116 @@ TEST(extract_python_bare_call_flags_locally_bound_callee) {
     PASS();
 }
 
+/* JS/TS (#1355): a bare call or JSX tag is flagged when the nearest binding of its name
+ * inside a function holds a value. The callee name says what is expected: `v_*` is
+ * flagged, `d_*` (may be the project definition, or bound nowhere here) is not. */
+static int js_bound_flag_failures(const char *src, CBMLanguage lang, const char *path, int calls) {
+    CBMFileResult *r = extract(src, lang, "t", path);
+    if (!r || r->has_error) {
+        printf("    %s: no clean parse\n", path);
+        cbm_free_result(r);
+        return 1;
+    }
+    int bad = 0;
+    int seen = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        const char *cn = r->calls.items[i].callee_name;
+        bool value = cn && (strncmp(cn, "v_", 2) == 0 || strncmp(cn, "V_", 2) == 0);
+        bool other = cn && (strncmp(cn, "d_", 2) == 0 || strncmp(cn, "D_", 2) == 0);
+        if (!value && !other) {
+            continue;
+        }
+        seen++;
+        if (r->calls.items[i].callee_is_locally_bound != value) {
+            printf("    %s: %s flagged=%d\n", path, cn, !value);
+            bad++;
+        }
+    }
+    if (seen != calls) {
+        printf("    %s: %d calls seen, %d expected\n", path, seen, calls);
+        bad++;
+    }
+    cbm_free_result(r);
+    return bad;
+}
+
+TEST(extract_tsx_bare_call_flags_locally_bound_callee) {
+    int bad = js_bound_flag_failures(
+        "import { D_Imported, d_imported } from './x';\n"
+        "const d_module = make();\n"
+        "export function Form(v_param: any, { v_x: v_renamed, d_prop }: any, V_Tag: any,\n"
+        "                     v_dflt = 1, ...v_rest: any[]) {\n"
+        "  v_late();\n" /* a binding holds above its declaration too */
+        "  const [open, v_setOpen] = useState(false);\n"
+        "  const v_cb = useCallback(() => v_setOpen(true), []);\n"
+        "  const { d_removeItem } = useStore();\n"
+        "  const d_arrow = () => { v_cb(); d_unbound(); };\n"
+        "  const d_alias = d_imported;\n"
+        "  const d_member = props.d_member;\n"
+        "  const d_bound = d_imported.bind(null);\n"
+        "  function d_decl() { v_param(); }\n"
+        "  v_param(); v_renamed(); d_prop(); v_dflt(); v_rest(); v_setOpen(); v_cb();\n"
+        "  d_removeItem(); d_arrow(); d_alias(); d_member(); d_bound(); d_decl(); d_module();\n"
+        "  d_imported();\n"
+        "  const v_late = debounce(1);\n"
+        "  return <V_Tag><D_Imported /></V_Tag>;\n"
+        "}\n"
+        "export function after() { d_unbound(); }\n",
+        CBM_LANG_TSX, "f.tsx", 24);
+    bad += js_bound_flag_failures(
+        "function f(xs) {\n"
+        "  for (const v_item of xs) { v_item(); }\n"
+        "  try { xs(); } catch (v_err) { v_err(); }\n"
+        "  if (xs) { var v_hoisted = new Thing(); }\n"
+        "  v_hoisted();\n"
+        "  { const d_block = 1; }\n" /* another block's binding is not in scope here */
+        "  d_block();\n"
+        "  const d_req = require('./req');\n  d_req();\n"
+        "  return xs.map(v_each => v_each());\n"
+        "}\n"
+        /* Two functions, one name: only the one whose parameter it is. */
+        "function g(v_fn) { return function (y) { return v_fn(y); }; }\n"
+        "define(['./util'], function (d_util) { d_util(); });\n",
+        CBM_LANG_JAVASCRIPT, "f.js", 8);
+    ASSERT_EQ(bad, 0);
+    /* Shadowing: the nearest binding decides, a nested function over a parameter. */
+    CBMFileResult *r = extract("function a(run) { function b() { function run() {} run(); } run(); }\n",
+                               CBM_LANG_JAVASCRIPT, "t", "s.js");
+    ASSERT_NOT_NULL(r);
+    int flagged = 0;
+    int unflagged = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        if (strcmp(r->calls.items[i].callee_name, "run") == 0) {
+            (r->calls.items[i].callee_is_locally_bound ? flagged : unflagged)++;
+        }
+    }
+    cbm_free_result(r);
+    ASSERT_EQ(flagged, 1);
+    ASSERT_EQ(unflagged, 1);
+    PASS();
+}
+
+/* Deep nesting stays linear and in bounds, whatever is bound. */
+TEST(extract_js_local_bindings_survive_deep_nesting) {
+    enum { LEVELS = 3000 };
+    std::string src;
+    for (int i = 0; i < LEVELS; i++) {
+        src += "f(a=>{a();";
+    }
+    for (int i = 0; i < LEVELS; i++) {
+        src += "});";
+    }
+    CBMFileResult *r = extract(src.c_str(), CBM_LANG_JAVASCRIPT, "t", "deep.js");
+    ASSERT_NOT_NULL(r);
+    int flagged = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        flagged += r->calls.items[i].callee_is_locally_bound;
+    }
+    cbm_free_result(r);
+    ASSERT_GT(flagged, 0);
+    PASS();
+}
+
 /* The bare-call flag is DEPTH-INDEPENDENT and UNWOUND when its scope closes.
  * The answer is carried by the unified walk (bound on scope open, unwound on
  * pop), not recomputed per call by ascending the tree — an ascent is O(depth)
@@ -15395,6 +15505,8 @@ SUITE(extraction) {
     RUN_TEST(extract_go_servemux_method_pattern_handler_issue2537);
     RUN_TEST(extract_python_bare_call_flags_locally_bound_callee);
     RUN_TEST(extract_python_bare_call_flag_is_depth_independent);
+    RUN_TEST(extract_tsx_bare_call_flags_locally_bound_callee);
+    RUN_TEST(extract_js_local_bindings_survive_deep_nesting);
 
     /* R box-module imports + member calls */
     RUN_TEST(registry_summary_owns_definition_and_infrastructure_strings);

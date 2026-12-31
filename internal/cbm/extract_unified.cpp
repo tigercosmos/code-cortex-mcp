@@ -411,6 +411,393 @@ bool cbm_walk_amd_dependency_binds(const CBMExtractCtx *ctx, const WalkState *st
     return end > start && cbm_walk_python_param_is_bound(state, ctx->source + start, end - start);
 }
 
+/* ── JS/TS lexical bindings (#1355, upstream 81b441e0 and 109bc0cc) ────────
+ *
+ * `setOpen()` in a function that holds `const [open, setOpen] = useState()` is that
+ * local, never a `setOpen` of another file. The walk records every function-level
+ * binding, and every bare call and JSX tag with the scope it stands in; the calls are
+ * answered when the walk is over, because a binding holds in its whole scope, also
+ * above its declaration.
+ *
+ * The nearest scope that binds the name decides, and only a binding that cannot be the
+ * project definition of that name flags the call:
+ *
+ *   a value     a parameter, `const [x] =`, `for (const x of ..)`, `catch (x)`, and
+ *               `const x = <a call, literal, object, array or new>`
+ *   may be one  a function or class, `const x = y` / `y.x` / `(..) => ..`, and the
+ *               names taken out of an object: `{ removeItem }` = useStore() names
+ *               the function `removeItem` more often than not
+ *
+ * A module-level binding is no evidence. Failure (memory, nesting) flags nothing. */
+enum {
+    JS_BIND_INITIAL = 32,
+    JS_BIND_MAX_PATTERN_DEPTH = 16, /* `[[[x]]]` */
+    JS_BIND_MAX_SCOPE_HOPS = 512,   /* keeps deep nesting linear */
+    JS_BIND_FILTER_BITS = 4096,
+    JS_BIND_WORD_BITS = 64,
+};
+
+typedef struct {
+    int parent; /* -1 = the module */
+    uint32_t depth;
+    bool is_function;
+} JsScope;
+
+typedef struct {
+    CBMParamName name;
+    uint32_t hash;
+    int scope;
+    bool maybe_definition;
+} JsBinding;
+
+typedef struct {
+    CBMParamName name;
+    int scope;
+    int call; /* index in result->calls */
+} JsBareCall;
+
+template <typename T> struct JsList {
+    T *items;
+    int count;
+    int cap;
+};
+
+typedef struct {
+    JsList<JsScope> scopes;
+    JsList<JsBinding> bindings;
+    JsList<JsBareCall> calls;
+    int current; /* innermost open scope, -1 = the module */
+    bool enabled;
+} JsBindings;
+
+template <typename T> static bool js_push(JsList<T> *list, const T &item) {
+    if (list->count == list->cap) {
+        if (list->cap > INT32_MAX / (int)(PAIR_LEN * sizeof(T))) {
+            return false;
+        }
+        int cap = JS_BIND_INITIAL;
+        if (list->cap > 0) {
+            cap = list->cap * PAIR_LEN;
+        }
+        T *grown = (T *)realloc(list->items, (size_t)cap * sizeof(T));
+        if (!grown) {
+            return false;
+        }
+        list->items = grown;
+        list->cap = cap;
+    }
+    list->items[list->count++] = item;
+    return true;
+}
+
+static bool js_kind_in(const char *kind, const char *const *kinds, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        if (strcmp(kind, kinds[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void js_open_scope(JsBindings *b, uint32_t depth, bool is_function) {
+    JsScope scope = {b->current, depth, is_function};
+    if (js_push(&b->scopes, scope)) {
+        b->current = b->scopes.count - SKIP_ONE;
+    } else {
+        b->enabled = false;
+    }
+}
+
+static CBMParamName js_name_span(const CBMExtractCtx *ctx, TSNode node) {
+    uint32_t start = ts_node_start_byte(node);
+    uint32_t end = ts_node_end_byte(node);
+    CBMParamName span = {ctx->source + start, end > start ? end - start : 0};
+    return span;
+}
+
+static void js_bind(const CBMExtractCtx *ctx, JsBindings *b, TSNode name, int scope,
+                    bool maybe_definition) {
+    if (scope < 0) {
+        return; /* module level */
+    }
+    JsBinding binding = {js_name_span(ctx, name), 0, scope, maybe_definition};
+    binding.hash = py_param_hash(binding.name);
+    if (binding.name.len > 0 && !js_push(&b->bindings, binding)) {
+        b->enabled = false;
+    }
+}
+
+/* Bind the names of a parameter or declarator pattern. `renamed_maybe`: may the name in
+ * `{ exported: name }` be a definition? Not for a parameter. */
+static void js_bind_pattern(const CBMExtractCtx *ctx, JsBindings *b, TSNode pattern, int scope,
+                            bool maybe_definition, bool renamed_maybe, int nesting) {
+    if (ts_node_is_null(pattern) || nesting > JS_BIND_MAX_PATTERN_DEPTH || scope < 0) {
+        return;
+    }
+    const char *kind = ts_node_type(pattern);
+    if (strcmp(kind, "identifier") == 0) {
+        js_bind(ctx, b, pattern, scope, maybe_definition);
+        return;
+    }
+    if (strcmp(kind, "shorthand_property_identifier_pattern") == 0) {
+        js_bind(ctx, b, pattern, scope, true);
+        return;
+    }
+    if (strcmp(kind, "required_parameter") == 0 || strcmp(kind, "optional_parameter") == 0) {
+        js_bind_pattern(ctx, b, ts_node_child_by_field_name(pattern, TS_FIELD("pattern")), scope,
+                        maybe_definition, renamed_maybe, nesting + 1);
+        return;
+    }
+    if (strcmp(kind, "assignment_pattern") == 0 || strcmp(kind, "object_assignment_pattern") == 0) {
+        js_bind_pattern(ctx, b, ts_node_child_by_field_name(pattern, TS_FIELD("left")), scope,
+                        maybe_definition, renamed_maybe, nesting + 1);
+        return;
+    }
+    if (strcmp(kind, "pair_pattern") == 0) {
+        js_bind_pattern(ctx, b, ts_node_child_by_field_name(pattern, TS_FIELD("value")), scope,
+                        renamed_maybe, renamed_maybe, nesting + 1);
+        return;
+    }
+    bool is_array = strcmp(kind, "array_pattern") == 0;
+    if (!is_array && strcmp(kind, "object_pattern") != 0 && strcmp(kind, "rest_pattern") != 0) {
+        return;
+    }
+    TSTreeCursor cursor = ts_tree_cursor_new(pattern);
+    for (bool more = ts_tree_cursor_goto_first_child(&cursor); more;
+         more = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        TSNode child = ts_tree_cursor_current_node(&cursor);
+        if (ts_node_is_named(child)) {
+            js_bind_pattern(ctx, b, child, scope, maybe_definition && !is_array, renamed_maybe,
+                            nesting + 1);
+        }
+    }
+    ts_tree_cursor_delete(&cursor);
+}
+
+/* Does this initializer clearly make a value, so that the variable is no name for a
+ * definition? `require('./x')` binds a module and `f.bind(..)` is `f`. */
+static bool js_makes_value(const CBMExtractCtx *ctx, TSNode value) {
+    static const char *const kinds[] = {
+        "new_expression", "string",    "template_string", "number", "true", "false",
+        "null",           "undefined", "regex",           "object", "array"};
+    if (ts_node_is_null(value)) {
+        return false;
+    }
+    const char *kind = ts_node_type(value);
+    if (strcmp(kind, "call_expression") != 0) {
+        return js_kind_in(kind, kinds, sizeof(kinds) / sizeof(kinds[0]));
+    }
+    TSNode fn = ts_node_child_by_field_name(value, TS_FIELD("function"));
+    if (ts_node_is_null(fn)) {
+        return false;
+    }
+    const char *fk = ts_node_type(fn);
+    if (strcmp(fk, "member_expression") == 0) {
+        TSNode member = ts_node_child_by_field_name(fn, TS_FIELD("property"));
+        return ts_node_is_null(member) || !amd_node_text_is(ctx, member, "bind");
+    }
+    return strcmp(fk, "import") != 0 && !amd_node_text_is(ctx, fn, "require");
+}
+
+/* The scope of a `var`: the function around the current scope, or the module. */
+static int js_function_scope(const JsBindings *b) {
+    int scope = b->current;
+    for (int hops = 0; scope >= 0 && !b->scopes.items[scope].is_function; hops++) {
+        if (hops == JS_BIND_MAX_SCOPE_HOPS) {
+            return -1;
+        }
+        scope = b->scopes.items[scope].parent;
+    }
+    return scope;
+}
+
+/* Bind what a function binds inside itself, in the scope just opened for it. */
+static void js_bind_function(const CBMExtractCtx *ctx, JsBindings *b, TSNode node,
+                             const WalkState *state) {
+    /* The factory of an AMD define(): its parameters are the modules it names. */
+    bool maybe_definition = state->amd_factory_end_byte != 0 &&
+                            ts_node_start_byte(node) == state->amd_factory_start_byte &&
+                            ts_node_end_byte(node) == state->amd_factory_end_byte;
+    js_bind_pattern(ctx, b, ts_node_child_by_field_name(node, TS_FIELD("parameter")), b->current,
+                    maybe_definition, maybe_definition, 0);
+    TSNode params = ts_node_child_by_field_name(node, TS_FIELD("parameters"));
+    if (ts_node_is_null(params)) {
+        return;
+    }
+    TSTreeCursor cursor = ts_tree_cursor_new(params);
+    for (bool more = ts_tree_cursor_goto_first_child(&cursor); more;
+         more = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        TSNode param = ts_tree_cursor_current_node(&cursor);
+        if (ts_node_is_named(param)) {
+            js_bind_pattern(ctx, b, param, b->current, maybe_definition, maybe_definition, 0);
+        }
+    }
+    ts_tree_cursor_delete(&cursor);
+}
+
+/* Record the bare calls and JSX tags handle_calls made of `node`. */
+static void js_note_calls(const CBMExtractCtx *ctx, JsBindings *b, TSNode node, int first_call) {
+    if (b->current < 0) {
+        return;
+    }
+    static const char *const fields[] = {"function", "constructor", "name"};
+    TSNode name = {};
+    for (const char *field : fields) {
+        if (ts_node_is_null(name)) {
+            name = ts_node_child_by_field_name(node, field, (uint32_t)strlen(field));
+        }
+    }
+    if (ts_node_is_null(name) || strcmp(ts_node_type(name), "identifier") != 0) {
+        return;
+    }
+    CBMParamName span = js_name_span(ctx, name);
+    for (int i = first_call; i < ctx->result->calls.count; i++) {
+        const char *callee = ctx->result->calls.items[i].callee_name;
+        if (callee && strlen(callee) == span.len && memcmp(callee, span.ptr, span.len) == 0) {
+            JsBareCall call = {span, b->current, i};
+            if (!js_push(&b->calls, call)) {
+                b->enabled = false;
+            }
+        }
+    }
+}
+
+static void js_track_bindings(const CBMExtractCtx *ctx, JsBindings *b, TSNode node,
+                              const WalkState *state, uint32_t depth, int first_call) {
+    static const char *const functions[] = {
+        "function_declaration", "function_expression", "generator_function_declaration",
+        "generator_function",   "arrow_function",      "method_definition"};
+    static const char *const blocks[] = {"statement_block", "for_statement", "for_in_statement",
+                                         "switch_body",     "catch_clause",  "class_static_block"};
+    if (!b->enabled) {
+        return;
+    }
+    while (b->current >= 0 && b->scopes.items[b->current].depth >= depth) {
+        b->current = b->scopes.items[b->current].parent;
+    }
+    if (!ts_node_is_named(node)) {
+        return;
+    }
+    if (ctx->result->calls.count > first_call) {
+        js_note_calls(ctx, b, node, first_call);
+    }
+    const char *kind = ts_node_type(node);
+    if (js_kind_in(kind, functions, sizeof(functions) / sizeof(functions[0]))) {
+        TSNode name = ts_node_child_by_field_name(node, TS_FIELD("name"));
+        bool declares = strstr(kind, "declaration") != NULL;
+        if (declares && !ts_node_is_null(name)) {
+            js_bind(ctx, b, name, b->current, true);
+        }
+        js_open_scope(b, depth, true);
+        if (!b->enabled) {
+            return;
+        }
+        if (!declares && !ts_node_is_null(name) && strcmp(ts_node_type(name), "identifier") == 0) {
+            js_bind(ctx, b, name, b->current, true); /* `function run() { run(); }` */
+        }
+        js_bind_function(ctx, b, node, state);
+    } else if (js_kind_in(kind, blocks, sizeof(blocks) / sizeof(blocks[0]))) {
+        js_open_scope(b, depth, false);
+        if (!b->enabled) {
+            return;
+        }
+        if (strcmp(kind, "catch_clause") == 0) {
+            js_bind_pattern(ctx, b, ts_node_child_by_field_name(node, TS_FIELD("parameter")),
+                            b->current, false, false, 0);
+        } else if (strcmp(kind, "for_in_statement") == 0) {
+            TSNode declared = ts_node_child_by_field_name(node, TS_FIELD("kind"));
+            if (!ts_node_is_null(declared)) {
+                bool is_var = strcmp(ts_node_type(declared), "var") == 0;
+                js_bind_pattern(ctx, b, ts_node_child_by_field_name(node, TS_FIELD("left")),
+                                is_var ? js_function_scope(b) : b->current, false, true, 0);
+            }
+        }
+    } else if (strcmp(kind, "class_declaration") == 0) {
+        TSNode name = ts_node_child_by_field_name(node, TS_FIELD("name"));
+        if (!ts_node_is_null(name)) {
+            js_bind(ctx, b, name, b->current, true);
+        }
+    } else if (strcmp(kind, "variable_declarator") == 0 && b->current >= 0) {
+        if (!state->parent_known) {
+            b->enabled = false;
+            return;
+        }
+        bool is_var = strcmp(ts_node_type(state->parent), "variable_declaration") == 0;
+        TSNode value = ts_node_child_by_field_name(node, TS_FIELD("value"));
+        js_bind_pattern(ctx, b, ts_node_child_by_field_name(node, TS_FIELD("name")),
+                        is_var ? js_function_scope(b) : b->current, !js_makes_value(ctx, value),
+                        true, 0);
+    }
+}
+
+/* The slot of (scope, name) in a table of binding indexes + 1 (0 = empty). */
+static uint32_t js_binding_slot(const JsBindings *b, const int *table, uint32_t mask,
+                                CBMParamName name, uint32_t hash, int scope) {
+    uint32_t at = (hash ^ ((uint32_t)scope * 2654435761u)) & mask;
+    for (; table[at] != 0; at = (at + 1) & mask) {
+        const JsBinding *have = &b->bindings.items[table[at] - SKIP_ONE];
+        if (have->scope == scope && have->hash == hash && have->name.len == name.len &&
+            memcmp(have->name.ptr, name.ptr, name.len) == 0) {
+            break;
+        }
+    }
+    return at;
+}
+
+/* Flag the recorded calls whose nearest binding is a value. */
+static void js_flag_local_calls(CBMExtractCtx *ctx, const JsBindings *b) {
+    if (!b->enabled || b->calls.count == 0 || b->bindings.count == 0) {
+        return;
+    }
+    size_t cap = JS_BIND_INITIAL;
+    while (cap < (size_t)b->bindings.count * PAIR_LEN) {
+        cap *= PAIR_LEN;
+    }
+    int *table = (int *)calloc(cap, sizeof(*table));
+    if (!table) {
+        return;
+    }
+    uint32_t mask = (uint32_t)(cap - SKIP_ONE);
+    /* Most called names are bound nowhere in the file: a bit per hash says so. */
+    uint64_t seen[JS_BIND_FILTER_BITS / JS_BIND_WORD_BITS] = {0};
+    for (int i = 0; i < b->bindings.count; i++) {
+        JsBinding *binding = &b->bindings.items[i];
+        uint32_t at = js_binding_slot(b, table, mask, binding->name, binding->hash, binding->scope);
+        if (table[at] == 0) {
+            table[at] = i + SKIP_ONE;
+        } else if (binding->maybe_definition) {
+            b->bindings.items[table[at] - SKIP_ONE].maybe_definition = true;
+        }
+        uint32_t bit = binding->hash % JS_BIND_FILTER_BITS;
+        seen[bit / JS_BIND_WORD_BITS] |= (uint64_t)1 << (bit % JS_BIND_WORD_BITS);
+    }
+    for (int i = 0; i < b->calls.count; i++) {
+        const JsBareCall *call = &b->calls.items[i];
+        uint32_t hash = py_param_hash(call->name);
+        uint32_t bit = hash % JS_BIND_FILTER_BITS;
+        if (((seen[bit / JS_BIND_WORD_BITS] >> (bit % JS_BIND_WORD_BITS)) & 1U) == 0) {
+            continue;
+        }
+        int scope = call->scope;
+        for (int hops = 0; scope >= 0 && hops < JS_BIND_MAX_SCOPE_HOPS; hops++) {
+            int found = table[js_binding_slot(b, table, mask, call->name, hash, scope)];
+            if (found != 0) {
+                ctx->result->calls.items[call->call].callee_is_locally_bound =
+                    !b->bindings.items[found - SKIP_ONE].maybe_definition;
+                break;
+            }
+            scope = b->scopes.items[scope].parent;
+        }
+    }
+    free(table);
+}
+
+static void js_bindings_free(JsBindings *b) {
+    free(b->scopes.items);
+    free(b->bindings.items);
+    free(b->calls.items);
+}
+
 // Recompute state flags from the current scope stack, for the node at byte `pos`.
 static void recompute_state(WalkState *state, const char *module_qn, uint32_t pos) {
     state->enclosing_func_qn = module_qn;
@@ -2025,6 +2412,10 @@ void cbm_extract_unified(CBMExtractCtx *ctx) {
     state.py_param_stack = state.inline_py_param_stack;
     state.py_param_stack_capacity = INLINE_PY_PARAM_STACK;
 
+    JsBindings js_bindings = {};
+    js_bindings.current = -1;
+    js_bindings.enabled = amd_js_walk(ctx->language);
+
     uint32_t depth = 0;
     uint32_t max_depth = 0;
     uint32_t visited = 0;
@@ -2085,7 +2476,9 @@ void cbm_extract_unified(CBMExtractCtx *ctx) {
 
         handle_string_constants(ctx, node, &state);
         handle_url_builders(ctx, node, &state);
+        int first_call = ctx->result->calls.count;
         handle_calls(ctx, node, spec, &state);
+        js_track_bindings(ctx, &js_bindings, node, &state, depth, first_call);
         handle_usages(ctx, node, spec, &state);
         handle_throws(ctx, node, spec, &state);
         handle_readwrites(ctx, node, spec, &state);
@@ -2124,6 +2517,8 @@ void cbm_extract_unified(CBMExtractCtx *ctx) {
     /* The node that tripped the budget was counted but never handled. */
     ctx->walk_nodes_visited = ctx->walk_budget_exhausted ? visited - 1 : visited;
     ctx->walk_max_depth = max_depth;
+    js_flag_local_calls(ctx, &js_bindings);
+    js_bindings_free(&js_bindings);
     free(ancestors);
     ts_tree_cursor_delete(&cursor);
     cbm_usage_dedup_end(ctx, owns_usage_dedup);

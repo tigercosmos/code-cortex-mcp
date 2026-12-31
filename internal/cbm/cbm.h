@@ -340,10 +340,12 @@ typedef struct {
                                     // x.foo() where x is not self/cls/super() and is not
                                     // rooted in an imported name. Read by the weak-member
                                     // guard. Default false.
-    bool callee_is_locally_bound;   // bare call foo() whose callee identifier is bound as a
-                                    // parameter of an enclosing function or lambda, so it
-                                    // cannot be the module-level foo. Python only today. Read
-                                    // by the weak-local-binding guard. Default false.
+    bool callee_is_locally_bound;   // bare call foo() (JS/TS: also a JSX tag <Foo/>) whose
+                                    // callee is bound inside an enclosing function, so it
+                                    // cannot be another foo of the project. Python: a
+                                    // parameter of a function or lambda. JS/TS: a parameter
+                                    // or a variable that holds a value (extract_unified.cpp).
+                                    // Read by the weak-local-binding guard. Default false.
     bool receiver_is_self_attribute; // Python member call whose receiver is an attribute
                                      // chain rooted at self/cls but not self/cls itself
                                      // (self.compiler.apply_converters()). An object the
