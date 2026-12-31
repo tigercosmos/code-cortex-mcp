@@ -1500,7 +1500,11 @@ static const CBMType *lookup_member_type_at(TSLSPContext *ctx, const CBMType *re
                 }
             }
         }
-        return cbm_type_unknown();
+        /* Not in the type's own lists (a type registered from another file
+         * carries no method list, and its bases are not in them): look the
+         * member up on the generic by name, as for a plain named type,
+         * unsubstituted (upstream 392cb934). */
+        base = cbm_type_named(ctx->arena, base->data.template_type.template_name);
     }
 
     if (base->kind == CBM_TYPE_OBJECT_LIT) {
@@ -1713,6 +1717,10 @@ static const CBMRegisteredFunc *lookup_method_at(TSLSPContext *ctx, const CBMTyp
                 }
             }
         }
+        /* As for a named type: by receiver, then the bases. The named branch
+         * below marks the type visited, so a generic whose bases lead back to
+         * it ends there (upstream 392cb934). */
+        base = cbm_type_named(ctx->arena, base->data.template_type.template_name);
     }
 
     if (base->kind == CBM_TYPE_UNION || base->kind == CBM_TYPE_INTERSECTION) {
@@ -2103,7 +2111,16 @@ static const CBMType* resolve_type_with_imports(TSLSPContext* ctx, const CBMType
             new_args[i] = resolve_type_with_imports(ctx, t->data.template_type.template_args[i]);
         }
         new_args[ac] = NULL;
-        return cbm_type_template(ctx->arena, t->data.template_type.template_name, new_args, ac);
+        /* The generic itself may be imported too: `Repo<string>` with
+         * `import { Repo } from './repo'` names repo.Repo, not this module's. */
+        const char *generic = t->data.template_type.template_name;
+        if (generic) {
+            const CBMType *named =
+                resolve_type_with_imports(ctx, cbm_type_named(ctx->arena, generic));
+            if (named && named->kind == CBM_TYPE_NAMED && named->data.named.qualified_name)
+                generic = named->data.named.qualified_name;
+        }
+        return cbm_type_template(ctx->arena, generic, new_args, ac);
     }
     if (t->kind == CBM_TYPE_UNION || t->kind == CBM_TYPE_INTERSECTION) {
         if (!t->data.union_type.members || t->data.union_type.count == 0) return t;

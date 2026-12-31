@@ -2066,6 +2066,51 @@ static int find_resolved_arr(const CBMResolvedCallArray *arr, const char *caller
     return -1;
 }
 
+/* A receiver typed by an imported generic (`r: Repo<string>`): the generic's own name
+ * resolves through the imports like its arguments, and its methods are found by receiver
+ * and then on its bases, since a type registered from another file carries no method
+ * list. */
+TEST(tslsp_crossfile_imported_generic_method) {
+    const char *source = "import { Repo } from './repo';\n"
+                         "function go(r: Repo<string>) { r.find(); r.save(); r.absent(); }\n";
+    CBMLSPDef defs[6];
+    memset(defs, 0, sizeof(defs));
+    static const char *const rows[6][5] = {
+        {"test.main.go", "go", "Function", "test.main", NULL},
+        {"test.repo.Repo", "Repo", "Class", "test.repo", NULL},
+        {"test.repo.Repo.find", "find", "Method", "test.repo", "test.repo.Repo"},
+        {"test.repo.Base", "Base", "Class", "test.repo", NULL},
+        {"test.repo.Base.save", "save", "Method", "test.repo", "test.repo.Base"},
+        {"test.main.absent", "absent", "Function", "test.main", NULL},
+    };
+    for (int i = 0; i < 6; i++) {
+        defs[i].qualified_name = rows[i][0];
+        defs[i].short_name = rows[i][1];
+        defs[i].label = rows[i][2];
+        defs[i].def_module_qn = rows[i][3];
+        defs[i].receiver_type = rows[i][4];
+    }
+    /* A base that leads back to the type must not loop. */
+    defs[1].embedded_types = "test.repo.Base";
+    defs[3].embedded_types = "test.repo.Repo";
+    const char *imp_names[] = {"Repo"};
+    const char *imp_qns[] = {"test.repo"};
+
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMResolvedCallArray out = {0};
+    cbm_run_ts_lsp_cross(&arena, source, (int)strlen(source), "test.main",
+                         /*js_mode=*/false, /*jsx_mode=*/false, /*dts_mode=*/false, defs, 6,
+                         imp_names, imp_qns, 1, NULL, &out);
+
+    ASSERT_GTE(find_resolved_arr(&out, "test.main.go", "test.repo.Repo.find"), 0);
+    ASSERT_GTE(find_resolved_arr(&out, "test.main.go", "test.repo.Base.save"), 0);
+    ASSERT_LT(find_resolved_arr(&out, "test.main.go", "absent"), 0);
+
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
 TEST(tslsp_crossfile_method_dispatch) {
     const char *source =
         "import { Conn } from './conn';\n"
@@ -5118,6 +5163,7 @@ SUITE(ts_lsp) {
     RUN_TEST(tslsp_nocrash_const_assertion_chain);
 
     /* Cross-file resolution */
+    RUN_TEST(tslsp_crossfile_imported_generic_method);
     RUN_TEST(tslsp_crossfile_method_dispatch);
     RUN_TEST(tslsp_crossfile_new_expression_receiver_issue1354);
     RUN_TEST(tslsp_crossfile_same_name_file_receiver_issue1354);
