@@ -2925,6 +2925,157 @@ TEST(ei_python_example_project_import_binds_its_own_package) {
  * SUITE registration
  * ═══════════════════════════════════════════════════════════════════════════ */
 
+/* A Java or Kotlin import names a declaration by its package: the edge goes to
+ * the file declaring the name, whatever the file is called, and not to the
+ * first file of the package. A package or a name nobody in the project
+ * declares gives no edge, though a class of the same name exists. A nested
+ * Kotlin type has the qualified name of a top-level one (Dns.Request here), and
+ * the plain import still names the top-level type. One importer
+ * per line; `pad` above MIN_FILES_FOR_PARALLEL(50) takes the parallel route. */
+static int ei_declared_import_case(int pad) {
+    static const struct {
+        const char *dir; /* the importer's */
+        const char *ext;
+        const char *line;
+        const char *file; /* NULL: no edge */
+    } rows[] = {
+        {"app", "java", "import com.x.dto.Beta;", "dto/Beta.java"},
+        {"app", "java", "import com.x.dto.Gamma;", "dto/Beta.java"},
+        {"app", "java", "import com.x.dto.Alpha.Inner;", "dto/Alpha.java"},
+        {"app", "java", "import static com.x.dto.Beta.size;", "dto/Beta.java"},
+        {"app", "java", "import static com.x.dto.Beta.*;", "dto/Beta.java"},
+        {"app", "java", "import com.x.dto.*;", "dto/Alpha.java"},
+        {"app", "java", "import com.x.dto.Generated;", NULL},
+        {"app", "java", "import org.lib.Beta;", NULL},
+        {"two/app", "java", "import com.x.near.Twin;", "two/near/Twin.java"},
+        {"app", "java", "import com.x.near.Twin;", "one/near/Twin.java"},
+        {"app", "kt", "import com.x.kt.helper", "kt/Names.kt"},
+        {"app", "kt", "import com.x.kt.over", "kt/Names.kt"},
+        {"app", "kt", "import com.x.kt.LIMIT", "kt/Names.kt"},
+        {"app", "kt", "import com.x.kt.Shape as S", "kt/Names.kt"},
+        {"app", "kt", "import com.x.kt.*", "kt/Aaa.kt"},
+        {"app", "kt", "import org.lib.helper", NULL},
+        {"app", "kt", "import com.x.kt.Request", "kt/Request.kt"},
+        {"app", "java", "import com.x.kt.Request;", "kt/Request.kt"},
+        {"app", "kt", "import com.x.kt.Dns.Request", "kt/Dns.kt"},
+    };
+    enum { ROWS = sizeof(rows) / sizeof(rows[0]), FIXED = 8, MOST = FIXED + ROWS + 64 };
+    static char names[MOST][48];
+    static char bodies[MOST][256];
+    EILangFile f[MOST];
+    int n = 0;
+    f[n++] = EILangFile{"dto/Alpha.java",
+                          "package com.x.dto;\n\npublic class Alpha {\n    public static class Inner "
+                          "{}\n}\n"};
+    f[n++] = EILangFile{"dto/Beta.java",
+                          "package com.x.dto;\n\npublic class Beta {\n    public static int size() "
+                          "{\n        return 2;\n    }\n}\n\nclass Gamma {}\n"};
+    f[n++] = EILangFile{"one/near/Twin.java", "package com.x.near;\n\npublic class Twin {}\n"};
+    f[n++] = EILangFile{"two/near/Twin.java", "package com.x.near;\n\npublic class Twin {}\n"};
+    f[n++] = EILangFile{"kt/Aaa.kt", "package com.x.kt\n\nfun first(): Int = 1\n"};
+    f[n++] = EILangFile{"kt/Names.kt",
+                          "package com.x.kt\n\nval LIMIT = 3\n\nclass Shape\n\nfun helper(): Int = 1\n"
+                          "\nfun over(a: Int): Int = a\n\nfun over(a: String): Int = 2\n"};
+    f[n++] = EILangFile{"kt/Dns.kt", "package com.x.kt\n\ninterface Dns {\n    class Request {\n"
+                                     "        val host = 1\n    }\n}\n"};
+    f[n++] = EILangFile{"kt/Request.kt", "package com.x.kt\n\nclass Request {\n    val url = 1\n}\n"};
+    for (int i = 0; i < ROWS; i++, n++) {
+        snprintf(names[n], sizeof(names[n]), "%s/Use%02d.%s", rows[i].dir, i, rows[i].ext);
+        snprintf(bodies[n], sizeof(bodies[n]),
+                 strcmp(rows[i].ext, "java") == 0
+                     ? "package com.x.app;\n\n%s\n\npublic class Use%02d {}\n"
+                     : "package com.x.app\n\n%s\n\nclass Use%02d\n",
+                 rows[i].line, i);
+        f[n] = EILangFile{names[n], bodies[n]};
+    }
+    for (int i = 0; i < pad; i++, n++) {
+        snprintf(names[n], sizeof(names[n]), "pad/fill_%02d.c", i);
+        f[n] = EILangFile{names[n], "int filler;\n"};
+    }
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, f, n);
+    int ok = store != NULL;
+    for (int i = 0; store && i < ROWS; i++) {
+        int64_t source = ei_node_id_for_file_label(store, lp.project, names[FIXED + i], "File");
+        cbm_edge_t *edges = NULL;
+        int count = -1;
+        cbm_node_t target = {};
+        if (source > 0) {
+            (void)cbm_store_find_edges_by_source_type(store, source, "IMPORTS", &edges, &count);
+        }
+        if (count == 1) {
+            (void)cbm_store_find_node_by_id(store, edges[0].target_id, &target);
+        }
+        const char *got = count == 1 && target.file_path ? target.file_path : "none";
+        if (count != (rows[i].file ? 1 : 0) || strcmp(got, rows[i].file ? rows[i].file : "none")) {
+            fprintf(stderr, "  [declared-import pad=%d] %s/ %s: %d edges, %s (want %s)\n", pad,
+                    rows[i].dir, rows[i].line, count, got, rows[i].file ? rows[i].file : "none");
+            ok = 0;
+        }
+        cbm_node_free_fields(&target);
+        cbm_store_free_edges(edges, count > 0 ? count : 0);
+    }
+    ei_cleanup(&lp, store);
+    return ok;
+}
+
+TEST(ei_declared_import_targets_the_declaring_file) {
+    ASSERT_TRUE(ei_declared_import_case(0));
+    PASS();
+}
+
+TEST(ei_declared_import_targets_the_declaring_file_parallel) {
+    ASSERT_TRUE(ei_declared_import_case(60));
+    PASS();
+}
+
+/* Two classes named Zed, each with a nested class that has pick(). The call's
+ * receiver has no known type, so the import decides which pick() is meant: the
+ * imported Zed's, not that of the other Zed, which comes first by path. */
+static int ei_java_import_decides_call_case(int pad) {
+    enum { FIXED = 3, MOST = FIXED + 64 };
+    static char names[MOST][32];
+    EILangFile f[MOST];
+    int n = 0;
+    f[n++] = EILangFile{"alt/Zed.java",
+                          "package com.x.alt;\n\npublic class Zed {\n    public static class Part {\n"
+                          "        public int pick() {\n            return 1;\n        }\n    }\n}\n"};
+    f[n++] = EILangFile{"dto/Zed.java",
+                          "package com.x.dto;\n\npublic class Zed {\n    public static class Part {\n"
+                          "        public int pick() {\n            return 2;\n        }\n    }\n}\n"};
+    f[n++] = EILangFile{"use/Main.java", "package com.x.use;\n\nimport com.x.dto.Zed;\n\n"
+                                           "public class Main {\n    int go(Missing thing) {\n"
+                                           "        return thing.pick();\n    }\n}\n"};
+    for (int i = 0; i < pad; i++, n++) {
+        snprintf(names[n], sizeof(names[n]), "pad/fill_%02d.c", i);
+        f[n] = EILangFile{names[n], "int filler;\n"};
+    }
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, f, n);
+    int wanted =
+        store ? ei_file_to_file_edges(store, lp.project, "use/Main.java", "dto/Zed.java", "CALLS")
+              : -1;
+    int other =
+        store ? ei_file_to_file_edges(store, lp.project, "use/Main.java", "alt/Zed.java", "CALLS")
+              : -1;
+    ei_cleanup(&lp, store);
+    if (wanted != 1 || other != 0) {
+        fprintf(stderr, "  [java-import-call pad=%d] CALLS into dto/Zed.java %d, alt/Zed.java %d\n",
+                pad, wanted, other);
+    }
+    return wanted == 1 && other == 0;
+}
+
+TEST(ei_java_import_decides_among_same_named_calls) {
+    ASSERT_TRUE(ei_java_import_decides_call_case(0));
+    PASS();
+}
+
+TEST(ei_java_import_decides_among_same_named_calls_parallel) {
+    ASSERT_TRUE(ei_java_import_decides_call_case(60));
+    PASS();
+}
+
 SUITE(edge_imports) {
     RUN_TEST(ei_php_vendor_use_same_name_no_edge_issue1186);
     RUN_TEST(ei_php_vendor_use_cross_language_no_edge_issue1186);
@@ -3038,4 +3189,8 @@ SUITE(edge_imports) {
     RUN_TEST(ei_pkgmap_duplicate_package_name_at_equal_depth_is_settled_by_path);
     RUN_TEST(ei_pkgmap_one_manifest_keeps_its_candidate_order);
     RUN_TEST(ei_python_example_project_import_binds_its_own_package);
+    RUN_TEST(ei_declared_import_targets_the_declaring_file);
+    RUN_TEST(ei_declared_import_targets_the_declaring_file_parallel);
+    RUN_TEST(ei_java_import_decides_among_same_named_calls);
+    RUN_TEST(ei_java_import_decides_among_same_named_calls_parallel);
 }

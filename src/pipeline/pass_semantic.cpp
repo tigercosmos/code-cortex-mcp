@@ -16,6 +16,7 @@
 #include "pipeline/pipeline.h"
 #include <stdint.h>
 #include "pipeline/pipeline_internal.h"
+#include "pipeline/pass_lsp_cross.h"
 #include "graph_buffer/graph_buffer.h"
 #include "foundation/log.h"
 #include "foundation/compat.h"
@@ -75,12 +76,21 @@ static const char *itoa_log(int val) {
 }
 
 /* Build per-file import map from cached extraction result or graph buffer edges. */
-static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path,
+static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path, CBMLanguage lang,
                             const CBMFileResult *result, const char ***out_keys,
                             const char ***out_vals, int *out_count) {
     *out_keys = NULL;
     *out_vals = NULL;
     *out_count = 0;
+
+    /* The declaration a Java or Kotlin import names was found when the IMPORTS
+     * edges were made; the package map is gone by now, and a guess by name is
+     * no substitute. The same map as the parallel route's. */
+    if (cbm_import_names_declaration(lang)) {
+        return cbm_pxc_build_import_map(ctx->gbuf, ctx->project_name, rel_path, lang,
+                                        result ? &result->imports : NULL, NULL, out_keys, out_vals,
+                                        out_count);
+    }
 
     /* Fast path: build from cached extraction result (no JSON parsing) */
     if (result && result->imports.count > 0) {
@@ -578,7 +588,7 @@ int cbm_pipeline_pass_semantic(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *f
         const char **imp_keys = NULL;
         const char **imp_vals = NULL;
         int imp_count = 0;
-        build_import_map(ctx, rel, result, &imp_keys, &imp_vals, &imp_count);
+        build_import_map(ctx, rel, files[i].language, result, &imp_keys, &imp_vals, &imp_count);
 
         cbm_registry_index_file_begin(ctx->gbuf, rel);
         /* C/C++: include evidence, as in pass_calls.cpp; pass_parallel.cpp's

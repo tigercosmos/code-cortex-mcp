@@ -15,6 +15,7 @@
 #include "foundation/str_util.h" // cbm_json_escape
 #include "pipeline/pipeline.h"
 #include "pipeline/pipeline_internal.h"
+#include "pipeline/pass_lsp_cross.h"
 #include "pipeline/lsp_resolve.h" // field-owner rows: C member access
 #include "graph_buffer/graph_buffer.h"
 #include "foundation/log.h"
@@ -170,12 +171,21 @@ static int build_import_map_from_edges(cbm_pipeline_ctx_t *ctx, const char *rel_
 }
 
 /* Build per-file import map from cached extraction result or graph buffer edges. */
-static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path,
+static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path, CBMLanguage lang,
                             const CBMFileResult *result, const char ***out_keys,
                             const char ***out_vals, int *out_count) {
     *out_keys = NULL;
     *out_vals = NULL;
     *out_count = 0;
+
+    /* The declaration a Java or Kotlin import names was found when the IMPORTS
+     * edges were made; the package map is gone by now, and a guess by name is
+     * no substitute. The same map as the parallel route's. */
+    if (cbm_import_names_declaration(lang)) {
+        return cbm_pxc_build_import_map(ctx->gbuf, ctx->project_name, rel_path, lang,
+                                        result ? &result->imports : NULL, NULL, out_keys, out_vals,
+                                        out_count);
+    }
 
     if (result && result->imports.count > 0) {
         return build_import_map_from_cache(ctx, result, out_keys, out_vals, out_count);
@@ -505,7 +515,7 @@ int cbm_pipeline_pass_usages(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *fil
         const char **imp_keys = NULL;
         const char **imp_vals = NULL;
         int imp_count = 0;
-        build_import_map(ctx, rel, result, &imp_keys, &imp_vals, &imp_count);
+        build_import_map(ctx, rel, files[i].language, result, &imp_keys, &imp_vals, &imp_count);
 
         cbm_registry_index_file_begin(ctx->gbuf, rel);
         /* C/C++: include evidence, as in pass_calls.cpp; pass_parallel.cpp's

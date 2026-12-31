@@ -121,6 +121,9 @@ void cbm_pkg_entries_free(cbm_pkg_entries_t *e);
 /* Shared context passed to each pass function.
  * Derived from cbm_pipeline_t fields during run. */
 /* compile_commands.json flag index (opaque) — pass_compile_commands.c. */
+/* The files that declare each package's top-level names (pass_pkgmap.cpp); see
+ * cbm_pipeline_import_maps_build. */
+typedef struct cbm_declared_names cbm_declared_names_t;
 typedef struct cbm_cc_index cbm_cc_index_t;
 
 typedef struct {
@@ -195,6 +198,19 @@ typedef struct {
      * re-exports are read from the edges of its __init__.py. NULL: nothing. */
     void (*before_imports)(void *data);
     void *before_imports_data;
+
+    /* An incremental run: the project's files in discovery order and the stored
+     * definitions of the unchanged ones (NULL for a file this run extracts, and
+     * files of a family no changed file belongs to are left out). The import
+     * maps cover them, so an edited file's imports are those of a full index. */
+    const cbm_file_info_t *project_files;
+    CBMFileResult *const *project_results;
+    int project_file_count;
+
+    /* The top-level names of the declared packages, while imports are resolved
+     * (cbm_pipeline_import_maps_build); NULL when no Java or Kotlin file is
+     * among the importers. */
+    cbm_declared_names_t *declared_names;
 } cbm_pipeline_ctx_t;
 
 static inline int cbm_pipeline_relpath_is_excluded(const char *rel_path, char *const *excluded_dirs,
@@ -279,8 +295,11 @@ const char *cbm_pipeline_import_props(const CBMImport *imp, char *buf, size_t si
  *      in-graph definition node of the same simple name in a different file
  *      (Rust `use crate::util::helper`, Java `import com.example.Util`, ...).
  *
- * `namespace_map` may be NULL (skips step 2).  `source_file_qn` is the importing
- * file's __file__ QN, used to avoid self-imports in step 3. */
+ * A Java or Kotlin import (cbm_import_names_declaration) stops after step 1:
+ * its target is the file that declares the imported name, or none.
+ *
+ * `namespace_map` may be NULL (skips step 2 and that rule).  `source_file_qn` is
+ * the importing file's __file__ QN, used to avoid self-imports in step 3. */
 const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t *ctx,
                                                         const char *source_rel,
                                                         const char *source_file_qn,
@@ -331,6 +350,20 @@ CBMHashTable *cbm_pipeline_namespace_map_build(const char *project_name,
                                                CBMFileResult *const *results,
                                                const char *const *rels, int count);
 void cbm_pipeline_namespace_map_free(CBMHashTable *map);
+
+/* The maps the imports of `files` are resolved with, built when every
+ * definition node exists: returns the namespace map of the project (this run's
+ * results and ctx->project_results) and sets ctx->declared_names. Both import
+ * passes call it, and drop the second with cbm_pipeline_declared_names_free
+ * when their imports are done. */
+CBMHashTable *cbm_pipeline_import_maps_build(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
+                                             CBMFileResult *const *results, int count);
+void cbm_pipeline_declared_names_free(cbm_pipeline_ctx_t *ctx);
+
+/* Whether an import of this language names a declaration through its package
+ * alone (Java, Kotlin): the file declaring it is the target, and a package no
+ * file of the project declares has none. */
+bool cbm_import_names_declaration(CBMLanguage lang);
 
 /* Parse a manifest file and collect pkg entries. Returns true if basename matched. */
 bool cbm_pkgmap_try_parse(const char *basename, const char *rel_path, const char *source,

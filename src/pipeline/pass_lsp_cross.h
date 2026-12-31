@@ -66,6 +66,17 @@ CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMFileResult
                                     const cbm_file_info_t *files, int file_count,
                                     const char *project_name, char **def_modules, int *out_count);
 
+/* A file's import map from its IMPORTS edges: local name -> QN of what it
+ * binds. For a Java or Kotlin file (`imports`: its import rows) that is the
+ * declaration the import names, in the file the edge goes to. A non-NULL
+ * `engine_arena` asks for the form the JVM engines register definitions in, and
+ * holds those strings. The caller frees the keys and both arrays, never the
+ * values. */
+int cbm_pxc_build_import_map(const cbm_gbuf_t *gbuf, const char *project_name, const char *rel_path,
+                             CBMLanguage lang, const CBMImportArray *imports,
+                             CBMArena *engine_arena, const char ***out_keys, const char ***out_vals,
+                             int *out_count);
+
 /* Detect TS dialect flags from a relative path. */
 void cbm_pxc_ts_modes(CBMLanguage lang, const char *rel_path, bool *out_js, bool *out_jsx,
                       bool *out_dts);

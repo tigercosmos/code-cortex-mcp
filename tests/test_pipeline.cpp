@@ -3393,6 +3393,80 @@ static int python_typed_field_scope_case(bool external) {
     return ok;
 }
 
+/* The value the import map holds for a Java name is the declaration, found in
+ * the file the IMPORTS edge names: `Beta.size()` then resolves by the map. A
+ * nested type is not mistaken for a top-level one of its name in another file,
+ * and a name without a node keeps the file. The type engine gets the same
+ * declarations by the name it registers them under (a nested type directly under
+ * the package), and no row for the name without a node. */
+TEST(pipeline_java_import_map_names_the_declaration) {
+    static const char source[] = "package com.x.app;\n\n"
+                                 "import com.x.dto.Beta;\n"
+                                 "import com.x.dto.Beta.Inner;\n"
+                                 "import static com.x.dto.Beta.size;\n"
+                                 "import com.x.dto.Gone;\n\n"
+                                 "public class Main {}\n";
+    static const struct {
+        const char *local;
+        const char *value;
+        const char *engine; /* NULL: no row */
+    } want[] = {{"Beta", "proj.dto.Beta", "com.x.dto.Beta"},
+                {"Inner", "proj.dto.Beta.Inner", "com.x.dto.Inner"},
+                {"size", "proj.dto.Beta.size", "com.x.dto.Beta.size"},
+                {"Gone", "proj.dto.Beta.java.__file__", NULL}};
+    enum { WANT = sizeof(want) / sizeof(want[0]) };
+    CBMFileResult *result = cbm_extract_file(source, (int)strlen(source), CBM_LANG_JAVA, "proj",
+                                             "app/Main.java", 0, NULL, NULL);
+    ASSERT_NOT_NULL(result);
+    cbm_gbuf_t *gbuf = cbm_gbuf_new("proj", "/unused");
+    ASSERT_NOT_NULL(gbuf);
+    int64_t main_id = cbm_gbuf_upsert_node(gbuf, "File", "Main.java", "proj.app.Main.java.__file__",
+                                           "app/Main.java", 0, 0, "{}");
+    int64_t beta_id = cbm_gbuf_upsert_node(gbuf, "File", "Beta.java", "proj.dto.Beta.java.__file__",
+                                           "dto/Beta.java", 0, 0, "{}");
+    (void)cbm_gbuf_upsert_node(gbuf, "Class", "Beta", "proj.dto.Beta", "dto/Beta.java", 1, 9, "{}");
+    (void)cbm_gbuf_upsert_node(gbuf, "Class", "Inner", "proj.dto.Beta.Inner", "dto/Beta.java", 2, 3,
+                               "{}");
+    (void)cbm_gbuf_upsert_node(gbuf, "Method", "size", "proj.dto.Beta.size", "dto/Beta.java", 4, 5,
+                               "{}");
+    (void)cbm_gbuf_upsert_node(gbuf, "Class", "Inner", "proj.dto.Inner", "dto/Inner.java", 1, 2,
+                               "{}");
+    for (int i = 0; i < WANT; i++) {
+        char props[64];
+        snprintf(props, sizeof(props), "{\"local_name\":\"%s\"}", want[i].local);
+        cbm_gbuf_insert_edge(gbuf, main_id, beta_id, "IMPORTS", props);
+    }
+    int wrong = 0;
+    for (int engine = 0; engine < 2; engine++) {
+        const char **keys = NULL;
+        const char **vals = NULL;
+        int count = 0;
+        cbm_pxc_build_import_map(gbuf, "proj", "app/Main.java", CBM_LANG_JAVA, &result->imports,
+                                 engine ? &result->arena : NULL, &keys, &vals, &count);
+        for (int i = 0; i < WANT; i++) {
+            const char *expect = engine ? want[i].engine : want[i].value;
+            const char *got = NULL;
+            for (int k = 0; k < count; k++) {
+                got = strcmp(keys[k], want[i].local) == 0 ? vals[k] : got;
+            }
+            if ((got == NULL) != (expect == NULL) || (got && strcmp(got, expect) != 0)) {
+                printf("  engine=%d %s: %s, want %s\n", engine, want[i].local, got ? got : "none",
+                       expect ? expect : "none");
+                wrong++;
+            }
+        }
+        for (int k = 0; k < count; k++) {
+            free((void *)keys[k]);
+        }
+        free((void *)keys);
+        free((void *)vals);
+    }
+    cbm_gbuf_free(gbuf);
+    cbm_free_result(result);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
 TEST(python_typed_field_external_import_stays_unresolved) {
     ASSERT_TRUE(python_typed_field_scope_case(true));
     PASS();
@@ -17382,6 +17456,14 @@ static const ParityFile g_parity_files[] = {
     {"web/src/routes/items/+server.ts",
      "export async function GET() { return new Response('x'); }\n"},
     {"web/src/lib/api.ts", "export async function loadItems() { return fetch('/items'); }\n"},
+    {"jvm/dto/Beta.java", "package com.x.dto;\n\npublic class Beta {\n"
+                          "    public static int size() { return 2; }\n}\n\nclass Gamma {}\n"},
+    {"jvm/kt/Names.kt", "package com.x.kt\n\nval LIMIT = 3\n\nfun helper(): Int = 1\n"},
+    {"jvm/app/Main.java", "package com.x.app;\n\nimport com.x.dto.Gamma;\n"
+                          "import static com.x.dto.Beta.size;\n\n"
+                          "public class Main {\n    int go(Gamma g) { return size(); }\n}\n"},
+    {"jvm/app/Main2.kt", "package com.x.app\n\nimport com.x.kt.helper\n\n"
+                         "fun useHelper(): Int = helper()\n"},
     {"infra/push.yaml", "subscriptions:\n  - topic: orders\n"
                         "    push_endpoint: https://svc-abc.a.run.app/v1/things\n"},
     {"k8s/svc.yaml", "apiVersion: v1\nkind: Service\nmetadata:\n  name: websvc\n"
@@ -17512,7 +17594,8 @@ static int parity_failures(int pad_files) {
     int bad = 0;
     for (const char *part :
          {"DEFINES_METHOD ", "IMPLEMENTS ", "OVERRIDE ", "HANDLES ", "DATA_FLOWS ", "INFRA_MAPS ",
-          "websvc -> ", "Ty -> ", "ListItems -> ", "things -> ", "Hello -> __grpc__", "GET -> __route__"}) {
+          "websvc -> ", "Ty -> ", "ListItems -> ", "things -> ", "Hello -> __grpc__", "GET -> __route__",
+          "Main.java.__file__ -> ", "Main2.kt.__file__ -> ", "useHelper -> "}) {
         if (parity_count(graph, part) == 0) {
             printf("    the base graph has no '%s'\n", part);
             bad++;
@@ -23381,6 +23464,7 @@ SUITE(pipeline) {
     RUN_TEST(python_dotted_base_inheritance_parallel);
     RUN_TEST(python_type_checking_typed_field_issue1277);
     RUN_TEST(python_type_checking_typed_field_issue1277_parallel);
+    RUN_TEST(pipeline_java_import_map_names_the_declaration);
     RUN_TEST(python_typed_field_external_import_stays_unresolved);
     RUN_TEST(python_typed_field_project_class_resolves);
     RUN_TEST(usages_creates_edges);

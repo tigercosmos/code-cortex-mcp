@@ -966,15 +966,8 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
         /* Build a namespace/package → File-QN map so that namespace imports
          * (C# `using`, Java/Kotlin `import`, PHP `use`) resolve to the file
          * that declares the namespace. */
-        const char **rels = (const char **)calloc((size_t)file_count, sizeof(char *));
-        if (rels) {
-            for (int i = 0; i < file_count; i++) {
-                rels[i] = files[i].rel_path;
-            }
-        }
         CBMHashTable *namespace_map =
-            cbm_pipeline_namespace_map_build(ctx->project_name, local_cache, rels, file_count);
-        free(rels);
+            cbm_pipeline_import_maps_build(ctx, files, local_cache, file_count);
         if (ctx->before_imports) {
             ctx->before_imports(ctx->before_imports_data);
         }
@@ -999,6 +992,7 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
             cbm_gbuf_set_edge_writer(ctx->gbuf, NULL, NULL);
         }
         free(order);
+        cbm_pipeline_declared_names_free(ctx);
         /* Publish instead of free: the call pass needs the same declared-package
          * set to tell an in-tree package path from a third-party one (#1355).
          * The pipeline owns it from here. Twin: cbm_build_registry_from_cache. */

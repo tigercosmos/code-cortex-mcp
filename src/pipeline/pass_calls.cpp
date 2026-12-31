@@ -24,6 +24,7 @@ enum {
 #include "pipeline/pipeline.h"
 #include <stdint.h>
 #include "pipeline/pipeline_internal.h"
+#include "pipeline/pass_lsp_cross.h"
 #include "pipeline/lsp_resolve.h"
 #include "graph_buffer/graph_buffer.h"
 #include "foundation/log.h"
@@ -114,12 +115,21 @@ static char *extract_local_name_from_json(const char *props_json) {
     return cbm_strndup(start, end - start);
 }
 
-static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path,
+static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path, CBMLanguage lang,
                             const CBMFileResult *result, const char ***out_keys,
                             const char ***out_vals, int *out_count) {
     *out_keys = NULL;
     *out_vals = NULL;
     *out_count = 0;
+
+    /* The declaration a Java or Kotlin import names was found when the IMPORTS
+     * edges were made; the package map is gone by now, and a guess by name is
+     * no substitute. The same map as the parallel route's. */
+    if (cbm_import_names_declaration(lang)) {
+        return cbm_pxc_build_import_map(ctx->gbuf, ctx->project_name, rel_path, lang,
+                                        result ? &result->imports : NULL, NULL, out_keys, out_vals,
+                                        out_count);
+    }
 
     /* Fast path: build from cached extraction via the SAME resolver that emits
      * the IMPORTS edges. Do NOT use cbm_pipeline_fqn_module(module_path):
@@ -1074,7 +1084,7 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
         const char **imp_keys = NULL;
         const char **imp_vals = NULL;
         int imp_count = 0;
-        build_import_map(ctx, rel, result, &imp_keys, &imp_vals, &imp_count);
+        build_import_map(ctx, rel, files[i].language, result, &imp_keys, &imp_vals, &imp_count);
 
         /* Compute module QN for same-module resolution (directory-based for
          * Java/Go so it matches their def-node QNs in the registry). */
@@ -1289,7 +1299,8 @@ void cbm_pipeline_pass_fastapi_depends(cbm_pipeline_ctx_t *ctx, const cbm_file_i
         const char **imp_keys = NULL;
         const char **imp_vals = NULL;
         int imp_count = 0;
-        build_import_map(ctx, files[i].rel_path, result, &imp_keys, &imp_vals, &imp_count);
+        build_import_map(ctx, files[i].rel_path, files[i].language, result, &imp_keys, &imp_vals,
+                         &imp_count);
 
         for (int d = 0; d < result->defs.count; d++) {
             CBMDefinition *def = &result->defs.items[d];

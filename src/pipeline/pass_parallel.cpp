@@ -591,13 +591,19 @@ static void build_def_props(char *buf, size_t bufsize, const CBMDefinition *def)
  * annotation-only import binds (Python `if TYPE_CHECKING:`, #1277) is left
  * out. With it, the LSP map, which resolves annotations through such names.
  * The sequential twins are pass_calls.cpp build_import_map (CALLS) and
- * pass_lsp_cross.cpp pxc_build_import_map (LSP). */
+ * pass_lsp_cross.cpp cbm_pxc_build_import_map (LSP). */
 static int build_import_map(const cbm_gbuf_t *gbuf, const char *project_name, const char *rel_path,
-                            const CBMFileResult *result, bool include_type_only,
+                            CBMLanguage lang, CBMFileResult *result, bool include_type_only,
                             const char ***out_keys, const char ***out_vals, int *out_count) {
     *out_keys = NULL;
     *out_vals = NULL;
     *out_count = 0;
+
+    if (cbm_import_names_declaration(lang)) {
+        return cbm_pxc_build_import_map(gbuf, project_name, rel_path, lang, &result->imports,
+                                        include_type_only ? &result->arena : NULL, out_keys,
+                                        out_vals, out_count);
+    }
 
     char *file_qn = cbm_pipeline_fqn_compute(project_name, rel_path, "__file__");
     const cbm_gbuf_node_t *file_node = cbm_gbuf_find_by_qn(gbuf, file_qn);
@@ -1628,18 +1634,12 @@ int cbm_build_registry_from_cache(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
     /* Namespace/package → File-QN map for namespace imports (C# `using`,
      * Java/Kotlin `import`, PHP `use`). Built from the full result cache so
      * every declaring file is visible regardless of loop order. */
-    const char **rels = (const char **)calloc((size_t)file_count, sizeof(char *));
-    if (rels) {
-        for (int i = 0; i < file_count; i++) {
-            rels[i] = files[i].rel_path;
-        }
-    }
     CBMHashTable *namespace_map =
-        cbm_pipeline_namespace_map_build(ctx->project_name, result_cache, rels, file_count);
-    free(rels);
+        cbm_pipeline_import_maps_build(ctx, files, result_cache, file_count);
 
     for (int i = 0; i < file_count; i++) {
         if (cbm_pipeline_check_cancel(ctx)) {
+            cbm_pipeline_declared_names_free(ctx);
             cbm_pipeline_namespace_map_free(namespace_map);
             return CBM_NOT_FOUND;
         }
@@ -1690,6 +1690,7 @@ int cbm_build_registry_from_cache(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
         }
     }
     free(order);
+    cbm_pipeline_declared_names_free(ctx);
 
     /* Publish instead of free: the call pass needs the same declared-package
      * set to tell an in-tree package path from a third-party one (#1355).
@@ -4015,8 +4016,8 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
         const char **imp_vals = NULL;
         int imp_count = 0;
         uint64_t _imp_t0 = extract_now_ns();
-        build_import_map(rc->main_gbuf, rc->project_name, rel, result, false, &imp_keys, &imp_vals,
-                         &imp_count);
+        build_import_map(rc->main_gbuf, rc->project_name, rel, lang, result, false, &imp_keys,
+                         &imp_vals, &imp_count);
         atomic_fetch_add_explicit(&rc->time_ns_import_map, extract_now_ns() - _imp_t0,
                                   memory_order_relaxed);
 
@@ -4096,16 +4097,18 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
                 cbm_index_mark_start(rel);
                 bool was_skipped = result->lsp_skipped;
                 /* The LSP map also binds annotation-only imports (#1277);
-                 * only a file that records one needs its own map, every
-                 * other file passes the CALLS map unchanged. MUST match the
+                 * and that of a Java or Kotlin file spells the declarations as
+                 * its engine registers them. Only those files need their own
+                 * map, every other one passes the CALLS map unchanged. MUST match the
                  * sequential dispatch in pass_lsp_cross.cpp. */
                 const char **lsp_keys = NULL;
                 const char **lsp_vals = NULL;
                 int lsp_count = 0;
-                bool own_lsp_map = cbm_imports_have_type_only(&result->imports);
+                bool own_lsp_map = cbm_imports_have_type_only(&result->imports) ||
+                                   cbm_import_names_declaration(lang);
                 if (own_lsp_map) {
-                    build_import_map(rc->main_gbuf, rc->project_name, rel, result, true, &lsp_keys,
-                                     &lsp_vals, &lsp_count);
+                    build_import_map(rc->main_gbuf, rc->project_name, rel, lang, result, true,
+                                     &lsp_keys, &lsp_vals, &lsp_count);
                 }
                 cbm_pxc_dispatch_file(
                     lang, result, lsp_source, lsp_source_len, rel, def_module, rc->cross_registries,

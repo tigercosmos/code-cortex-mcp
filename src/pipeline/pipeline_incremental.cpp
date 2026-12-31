@@ -1667,6 +1667,9 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
         .namespace_map_partial = true, /* maps are built from changed files only */
         .before_imports = incr_restore_imports,
         .before_imports_data = &edges,
+        .project_files = context.files.data(),
+        .project_results = context.cache.data(),
+        .project_file_count = (int)context.files.size(),
     };
 
     incr_create_files(existing, project, &stem_marks, changed_files, ci, history);

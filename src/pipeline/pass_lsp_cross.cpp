@@ -1508,9 +1508,6 @@ class PxcCppBases {
 /* Collect a project-wide CBMLSPDef[] from all cached results. Returns a
  * malloc'd array (caller frees) of length *out_count. String fields are
  * borrowed from cache[i]->arena and from def_modules[i] (also borrowed). */
-static int pxc_build_import_map(const cbm_gbuf_t *gbuf, const char *project_name,
-                                const char *rel_path, const char ***out_keys,
-                                const char ***out_vals, int *out_count);
 static void pxc_free_import_map(const char **keys, const char **vals, int count);
 
 /* ── Go type identities (CBMLSPDef.go_type_identities) ───────────────
@@ -1715,7 +1712,8 @@ class PxcPyExports {
         int n = 0;
         if (folder && folder->file_path) {
             std::string init = std::string(folder->file_path) + "/__init__.py";
-            pxc_build_import_map(gbuf_, project_, init.c_str(), &keys, &vals, &n);
+            cbm_pxc_build_import_map(gbuf_, project_, init.c_str(), CBM_LANG_PYTHON, NULL, NULL,
+                                     &keys, &vals, &n);
         }
         for (int i = 0; i < n; i++) {
             const cbm_gbuf_node_t *target = cbm_gbuf_find_by_qn(gbuf_, vals[i]);
@@ -1823,8 +1821,9 @@ CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMFileResult
             bs.gbuf = ctx->gbuf;
             if (pxc_file_has_base_classes(cache[fi]) ||
                 (files[fi].language == CBM_LANG_PYTHON && pxc_py_file_declares_types(cache[fi]))) {
-                pxc_build_import_map(ctx->gbuf, project_name, files[fi].rel_path, &bs.imp_keys,
-                                     &bs.imp_vals, &bs.imp_count);
+                cbm_pxc_build_import_map(ctx->gbuf, project_name, files[fi].rel_path,
+                                         files[fi].language, bs.imports, NULL, &bs.imp_keys,
+                                         &bs.imp_vals, &bs.imp_count);
             }
         }
         /* Go: the declaring file's import map for the type identities its
@@ -1842,8 +1841,9 @@ CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMFileResult
                     pxc_go_def_needs_identities(src)) {
                     if (!go_map_built) {
                         go_map_built = true;
-                        pxc_build_import_map(ctx->gbuf, project_name, files[fi].rel_path, &go_keys,
-                                             &go_vals, &go_count);
+                        cbm_pxc_build_import_map(ctx->gbuf, project_name, files[fi].rel_path,
+                                                 files[fi].language, bs.imports, NULL, &go_keys,
+                                                 &go_vals, &go_count);
                     }
                     defs[idx].go_type_identities = pxc_go_identities(
                         &cache[fi]->arena, src, &cache[fi]->imports, go_keys, go_vals, go_count);
@@ -1898,13 +1898,117 @@ CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMFileResult
     return defs;
 }
 
+/* The declaration a Java or Kotlin import names, in the file its IMPORTS edge
+ * goes to. `path` is the import as written; *tail_len gets the length of its
+ * part below the package (`Type`, `Type.member`). The file gives the module its
+ * QNs start with, the import's last names the rest. A member of a Kotlin
+ * companion object belongs to the class in the graph. NULL when the file holds
+ * no such definition (a wildcard, a generated member). */
+static const cbm_gbuf_node_t *pxc_jvm_import_declaration(const cbm_gbuf_t *gbuf,
+                                                         const char *project_name, const char *path,
+                                                         const cbm_gbuf_node_t *target,
+                                                         size_t *tail_len) {
+    if (!target->file_path || !target->label) {
+        return NULL;
+    }
+    const char *slash = strrchr(target->file_path, '/');
+    char *module = cbm_pipeline_fqn_module_dir(
+        project_name, target->file_path,
+        pxc_module_is_dir(cbm_language_for_filename(slash ? slash + 1 : target->file_path)));
+    if (!module) {
+        return NULL;
+    }
+    const cbm_gbuf_node_t *found = NULL;
+    for (const char *tail = path; tail && !found;) {
+        char qn[CBM_SZ_1K];
+        int n = snprintf(qn, sizeof(qn), "%s.%s", module, tail);
+        static const char companion[] = ".Companion.";
+        char *c = n > 0 && (size_t)n < sizeof(qn) ? strstr(qn, companion) : NULL;
+        for (int pass = 0; pass < (c ? 2 : 1) && n > 0 && (size_t)n < sizeof(qn) && !found;
+             pass++) {
+            if (pass == 1) {
+                memmove(c, c + sizeof(companion) - 2, strlen(c + sizeof(companion) - 2) + 1);
+            }
+            const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(gbuf, qn);
+            if (node && node->label && node->file_path && node->name &&
+                strcmp(node->file_path, target->file_path) == 0 &&
+                strcmp(node->label, "File") != 0 && strcmp(node->label, "Module") != 0) {
+                found = node;
+                *tail_len = strlen(tail);
+            }
+        }
+        tail = strchr(tail, '.');
+        if (tail) {
+            tail++;
+        }
+    }
+    free(module);
+    return found;
+}
+
+/* What the import map holds for one IMPORTS edge: the target's QN, and for a
+ * Java or Kotlin import the declaration it names. A File node's QN is extended
+ * by none, so `Beta.size()` was no import_map hit and a variable typed `Beta`
+ * had no type. The call and usage passes read the declaration's graph QN. The
+ * engines (`engine_arena`) register the JVM definitions as
+ * `<package>.<Type>[.<member>]` (pxc_jvm_def_qn) and read that; NULL there when
+ * the declaration is not known: the engine's own scan of the import remains. */
+static const char *pxc_import_value(const cbm_gbuf_t *gbuf, const char *project_name,
+                                    CBMLanguage lang, const CBMImportArray *imports,
+                                    const char *local, const cbm_gbuf_node_t *target,
+                                    CBMArena *engine_arena) {
+    if (!pxc_is_jvm_lang(lang) || !imports) {
+        return target->qualified_name;
+    }
+    const char *path = NULL;
+    for (int i = 0; i < imports->count; i++) {
+        const CBMImport *imp = &imports->items[i];
+        if (!imp->local_name || !imp->module_path || strcmp(imp->local_name, local) != 0) {
+            continue;
+        }
+        if (path && strcmp(path, imp->module_path) != 0) {
+            path = NULL; /* two imports of one name */
+            break;
+        }
+        path = imp->module_path;
+    }
+    const char *alias = path ? strstr(path, " as ") : NULL;
+    char spelled[CBM_SZ_1K];
+    size_t len = path ? (alias ? (size_t)(alias - path) : strlen(path)) : 0;
+    const cbm_gbuf_node_t *node = NULL;
+    size_t tail_len = 0;
+    if (len > 0 && len < sizeof(spelled)) {
+        memcpy(spelled, path, len);
+        spelled[len] = '\0';
+        node = pxc_jvm_import_declaration(gbuf, project_name, spelled, target, &tail_len);
+    }
+    if (!node) {
+        return engine_arena ? NULL : target->qualified_name;
+    }
+    if (!engine_arena) {
+        return node->qualified_name;
+    }
+    /* The package is what stands before the tail. A nested type is registered
+     * under it like a top-level one. */
+    size_t package = len - tail_len; /* with the dot */
+    const char *name = node->qualified_name + strlen(node->qualified_name);
+    int names = strcmp(node->label, "Method") == 0 && strchr(spelled + package, '.') ? 2 : 1;
+    while (name > node->qualified_name && (name[-1] != '.' || --names > 0)) {
+        name--;
+    }
+    return cbm_arena_sprintf(engine_arena, "%.*s%s", (int)package, spelled, name);
+}
+
 /* Build per-file import map (local_name -> resolved module QN) from gbuf
- * IMPORTS edges. Mirrors build_import_map() in pass_parallel.c. Returns 0
- * with *out_count = 0 when the file has no IMPORTS edges. Caller frees keys
- * with pxc_free_import_map. */
-static int pxc_build_import_map(const cbm_gbuf_t *gbuf, const char *project_name,
-                                const char *rel_path, const char ***out_keys,
-                                const char ***out_vals, int *out_count) {
+ * IMPORTS edges. Mirrors build_import_map() in pass_parallel.c, which takes
+ * the map of a Java or Kotlin file from here, as the sequential passes do.
+ * `imports` and `engine_arena`: see pxc_import_value. Returns 0 with
+ * *out_count = 0 when the file has no IMPORTS edges. Caller frees keys with
+ * pxc_free_import_map. */
+int cbm_pxc_build_import_map(const cbm_gbuf_t *gbuf, const char *project_name, const char *rel_path,
+                             CBMLanguage lang, const CBMImportArray *imports,
+                             CBMArena *engine_arena, const char ***out_keys, const char ***out_vals,
+                             int *out_count) {
     *out_keys = NULL;
     *out_vals = NULL;
     *out_count = 0;
@@ -1950,8 +2054,14 @@ static int pxc_build_import_map(const cbm_gbuf_t *gbuf, const char *project_name
             continue;
         memcpy(local, start, n);
         local[n] = '\0';
+        const char *value =
+            pxc_import_value(gbuf, project_name, lang, imports, local, target, engine_arena);
+        if (!value) {
+            free(local);
+            continue;
+        }
         keys[count] = local;
-        vals[count] = target->qualified_name; /* borrowed from gbuf */
+        vals[count] = value; /* borrowed from gbuf or engine_arena */
         count++;
     }
     *out_keys = keys;
@@ -2677,8 +2787,9 @@ int cbm_pipeline_pass_lsp_cross(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *
         const char **imp_keys = NULL;
         const char **imp_vals = NULL;
         int imp_count = 0;
-        pxc_build_import_map(ctx->gbuf, ctx->project_name, files[i].rel_path, &imp_keys, &imp_vals,
-                             &imp_count);
+        cbm_pxc_build_import_map(ctx->gbuf, ctx->project_name, files[i].rel_path, lang,
+                                 &cache[i]->imports, &cache[i]->arena, &imp_keys, &imp_vals,
+                                 &imp_count);
 
         /* Journal around the resolve: a hang here must be attributed to THIS
          * file, not to a stale extraction marker (the innocent-quarantine
