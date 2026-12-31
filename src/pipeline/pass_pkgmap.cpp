@@ -3097,6 +3097,20 @@ static const cbm_gbuf_node_t *resolve_declared_import(const cbm_pipeline_ctx_t *
 static const cbm_gbuf_node_t *resolve_import_strategies(
     const cbm_pipeline_ctx_t *ctx, const char *source_rel, const char *source_file_qn,
     const CBMImport *imp, CBMHashTable *namespace_map, bool php_only) {
+    const CBMLanguage src_lang = cbm_language_for_filename(path_leaf(source_rel ? source_rel : ""));
+
+    /* Java and Kotlin: the file that declares the name comes before the path,
+     * which ends at the Folder of the package where the packages start at the
+     * root of the tree. */
+    const bool declared = namespace_map && !php_only && cbm_import_names_declaration(src_lang);
+    if (declared) {
+        const cbm_gbuf_node_t *file =
+            resolve_declared_import(ctx, source_rel, source_file_qn, imp, namespace_map);
+        if (file) {
+            return file;
+        }
+    }
+
     /* Strategy 1: module-path resolution → existing node (Python/TS/Go).
      * No label filter here: directory-module languages (Go/Java packages)
      * legitimately resolve straight to a Folder node -- that's the intended,
@@ -3110,8 +3124,6 @@ static const cbm_gbuf_node_t *resolve_import_strategies(
     if (target && (!php_only || node_in_php_file(target))) {
         return prefer_import_member(ctx, source_rel, imp, target, php_only);
     }
-
-    const CBMLanguage src_lang = cbm_language_for_filename(path_leaf(source_rel ? source_rel : ""));
 
     /* ECMAScript: a specifier that names one file of the tree, or a module
      * outside it, has one right target, which Strategy 1 has just missed. The
@@ -3131,8 +3143,8 @@ static const cbm_gbuf_node_t *resolve_import_strategies(
         }
     }
 
-    if (namespace_map && !php_only && cbm_import_names_declaration(src_lang)) {
-        return resolve_declared_import(ctx, source_rel, source_file_qn, imp, namespace_map);
+    if (declared) {
+        return NULL;
     }
 
     /* Name-guess fallbacks below (Strategy 1b sibling-file, Strategy 3

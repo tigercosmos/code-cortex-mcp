@@ -2958,8 +2958,11 @@ static int ei_declared_import_case(int pad) {
         {"app", "kt", "import com.x.kt.Request", "kt/Request.kt"},
         {"app", "java", "import com.x.kt.Request;", "kt/Request.kt"},
         {"app", "kt", "import com.x.kt.Dns.Request", "kt/Dns.kt"},
+        /* The package is a folder at the root: the file, not that Folder. */
+        {"app", "java", "import root.Leaf;", "root/Leaf.java"},
+        {"app", "kt", "import root.stem", "root/Stems.kt"},
     };
-    enum { ROWS = sizeof(rows) / sizeof(rows[0]), FIXED = 8, MOST = FIXED + ROWS + 64 };
+    enum { ROWS = sizeof(rows) / sizeof(rows[0]), FIXED = 10, MOST = FIXED + ROWS + 64 };
     static char names[MOST][48];
     static char bodies[MOST][256];
     EILangFile f[MOST];
@@ -2979,6 +2982,8 @@ static int ei_declared_import_case(int pad) {
     f[n++] = EILangFile{"kt/Dns.kt", "package com.x.kt\n\ninterface Dns {\n    class Request {\n"
                                      "        val host = 1\n    }\n}\n"};
     f[n++] = EILangFile{"kt/Request.kt", "package com.x.kt\n\nclass Request {\n    val url = 1\n}\n"};
+    f[n++] = EILangFile{"root/Leaf.java", "package root;\n\npublic class Leaf {}\n"};
+    f[n++] = EILangFile{"root/Stems.kt", "package root\n\nfun stem(): Int = 1\n"};
     for (int i = 0; i < ROWS; i++, n++) {
         snprintf(names[n], sizeof(names[n]), "%s/Use%02d.%s", rows[i].dir, i, rows[i].ext);
         snprintf(bodies[n], sizeof(bodies[n]),
