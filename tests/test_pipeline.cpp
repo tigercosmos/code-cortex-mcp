@@ -18796,6 +18796,9 @@ static const ParityFile g_package_files[] = {
     {"useloc.py", "import locl\n\n\ndef use_locl():\n    return locl.tr()\n"},
 };
 static const ReachEdit g_package_edits[] = {
+    {"Python: comment in a package that imports from a later one", "pa/__init__.py",
+     "from pb import shared\n\n\ndef use_shared():\n    return shared()\n# x\n", "use_shared",
+     NULL, NULL},
     {"Python: some of the candidates are read again", "mark.py", "def marker2():\n    return 1\n",
      "Tag", NULL, NULL},
     {"Python: outer package marker deleted", "wrap/__init__.py", NULL, "use_locl", NULL, NULL},
@@ -18858,6 +18861,21 @@ static int reach_failures(const ParityFile (&files)[FILES], const ReachEdit (&ed
         }
     }
     return bad;
+}
+
+/* An `__init__.py` that imports a name another package re-exports is resolved
+ * after that package, wherever the two stand in the walk. */
+TEST(pipeline_python_package_order_follows_imports) {
+    for (int pad_files : {0, 60}) {
+        ParityRepo repo(pad_files, false);
+        for (const ParityFile &f : g_package_files) {
+            repo.put(f.path, f.text);
+        }
+        ASSERT_EQ(repo.index(repo.base_db), 0);
+        const ParityGraph graph = parity_graph(repo.base_db);
+        ASSERT(reach_has_edge(graph, "pa.__init__.py.__file__", "pb.impl.shared"));
+    }
+    PASS();
 }
 
 TEST(incremental_update_reaches_unchanged_files_sequential) {
@@ -24325,6 +24343,7 @@ SUITE(pipeline) {
     RUN_TEST(rust_seeded_crate_resolves_in_its_own_repository_parallel);
     RUN_TEST(incremental_update_keeps_callers_over_a_stray_brace_sequential);
     RUN_TEST(incremental_update_keeps_callers_over_a_stray_brace_parallel);
+    RUN_TEST(pipeline_python_package_order_follows_imports);
     RUN_TEST(incremental_update_reaches_unchanged_files_sequential);
     RUN_TEST(incremental_update_reaches_unchanged_files_parallel);
     RUN_TEST(incremental_update_reads_what_the_edit_reaches);

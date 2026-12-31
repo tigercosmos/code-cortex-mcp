@@ -38,6 +38,9 @@
 #include <unordered_map>
 #include <vector>
 #include <vector>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 /* Read an entire file into a malloc'd buffer. Returns NULL on failure. */
 static char *pkgmap_read_file(const char *path, int *out_len) {
@@ -2709,7 +2712,86 @@ static int python_package_rank(const cbm_file_info_t *file) {
     return SKIP_ONE + (int)std::count(rel, rel + strlen(rel), '/');
 }
 
-int *cbm_pipeline_import_order(const cbm_file_info_t *files, int file_count) {
+/* The package that an import in package `dir` takes a name from: `from a.b
+ * import x` arrives as "a.b.x". CBM_NOT_FOUND when that is no package of
+ * `packages` (dotted name -> index): a module gives its names itself. */
+static int python_imported_package(const std::unordered_map<std::string, int> &packages,
+                                   const std::string &dir, const char *module_path) {
+    std::string name = module_path;
+    size_t dots = name.find_first_not_of('.');
+    if (dots == std::string::npos) {
+        return CBM_NOT_FOUND;
+    }
+    if (dots > 0) { /* relative: one dot is the package itself */
+        std::string base = dir;
+        for (size_t up = SKIP_ONE; up < dots; up++) {
+            size_t cut = base.rfind('.');
+            base.resize(cut == std::string::npos ? 0 : cut);
+        }
+        name = (base.empty() ? "" : base + ".") + name.substr(dots);
+    }
+    size_t cut = name.rfind('.');
+    auto it = packages.find(cut == std::string::npos ? name : name.substr(0, cut));
+    return it == packages.end() ? CBM_NOT_FOUND : it->second;
+}
+
+/* Move the packages at the front of `order` behind the ones they import from.
+ * A cycle is entered where the given order enters it. */
+static void python_order_packages(const cbm_file_info_t *files, CBMFileResult *const *results,
+                                  int *order, int count) {
+    std::vector<std::string> dirs((size_t)count);
+    std::unordered_map<std::string, int> packages;
+    for (int k = 0; k < count; k++) {
+        const char *rel = files[order[k]].rel_path;
+        const char *leaf = path_leaf(rel);
+        std::string dir(rel, leaf > rel ? (size_t)(leaf - rel - SKIP_ONE) : 0);
+        std::replace(dir.begin(), dir.end(), '/', '.');
+        dirs[(size_t)k] = dir;
+        packages.emplace(dir, k);
+    }
+    for (int k = 0; k < count; k++) { /* below a source root: `src.click.x` is `click.x` */
+        const std::string &dir = dirs[(size_t)k];
+        size_t top = 0;
+        for (size_t dot = dir.rfind('.'); dot != std::string::npos && dot > 0;
+             dot = dir.rfind('.', dot - SKIP_ONE)) {
+            if (!packages.count(dir.substr(0, dot))) {
+                top = dot + SKIP_ONE;
+                break;
+            }
+        }
+        packages.emplace(dir.substr(top), k);
+    }
+    std::vector<int> sorted;
+    std::vector<char> seen((size_t)count, 0);
+    std::vector<std::pair<int, int>> stack; /* package, next import */
+    for (int first = 0; first < count; first++) {
+        if (seen[(size_t)first]) {
+            continue;
+        }
+        seen[(size_t)first] = 1;
+        stack.push_back({first, 0});
+        while (!stack.empty()) {
+            auto &[k, next] = stack.back();
+            const CBMFileResult *result = results[order[k]];
+            if (!result || next >= result->imports.count) {
+                sorted.push_back(order[k]);
+                stack.pop_back();
+                continue;
+            }
+            const char *path = result->imports.items[next++].module_path;
+            int from =
+                path ? python_imported_package(packages, dirs[(size_t)k], path) : CBM_NOT_FOUND;
+            if (from >= 0 && !seen[(size_t)from]) {
+                seen[(size_t)from] = 1;
+                stack.push_back({from, 0});
+            }
+        }
+    }
+    std::copy(sorted.begin(), sorted.end(), order);
+}
+
+int *cbm_pipeline_import_order(const cbm_file_info_t *files, int file_count,
+                               CBMFileResult *const *results) {
     int *order = file_count > 0 ? (int *)malloc((size_t)file_count * sizeof(int)) : NULL;
     if (!order) {
         return NULL;
@@ -2720,6 +2802,13 @@ int *cbm_pipeline_import_order(const cbm_file_info_t *files, int file_count) {
     std::stable_sort(order, order + file_count, [files](int a, int b) {
         return python_package_rank(&files[a]) > python_package_rank(&files[b]);
     });
+    int packages = 0;
+    while (packages < file_count && python_package_rank(&files[order[packages]]) > 0) {
+        packages++;
+    }
+    if (results) {
+        python_order_packages(files, results, order, packages);
+    }
     return order;
 }
 

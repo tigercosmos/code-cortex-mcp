@@ -1025,7 +1025,7 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
         if (ctx->before_imports) {
             ctx->before_imports(ctx->before_imports_data);
         }
-        int *order = cbm_pipeline_import_order(files, file_count);
+        int *order = cbm_pipeline_import_order(files, file_count, local_cache);
         for (int k = 0; k < file_count; k++) {
             const int i = order ? order[k] : k;
             if (cbm_pipeline_check_cancel(ctx)) {

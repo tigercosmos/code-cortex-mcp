@@ -312,11 +312,14 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
                                                         CBMHashTable *namespace_map);
 
 /* The order in which the files' imports are resolved: Python packages'
- * `__init__.py` first, the deepest first, then the other files as given. An
- * import from a package follows the re-exports in its `__init__.py`, which are
- * that file's IMPORTS edges. Both drivers use it. Returns `file_count` indexes
- * the caller frees, or NULL without memory: then take the files as given. */
-int *cbm_pipeline_import_order(const cbm_file_info_t *files, int file_count);
+ * `__init__.py` first, each after those of the packages it imports a name
+ * from (else the deepest first), then the other files as given. An import from
+ * a package follows the re-exports in its `__init__.py`, which are that file's
+ * IMPORTS edges. `results` holds what each file gave (entries may be NULL).
+ * Both drivers use it. Returns `file_count` indexes the caller frees, or NULL
+ * without memory: then take the files as given. */
+int *cbm_pipeline_import_order(const cbm_file_info_t *files, int file_count,
+                               CBMFileResult *const *results);
 
 /* `from django.db.models import Count` reaches the package as well as the class
  * it re-exports from another file: link the package's Folder too, or a name
