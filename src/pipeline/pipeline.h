@@ -550,6 +550,22 @@ cbm_resolution_t cbm_registry_resolve_call_scoped(const cbm_registry_t *r, const
                                                   int import_map_count, CBMLanguage lang,
                                                   const char *scope_qn, const char *caller_test);
 
+/* The registry step of BOTH call resolvers for one call: cbm_registry_resolve_call_scoped,
+ * and for JS/TS what the file's import statements bind (`imports`: its own, or NULL).
+ *
+ *   const { m, n: c } = require('./x')   `m()`, `c()`, `m.f()` are x's `m`, `n`, `m.f`;
+ *                                        a bare name is that member or nothing
+ *   import { m } from './x', a whole     x's member replaces a name guess only
+ *   module `x.m()`
+ *
+ * x may pass on a name it imports itself. The bindings are read from the graph of
+ * cbm_registry_index_file_begin; `project` is the project name. */
+cbm_resolution_t cbm_registry_resolve_call_site(const cbm_registry_t *r, const CBMCall *call,
+                                                const CBMImportArray *imports, const char *project,
+                                                const char *module_qn, const char **import_map_keys,
+                                                const char **import_map_vals, int import_map_count,
+                                                CBMLanguage lang, const char *caller_test);
+
 /* As cbm_registry_resolve_lang, for a reference made by a definition (USAGE,
  * READS, WRITES): `caller_test` is that definition's test scope
  * (cbm_pipeline_caller_test_scope), NULL for production code. A test
@@ -565,6 +581,16 @@ cbm_resolution_t cbm_registry_resolve_ref(const cbm_registry_t *r, const char *r
                                           const char **import_map_vals, int import_map_count,
                                           CBMLanguage lang, const char *scope_qn, bool is_write,
                                           const char *caller_test);
+
+/* cbm_registry_resolve_ref with the JS/TS import bindings of
+ * cbm_registry_resolve_call_site, for a USAGE, READS or WRITES of the file. */
+cbm_resolution_t cbm_registry_resolve_ref_site(const cbm_registry_t *r, const char *ref_name,
+                                               bool is_member_access, const CBMImportArray *imports,
+                                               const char *project, const char *module_qn,
+                                               const char **import_map_keys,
+                                               const char **import_map_vals, int import_map_count,
+                                               CBMLanguage lang, const char *scope_qn,
+                                               bool is_write, const char *caller_test);
 
 /* Per-file memoization cache for is_import_reachable. Thread-local —
  * each resolve worker owns its own cache. Call _begin at the start

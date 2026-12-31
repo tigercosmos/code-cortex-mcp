@@ -1474,13 +1474,9 @@ static int create_imports_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *re
         const cbm_gbuf_node_t *target =
             cbm_pipeline_resolve_import_node(ctx, rel, file_qn, imp, namespace_map);
         if (target && target->id != source_node->id) {
-            char esc_ln[CBM_SZ_128];
-            cbm_json_escape(esc_ln, sizeof(esc_ln), imp->local_name ? imp->local_name : "");
-            char imp_props[CBM_SZ_256];
-            int in = snprintf(imp_props, sizeof(imp_props), "{\"local_name\":\"%s\"%s}", esc_ln,
-                              imp->local_name_synthesized ? "," CBM_IMPORT_PROP_STAND_IN : "");
+            char imp_props[CBM_SZ_512];
             cbm_gbuf_insert_edge(ctx->gbuf, source_node->id, target->id, "IMPORTS",
-                                 cbm_json_props_checked(imp_props, in, sizeof(imp_props)));
+                                 cbm_pipeline_import_props(imp, imp_props, sizeof(imp_props)));
             count++;
             cbm_pipeline_link_import_package(ctx, source_node, rel, imp, target);
         }
@@ -3083,9 +3079,9 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
         if ((!res.qualified_name || !res.qualified_name[0]) && !rust_external && !vendor_call) {
             /* Python LEGB fallback first (#1548; MUST match pass_calls.cpp). */
             char tscope[CBM_SZ_1K];
-            res = cbm_registry_resolve_call_scoped(
-                rc->registry, call->callee_name, module_qn, imp_keys, imp_vals, imp_count, lang,
-                call->enclosing_func_qn,
+            res = cbm_registry_resolve_call_site(
+                rc->registry, call, &result->imports, rc->project_name, module_qn, imp_keys,
+                imp_vals, imp_count, lang,
                 cbm_pipeline_caller_test_scope(source_node, rc->project_name, rel, lang, tscope,
                                                sizeof(tscope)));
         }
@@ -3421,8 +3417,9 @@ static void resolve_file_usages(resolve_ctx_t *rc, resolve_worker_state_t *ws,
             (lang == CBM_LANG_SQL)
                 ? cbm_registry_resolve_lineage(rc->registry, usage->ref_name, module_qn, imp_keys,
                                                imp_vals, imp_count)
-                : cbm_registry_resolve_ref(
-                      rc->registry, usage->ref_name, module_qn, imp_keys, imp_vals, imp_count, lang,
+                : cbm_registry_resolve_ref_site(
+                      rc->registry, usage->ref_name, usage->is_member_access, &result->imports,
+                      rc->project_name, module_qn, imp_keys, imp_vals, imp_count, lang,
                       usage->enclosing_func_qn, false,
                       cbm_pipeline_caller_test_scope(src, rc->project_name, rel, lang, tscope,
                                                      sizeof(tscope)));
@@ -3538,11 +3535,11 @@ static void resolve_file_rw(resolve_ctx_t *rc, resolve_worker_state_t *ws, CBMFi
             continue;
         }
         char tscope[CBM_SZ_1K];
-        cbm_resolution_t res =
-            cbm_registry_resolve_ref(rc->registry, rw->var_name, module_qn, imp_keys, imp_vals,
-                                     imp_count, lang, rw->enclosing_func_qn, rw->is_write,
-                                     cbm_pipeline_caller_test_scope(src, rc->project_name, rel,
-                                                                    lang, tscope, sizeof(tscope)));
+        cbm_resolution_t res = cbm_registry_resolve_ref_site(
+            rc->registry, rw->var_name, rw->is_member_access, &result->imports, rc->project_name,
+            module_qn, imp_keys, imp_vals, imp_count, lang, rw->enclosing_func_qn, rw->is_write,
+            cbm_pipeline_caller_test_scope(src, rc->project_name, rel, lang, tscope,
+                                           sizeof(tscope)));
         if (!res.qualified_name || res.qualified_name[0] == '\0') {
             continue;
         }

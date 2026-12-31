@@ -2178,6 +2178,76 @@ size_t cbm_fqn_symbol_scope_len(const char *module_qn) {
     return len;
 }
 
+bool cbm_cjs_flat_pattern_entry(TSNode entry, TSNode *member, TSNode *local) {
+    const char *kind = ts_node_type(entry);
+    if (strcmp(kind, "shorthand_property_identifier_pattern") == 0) {
+        *member = entry;
+        *local = entry;
+        return true;
+    }
+    if (strcmp(kind, "pair_pattern") != 0) {
+        return false;
+    }
+    *member = ts_node_child_by_field_name(entry, TS_FIELD("key"));
+    *local = ts_node_child_by_field_name(entry, TS_FIELD("value"));
+    return !ts_node_is_null(*member) && !ts_node_is_null(*local) &&
+           strcmp(ts_node_type(*member), "property_identifier") == 0 &&
+           strcmp(ts_node_type(*local), "identifier") == 0;
+}
+
+/* `require('./x')` or `require('../x')`: one plain string, a relative path. */
+static bool cjs_relative_require(TSNode call, const char *source) {
+    static const char name[] = "require";
+    const uint32_t name_len = sizeof(name) - SKIP_ONE;
+    TSNode fn = ts_node_child_by_field_name(call, TS_FIELD("function"));
+    TSNode args = ts_node_child_by_field_name(call, TS_FIELD("arguments"));
+    if (ts_node_is_null(fn) || ts_node_is_null(args) ||
+        strcmp(ts_node_type(fn), "identifier") != 0 ||
+        ts_node_end_byte(fn) - ts_node_start_byte(fn) != name_len ||
+        memcmp(source + ts_node_start_byte(fn), name, name_len) != 0 ||
+        ts_node_named_child_count(args) != SKIP_ONE) {
+        return false;
+    }
+    TSNode arg = ts_node_named_child(args, 0);
+    uint32_t start = ts_node_start_byte(arg) + SKIP_ONE; /* past the quote */
+    uint32_t end = ts_node_end_byte(arg);
+    static const char up[] = "../";
+    const uint32_t up_len = sizeof(up) - SKIP_ONE;
+    return strcmp(ts_node_type(arg), "string") == 0 && end > start + up_len &&
+           (memcmp(source + start, up, up_len) == 0 ||
+            memcmp(source + start, up + SKIP_ONE, up_len - SKIP_ONE) == 0);
+}
+
+bool cbm_cjs_flat_require_pattern(TSNode declarator, const char *source) {
+    if (ts_node_is_null(declarator) || !source ||
+        strcmp(ts_node_type(declarator), "variable_declarator") != 0) {
+        return false;
+    }
+    TSNode pattern = ts_node_child_by_field_name(declarator, TS_FIELD("name"));
+    TSNode call = ts_node_child_by_field_name(declarator, TS_FIELD("value"));
+    if (ts_node_is_null(pattern) || ts_node_is_null(call) ||
+        strcmp(ts_node_type(pattern), "object_pattern") != 0 ||
+        strcmp(ts_node_type(call), "call_expression") != 0 || !cjs_relative_require(call, source)) {
+        return false;
+    }
+    bool any = false;
+    uint32_t count = ts_node_named_child_count(pattern);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode entry = ts_node_named_child(pattern, i);
+        TSNode member;
+        TSNode local;
+        if (cbm_cjs_flat_pattern_entry(entry, &member, &local)) {
+            any = true;
+        } else if (strcmp(ts_node_type(entry), "comment") != 0) {
+            return false;
+        }
+    }
+    /* Last, because a parent is found by descending from the root. */
+    TSNode statement = any ? ts_node_parent(declarator) : TSNode{};
+    TSNode file = ts_node_is_null(statement) ? statement : ts_node_parent(statement);
+    return !ts_node_is_null(file) && strcmp(ts_node_type(file), "program") == 0;
+}
+
 bool cbm_fqn_index_scope(const char *rel_path, const char *module_qn, size_t *scope_len) {
     static const char stem[] = "index";
     static const char suffix[] = ".index";

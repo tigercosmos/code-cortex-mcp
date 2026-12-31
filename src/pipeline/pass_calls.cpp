@@ -784,9 +784,9 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
     if (!rust_external && !vendor_call) {
         /* Python LEGB fallback first (#1548; MUST match pass_parallel.cpp). */
         char tscope[CBM_SZ_1K];
-        res = cbm_registry_resolve_call_scoped(
-            ctx->registry, call->callee_name, module_qn, imp_keys, imp_vals, imp_count, lang,
-            call->enclosing_func_qn,
+        res = cbm_registry_resolve_call_site(
+            ctx->registry, call, result ? &result->imports : NULL, ctx->project_name, module_qn,
+            imp_keys, imp_vals, imp_count, lang,
             cbm_pipeline_caller_test_scope(source_node, ctx->project_name, rel, lang, tscope,
                                            sizeof(tscope)));
     }

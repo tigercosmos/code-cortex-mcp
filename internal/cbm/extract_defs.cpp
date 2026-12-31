@@ -8171,7 +8171,11 @@ static void extract_js_vars(CBMExtractCtx *ctx, TSNode node, CBMArena *a) {
             /* Destructured patterns: emit individual identifiers instead of
              * the raw "{A, B, C}" text as a single Variable node. */
             if (strcmp(nk, "object_pattern") == 0 || strcmp(nk, "array_pattern") == 0) {
-                extract_destructured_vars(ctx, vname, child, a);
+                /* The names of a flat relative require are imports, and make no
+                 * Variables, as those of `import { a } from './x'` make none. */
+                if (!cbm_cjs_flat_require_pattern(child, ctx->source)) {
+                    extract_destructured_vars(ctx, vname, child, a);
+                }
             } else {
                 push_var_def(ctx, cbm_node_text(a, vname, ctx->source), child);
             }

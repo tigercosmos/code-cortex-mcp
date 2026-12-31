@@ -368,6 +368,10 @@ typedef struct {
     bool local_name_synthesized;
     bool type_checking_only; // Python: under a module-level `if TYPE_CHECKING:`
     bool function_scope;     // Python: inside a def body; binds a local of that def only
+    /* JS/TS: `const { m, n: c } = require('./x')` (cbm_cjs_flat_require_pattern) has one
+     * row per name beside the module's own row; this is the member the name takes out of
+     * the module (`m`, `n`). NULL for every other import. */
+    const char *require_member;
 } CBMImport;
 
 /* True when an import binds its local name in the module scope at runtime. A

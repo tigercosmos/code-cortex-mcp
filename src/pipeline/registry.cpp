@@ -25,7 +25,8 @@ enum { REG_MAX_CANDIDATES = 256 };
 
 #define DEFAULT_CONFIDENCE 0.5
 #include "pipeline/pipeline.h"
-#include "foundation/compat.h" /* CBM_TLS */
+#include "pipeline/pipeline_internal.h" /* CBM_IMPORT_PROP_STAND_IN */
+#include "foundation/compat.h"          /* CBM_TLS */
 #include "foundation/hash_table.h"
 #include "foundation/dyn_array.h"
 #include "foundation/platform.h"
@@ -4193,4 +4194,223 @@ cbm_resolution_t cbm_registry_resolve_call_scoped(const cbm_registry_t *r, const
     }
     return resolve_call_lang(r, callee_name, module_qn, import_map_keys, import_map_vals,
                              import_map_count, lang, scope_qn, caller_test);
+}
+
+/* ── JS/TS import bindings read from the graph (upstream 5ea878ef) ────────
+ *
+ * The IMPORTS edges of a file are the same on both routes and after an update, so the
+ * names its import statements bind are followed there, from the file the calling pass
+ * set with cbm_registry_index_file_begin. */
+enum { JS_REEXPORT_HOPS = 4 };
+
+/* The IMPORTS edge of the import `local` of the file `rel`; NULL when no statement binds
+ * that name. */
+static const cbm_gbuf_edge_t *js_import_edge(const char *project, const char *rel,
+                                             const char *local) {
+    char key[CBM_SZ_256];
+    int n = snprintf(key, sizeof(key), "\"local_name\":\"%s\"", local);
+    if (n <= 0 || (size_t)n >= sizeof(key)) {
+        return NULL;
+    }
+    char *file_qn = cbm_pipeline_fqn_compute(project, rel, "__file__");
+    const cbm_gbuf_node_t *file = file_qn ? cbm_gbuf_find_by_qn(_index_gbuf, file_qn) : NULL;
+    free(file_qn);
+    const cbm_gbuf_edge_t **edges = NULL;
+    int count = 0;
+    if (!file ||
+        cbm_gbuf_find_edges_by_source_type(_index_gbuf, file->id, "IMPORTS", &edges, &count) != 0) {
+        return NULL;
+    }
+    for (int i = 0; i < count; i++) {
+        const char *props = edges[i]->properties_json;
+        if (props && strstr(props, key) && !strstr(props, CBM_IMPORT_PROP_STAND_IN)) {
+            return edges[i];
+        }
+    }
+    return NULL;
+}
+
+/* The member an edge of a destructured require takes out of its module; false for any
+ * other import. */
+static bool js_import_edge_member(const cbm_gbuf_edge_t *edge, char *out, size_t size) {
+    const char *at = strstr(edge->properties_json, CBM_IMPORT_PROP_MEMBER);
+    if (!at) {
+        return false;
+    }
+    at += strlen(CBM_IMPORT_PROP_MEMBER);
+    const char *end = strchr(at, '"');
+    if (!end || end == at || (size_t)(end - at) >= size) {
+        return false;
+    }
+    memcpy(out, at, (size_t)(end - at));
+    out[end - at] = '\0';
+    return true;
+}
+
+/* The Module node behind an import target. An import of a directory names its Folder (the
+ * Project for the root) and means the index file there. */
+static const cbm_gbuf_node_t *js_target_module(const cbm_gbuf_node_t *target) {
+    if (!target || !target->label || !target->qualified_name) {
+        return NULL;
+    }
+    if (strcmp(target->label, "Folder") != 0 && strcmp(target->label, "Project") != 0) {
+        return target;
+    }
+    char qn[CBM_SZ_512];
+    int n = snprintf(qn, sizeof(qn), "%s.index", target->qualified_name);
+    return n > 0 && (size_t)n < sizeof(qn) ? cbm_gbuf_find_by_qn(_index_gbuf, qn) : NULL;
+}
+
+/* The definition `member` of the file of the Module node `module`. An index file's
+ * definitions are named under its directory, a scope it shares with a file beside that
+ * directory, so there the definition must be the index file's own. */
+static const char *js_own_member(const cbm_registry_t *r, const cbm_gbuf_node_t *module,
+                                 const char *member) {
+    size_t scope_len = strlen(module->qualified_name);
+    bool index_file = cbm_fqn_index_scope(module->file_path, module->qualified_name, &scope_len);
+    char qn[CBM_SZ_512];
+    int n = snprintf(qn, sizeof(qn), "%.*s.%s", (int)scope_len, module->qualified_name, member);
+    const char *found = n > 0 && (size_t)n < sizeof(qn) ? cbm_ht_get_key(r->exact, qn) : NULL;
+    if (!found || !index_file) {
+        return found;
+    }
+    const cbm_gbuf_node_t *def = cbm_gbuf_find_by_qn(_index_gbuf, found);
+    bool own = def && def->file_path && strcmp(def->file_path, module->file_path) == 0;
+    return own ? found : NULL;
+}
+
+/* The definition that `member` of the module `target` is: the module's own, or, for a
+ * CommonJS module that passes on what it requires itself (`const { m } =
+ * require('./impl'); module.exports = { m };`), the one that name is there. */
+static const char *js_exported_member(const cbm_registry_t *r, const char *project,
+                                      const cbm_gbuf_node_t *target, const char *member) {
+    char passed_on[CBM_SZ_128];
+    for (int hop = 0; hop < JS_REEXPORT_HOPS; hop++) {
+        const cbm_gbuf_node_t *module = js_target_module(target);
+        if (!module || !module->file_path) {
+            return NULL;
+        }
+        const char *found = js_own_member(r, module, member);
+        if (found) {
+            return found;
+        }
+        const cbm_gbuf_edge_t *edge = js_import_edge(project, module->file_path, member);
+        if (!edge || !js_import_edge_member(edge, passed_on, sizeof(passed_on))) {
+            return NULL;
+        }
+        member = passed_on;
+        target = cbm_gbuf_find_by_id(_index_gbuf, edge->target_id);
+    }
+    return NULL;
+}
+
+/* What a name of a JS/TS file is, when an import statement of the file binds it.
+ * `name` may be a member call, `Local.rest`. */
+typedef struct {
+    const char *target; /* the definition; NULL when it was not found */
+    bool exact;         /* bound by a destructured require: `target` or nothing */
+} js_import_name_t;
+
+static js_import_name_t js_resolve_import_name(const cbm_registry_t *r, const char *name,
+                                               const CBMImportArray *imports, const char *project,
+                                               CBMLanguage lang) {
+    js_import_name_t none = {NULL, false};
+    bool js = lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX;
+    if (!js || !r || !name || !imports || !project || !_index_gbuf || !_index_rel) {
+        return none;
+    }
+    size_t root_len = js_receiver_root_len(name);
+    const char *rest = root_len > 0 ? name + root_len + SKIP_ONE : NULL;
+    if (rest && name[root_len] != '.') {
+        return none; /* `a?.b` */
+    }
+    if (!rest) {
+        root_len = strlen(name);
+    }
+    const CBMImport *bound = NULL;
+    for (int i = 0; i < imports->count; i++) {
+        const CBMImport *imp = &imports->items[i];
+        if (imp->local_name && !imp->local_name_synthesized &&
+            strncmp(imp->local_name, name, root_len) == 0 && imp->local_name[root_len] == '\0') {
+            bound = imp;
+            if (imp->require_member) {
+                break;
+            }
+        }
+    }
+    if (!bound) {
+        return none;
+    }
+    js_import_name_t result = {NULL, bound->require_member && !rest};
+    const cbm_gbuf_edge_t *edge = js_import_edge(project, _index_rel, bound->local_name);
+    if (!edge) {
+        return result;
+    }
+    const cbm_gbuf_node_t *module = cbm_gbuf_find_by_id(_index_gbuf, edge->target_id);
+    if (!rest) {
+        result.target = js_exported_member(
+            r, project, module, bound->require_member ? bound->require_member : bound->local_name);
+        return result;
+    }
+    if (!bound->require_member) {
+        /* `lib.f()`: `lib` is the module when the statement binds the whole of it. */
+        result.target = strchr(rest, '.') ? NULL : js_exported_member(r, project, module, rest);
+        return result;
+    }
+    const char *owner = js_exported_member(r, project, module, bound->require_member);
+    char qn[CBM_SZ_512];
+    int n = owner ? snprintf(qn, sizeof(qn), "%s.%s", owner, rest) : 0;
+    result.target = n > 0 && (size_t)n < sizeof(qn) ? cbm_ht_get_key(r->exact, qn) : NULL;
+    return result;
+}
+
+/* An answer that names no import binding: none, a name guess, or a definition found
+ * somewhere below the imported path. */
+static bool js_import_answer_is_open(const cbm_resolution_t *res) {
+    return !res->qualified_name || !res->qualified_name[0] ||
+           cbm_weak_short_name_strategy(res->strategy) ||
+           (res->strategy && strcmp(res->strategy, "import_map_suffix") == 0);
+}
+
+cbm_resolution_t cbm_registry_resolve_call_site(const cbm_registry_t *r, const CBMCall *call,
+                                                const CBMImportArray *imports, const char *project,
+                                                const char *module_qn, const char **import_map_keys,
+                                                const char **import_map_vals, int import_map_count,
+                                                CBMLanguage lang, const char *caller_test) {
+    js_import_name_t name = js_resolve_import_name(r, call->callee_name, imports, project, lang);
+    if (call->callee_is_locally_bound) {
+        name.target = NULL; /* a parameter or variable hides the import */
+    }
+    cbm_resolution_t bound = {name.target, "import_map", CONF_IMPORT_MAP, REG_RESOLVED};
+    if (name.exact) {
+        return name.target ? bound : empty_result();
+    }
+    if (name.target && strchr(call->callee_name, '.')) {
+        return bound;
+    }
+    cbm_resolution_t res = cbm_registry_resolve_call_scoped(
+        r, call->callee_name, module_qn, import_map_keys, import_map_vals, import_map_count, lang,
+        call->enclosing_func_qn, caller_test);
+    return name.target && js_import_answer_is_open(&res) ? bound : res;
+}
+
+cbm_resolution_t cbm_registry_resolve_ref_site(const cbm_registry_t *r, const char *ref_name,
+                                               bool is_member_access, const CBMImportArray *imports,
+                                               const char *project, const char *module_qn,
+                                               const char **import_map_keys,
+                                               const char **import_map_vals, int import_map_count,
+                                               CBMLanguage lang, const char *scope_qn,
+                                               bool is_write, const char *caller_test) {
+    js_import_name_t name = {NULL, false};
+    if (!is_member_access && ref_name && !strchr(ref_name, '.')) {
+        name = js_resolve_import_name(r, ref_name, imports, project, lang);
+    }
+    cbm_resolution_t bound = {name.target, "import_map", CONF_IMPORT_MAP, REG_RESOLVED};
+    if (name.exact) {
+        return name.target ? bound : empty_result();
+    }
+    cbm_resolution_t res =
+        cbm_registry_resolve_ref(r, ref_name, module_qn, import_map_keys, import_map_vals,
+                                 import_map_count, lang, scope_qn, is_write, caller_test);
+    return name.target && js_import_answer_is_open(&res) ? bound : res;
 }

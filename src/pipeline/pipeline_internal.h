@@ -254,6 +254,14 @@ char *cbm_pipeline_resolve_module(const cbm_pipeline_ctx_t *ctx, const char *sou
  * greater text (edge_props_should_replace). */
 #define CBM_IMPORT_PROP_STAND_IN "\"binds\":false"
 
+/* In the properties of an IMPORTS edge: the import is `const { m: c } = require('./x')`
+ * (CBMImport.require_member) and this is `m`. The sign, too, that a CommonJS file may pass
+ * the name on: an ES import does not export what it imports. */
+#define CBM_IMPORT_PROP_MEMBER "\"member\":\""
+
+/* The properties of the IMPORTS edge of `imp`, written to `buf`; valid JSON always. */
+const char *cbm_pipeline_import_props(const CBMImport *imp, char *buf, size_t size);
+
 /* The key such an import has in an import map. It matches no callee, while the
  * module it names stays in the map as one the file reaches: a call by a
  * destructured name (`const { f } = require('./x')`) is resolved with that. */

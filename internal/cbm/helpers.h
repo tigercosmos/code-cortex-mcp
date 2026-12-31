@@ -389,6 +389,16 @@ char *cbm_fqn_folder(CBMArena *a, const char *project, const char *rel_dir);
  * shape that server-side route paths already use. NULL when empty/oversized. */
 const char *cbm_template_string_text(CBMArena *a, TSNode node, const char *source);
 
+/* CommonJS `const { m, n: c } = require('./x');` at the top level of a file, every entry
+ * a plain or renamed name: the statement binds the members `m` and `n` of that module as
+ * `import { m, n as c } from './x'` does (upstream 5ea878ef). `declarator` is the
+ * variable_declarator. Defaults, rest, nested patterns, a package specifier and a require
+ * inside a function are not this shape. */
+bool cbm_cjs_flat_require_pattern(TSNode declarator, const char *source);
+
+/* The member and the local name of one entry of such a pattern; false for a comment. */
+bool cbm_cjs_flat_pattern_entry(TSNode entry, TSNode *member, TSNode *local);
+
 #ifdef __cplusplus
 }
 #endif

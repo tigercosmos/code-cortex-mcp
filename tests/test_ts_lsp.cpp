@@ -2111,6 +2111,48 @@ TEST(tslsp_crossfile_imported_generic_method) {
     PASS();
 }
 
+/* A JavaScript parameter, of any pattern, hides the import of its name. */
+TEST(tslsp_crossfile_js_parameter_hides_import) {
+    static const char *const params[] = {"lift",         "lift = 1", "{ lift }", "{ k: lift }",
+                                         "{ lift = 2 }", "[lift]",   "...lift"};
+    CBMLSPDef defs[] = {{.qualified_name = "test.main.hidden",
+                         .short_name = "hidden",
+                         .label = "Function",
+                         .def_module_qn = "test.main"},
+                        {.qualified_name = "test.main.plain",
+                         .short_name = "plain",
+                         .label = "Function",
+                         .def_module_qn = "test.main"},
+                        {.qualified_name = "test.lib.lift",
+                         .short_name = "lift",
+                         .label = "Function",
+                         .def_module_qn = "test.lib"}};
+    const char *imp_names[] = {"lift"};
+    const char *imp_qns[] = {"test.lib"};
+    int bad = 0;
+    for (const char *param : params) {
+        char src[256];
+        int len = snprintf(src, sizeof(src),
+                           "import { lift } from './lib';\n"
+                           "function hidden(%s) { return lift(1); }\n"
+                           "function plain(x) { return lift(x); }\n",
+                           param);
+        CBMArena arena;
+        cbm_arena_init(&arena);
+        CBMResolvedCallArray out = {0};
+        cbm_run_ts_lsp_cross(&arena, src, len, "test.main", /*js_mode=*/true, /*jsx_mode=*/false,
+                             /*dts_mode=*/false, defs, 3, imp_names, imp_qns, 1, NULL, &out);
+        if (find_resolved_arr(&out, "test.main.hidden", "test.lib.lift") >= 0 ||
+            find_resolved_arr(&out, "test.main.plain", "test.lib.lift") < 0) {
+            printf("    parameter: %s\n", param);
+            bad++;
+        }
+        cbm_arena_destroy(&arena);
+    }
+    ASSERT_EQ(bad, 0);
+    PASS();
+}
+
 TEST(tslsp_crossfile_method_dispatch) {
     const char *source =
         "import { Conn } from './conn';\n"
@@ -5164,6 +5206,7 @@ SUITE(ts_lsp) {
 
     /* Cross-file resolution */
     RUN_TEST(tslsp_crossfile_imported_generic_method);
+    RUN_TEST(tslsp_crossfile_js_parameter_hides_import);
     RUN_TEST(tslsp_crossfile_method_dispatch);
     RUN_TEST(tslsp_crossfile_new_expression_receiver_issue1354);
     RUN_TEST(tslsp_crossfile_same_name_file_receiver_issue1354);

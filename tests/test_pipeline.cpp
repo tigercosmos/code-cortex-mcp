@@ -17828,27 +17828,21 @@ TEST(python_call_through_a_module_object_parallel) {
     PASS();
 }
 
-/* The exact CALLS edges of a small TypeScript/JavaScript project, `src -> dst` with the
- * project prefix cut, on the route `pad_files` picks; and the same graph after an update
+/* The exact CALLS edges (and among the USAGE edges those the case names) of a small
+ * TypeScript/JavaScript project, `src -> dst` with the project prefix cut, on the route `pad_files` picks; and the same graph after an update
  * of each file. Every file lies under `ts1/`. Returns the number of differences. */
 struct TsCallsCase {
     const std::vector<ParityFile> files;
     const std::vector<const char *> calls;
+    const std::vector<const char *> usages = {};
 };
-static int ts_calls_failures(const TsCallsCase &c, int pad_files) {
-    ParityRepo repo(pad_files);
-    for (const ParityFile &f : c.files) {
-        repo.put(f.path, f.text);
-    }
-    if (repo.index(repo.base_db) != 0) {
-        return -1;
-    }
-    ParityGraph graph = parity_graph(repo.base_db);
-    std::set<std::string> want(c.calls.begin(), c.calls.end());
+static int ts_edge_failures(const ParityGraph &graph, const std::string &type,
+                            const std::vector<const char *> &expected, bool exact) {
+    std::set<std::string> want(expected.begin(), expected.end());
     int bad = 0;
     for (const auto &item : graph) {
         size_t arrow = item.first.find(" -> ");
-        if (item.first.rfind("CALLS ", 0) != 0 || arrow == std::string::npos) {
+        if (item.first.rfind(type + " ", 0) != 0 || arrow == std::string::npos) {
             continue;
         }
         size_t from = item.first.find(".ts1.");
@@ -17858,15 +17852,28 @@ static int ts_calls_failures(const TsCallsCase &c, int pad_files) {
         }
         std::string edge = item.first.substr(from + 5, arrow - from - 5) + " -> " +
                            item.first.substr(to + 5);
-        if (want.erase(edge) == 0) {
-            printf("    unexpected call: %s\n", edge.c_str());
+        if (want.erase(edge) == 0 && exact) {
+            printf("    unexpected %s: %s\n", type.c_str(), edge.c_str());
             bad++;
         }
     }
     for (const std::string &edge : want) {
-        printf("    missing call: %s\n", edge.c_str());
+        printf("    missing %s: %s\n", type.c_str(), edge.c_str());
         bad++;
     }
+    return bad;
+}
+static int ts_calls_failures(const TsCallsCase &c, int pad_files) {
+    ParityRepo repo(pad_files);
+    for (const ParityFile &f : c.files) {
+        repo.put(f.path, f.text);
+    }
+    if (repo.index(repo.base_db) != 0) {
+        return -1;
+    }
+    ParityGraph graph = parity_graph(repo.base_db);
+    int bad = ts_edge_failures(graph, "CALLS", c.calls, true);
+    bad += ts_edge_failures(graph, "USAGE", c.usages, false);
     for (const ParityFile &f : c.files) {
         repo.put(f.path, std::string(f.text) + "// edited\n");
         bad += repo.diff(f.path, &graph) != 0;
@@ -17930,6 +17937,48 @@ static const TsCallsCase g_ts_local_binding_calls = {
 TEST(pipeline_tsx_local_binding_not_bound_to_homonym_issue1355) {
     ASSERT_EQ(ts_calls_failures(g_ts_local_binding_calls, 0), 0);
     ASSERT_EQ(ts_calls_failures(g_ts_local_binding_calls, 40), 0);
+    PASS();
+}
+
+/* Upstream #3406: `const { m, n: c } = require('./x')` names members of x. `triple` is
+ * lib's `scale`, not its own `triple`; a member x does not have (`wrong`), a parameter of
+ * the same name and other.cjs get no edge. The member may be passed on by x (facade.js,
+ * renamed on the way), live in an index file, own the function (`Tool.make`), or be used
+ * as a value; and an ES import may name such a facade. */
+static const TsCallsCase g_ts_require_calls = {
+    {{"ts1/lib.cjs", "function lift(n) { return n + 1; }\nfunction scale(n) { return 3 * n; }\n"
+                     "function triple(n) { return 0; }\nfunction wrong(n) { return 1; }\n"
+                     "module.exports = { lift, scale, triple, wrong };\n"},
+     {"ts1/other.cjs", "function lift() { return 99; }\nfunction triple() { return 123; }\n"
+                       "function missing() { return 0; }\n"
+                       "module.exports = { lift, triple, missing };\n"},
+     {"ts1/entry.cjs", "const { lift, scale: triple } = require('./lib.cjs');\n"
+                       "const { missing: wrong } = require('./lib.cjs');\n"
+                       "function run(n) { return triple(lift(n)); }\n"
+                       "function callAbsent() { return wrong(); }\n"
+                       "function withCallback(lift) { return lift(1); }\n"
+                       "function withAlias(triple) { return triple(1); }\n"
+                       "module.exports = { run, callAbsent, withCallback, withAlias };\n"},
+     {"ts1/pkg/index.js", "function helper() { return 1; }\n"
+                          "class Tool { static make() { return 2; } }\n"
+                          "module.exports = { helper, Tool };\n"},
+     {"ts1/tool.js", "function make() { return 3; }\nmodule.exports = { make };\n"},
+     {"ts1/facade.js", "const { helper: aid, Tool } = require('./pkg');\n"
+                       "module.exports = { aid, Tool };\n"},
+     {"ts1/use.js", "const { aid } = require('./facade');\nconst { Tool } = require('./pkg');\n"
+                    "function viaFacade() { return aid(); }\n"
+                    "function viaStatic() { return Tool.make(); }\n"
+                    "function asValue() { return aid; }\n"
+                    "module.exports = { viaFacade, viaStatic, asValue };\n"},
+     {"ts1/es.mjs", "import { aid } from './facade.js';\n"
+                    "export function viaImport() { return aid(); }\n"}},
+    {"entry.run -> lib.lift", "entry.run -> lib.scale", "use.viaFacade -> pkg.helper",
+     "use.viaStatic -> pkg.Tool.make", "es.viaImport -> pkg.helper"},
+    {"use.asValue -> pkg.helper"}};
+
+TEST(pipeline_js_destructured_require_names_members_issue3406) {
+    ASSERT_EQ(ts_calls_failures(g_ts_require_calls, 0), 0);
+    ASSERT_EQ(ts_calls_failures(g_ts_require_calls, 40), 0);
     PASS();
 }
 
@@ -23225,6 +23274,7 @@ SUITE(pipeline) {
     RUN_TEST(python_call_through_a_module_object_parallel);
     RUN_TEST(ts_index_file_calls_join_their_callers);
     RUN_TEST(ts_nested_functions_call_imported_generic_methods);
+    RUN_TEST(pipeline_js_destructured_require_names_members_issue3406);
     RUN_TEST(pipeline_tsx_local_binding_not_bound_to_homonym_issue1355);
     RUN_TEST(incremental_update_without_stored_definitions_rebuilds);
 #ifdef _WIN32

@@ -199,8 +199,10 @@ template <class A> void fields(A &a, CBMCall &v) {
     a.array(args, arg_count);
 }
 template <class A> void fields(A &a, CBMImport &v) {
-    auto &[local_name, module_path, local_name_synthesized, type_checking_only, function_scope] = v;
-    a(local_name, module_path, local_name_synthesized, type_checking_only, function_scope);
+    auto &[local_name, module_path, local_name_synthesized, type_checking_only, function_scope,
+           require_member] = v;
+    a(local_name, module_path, local_name_synthesized, type_checking_only, function_scope,
+      require_member);
 }
 template <class A> void fields(A &a, CBMUsage &v) {
     auto &[ref_name, enclosing_func_qn, is_member_access] = v;

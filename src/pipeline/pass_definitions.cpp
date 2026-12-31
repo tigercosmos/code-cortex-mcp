@@ -724,6 +724,22 @@ static int create_env_configures_for_file(cbm_pipeline_ctx_t *ctx, const CBMFile
     return count;
 }
 
+const char *cbm_pipeline_import_props(const CBMImport *imp, char *buf, size_t size) {
+    char local[CBM_SZ_128];
+    cbm_json_escape(local, sizeof(local), imp->local_name ? imp->local_name : "");
+    int n = 0;
+    if (imp->require_member) {
+        char member[CBM_SZ_128];
+        cbm_json_escape(member, sizeof(member), imp->require_member);
+        n = snprintf(buf, size, "{\"local_name\":\"%s\"," CBM_IMPORT_PROP_MEMBER "%s\"}", local,
+                     member);
+    } else {
+        n = snprintf(buf, size, "{\"local_name\":\"%s\"%s}", local,
+                     imp->local_name_synthesized ? "," CBM_IMPORT_PROP_STAND_IN : "");
+    }
+    return cbm_json_props_checked(buf, n, size);
+}
+
 /* Create IMPORTS edges for one file's imports.  Mirrors the resolution
  * logic in pass_parallel.c register_and_link_def — keep the two in sync. */
 static int create_import_edges_for_file(cbm_pipeline_ctx_t *ctx, const CBMFileResult *result,
@@ -750,13 +766,9 @@ static int create_import_edges_for_file(cbm_pipeline_ctx_t *ctx, const CBMFileRe
              * blob here makes json_extract — and with it PRAGMA quick_check —
              * fail, which quarantines the whole database. Escape it like the
              * parallel twin (create_imports_edges in pass_parallel.cpp). */
-            char esc_ln[CBM_SZ_128];
-            cbm_json_escape(esc_ln, sizeof(esc_ln), imp->local_name ? imp->local_name : "");
-            char imp_props[CBM_SZ_256];
-            int in = snprintf(imp_props, sizeof(imp_props), "{\"local_name\":\"%s\"%s}", esc_ln,
-                              imp->local_name_synthesized ? "," CBM_IMPORT_PROP_STAND_IN : "");
+            char imp_props[CBM_SZ_512];
             cbm_gbuf_insert_edge(ctx->gbuf, source_node->id, target->id, "IMPORTS",
-                                 cbm_json_props_checked(imp_props, in, sizeof(imp_props)));
+                                 cbm_pipeline_import_props(imp, imp_props, sizeof(imp_props)));
             count++;
             cbm_pipeline_link_import_package(ctx, source_node, rel, imp, target);
         }

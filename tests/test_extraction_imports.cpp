@@ -77,6 +77,7 @@
  * r->imports.items[i]    — array of CBMImport
  */
 
+#include <string>
 #include "test_framework.h"
 #include "cbm.h"
 #include <string.h>
@@ -1269,6 +1270,47 @@ static const CBMImport *imp_by_path(const CBMFileResult *r, const char *module_p
     return NULL;
 }
 
+/* A flat top-level destructured require of a relative path gives a row per name, and no
+ * Variable. Every other shape keeps its Variables and has the module's row alone. */
+TEST(js_destructured_require_names_are_imports) {
+    static const struct {
+        const char *src;
+        const char *members; /* "local=member " of each row */
+        const char *vars;    /* "name " of each Variable */
+    } cases[] = {
+        {"const { a, b: c } = require('./m');\n", "a=a c=b ", ""},
+        {"var { a /* first */, } = require('../m');\n", "a=a ", ""},
+        {"const { a } = require('pkg');\n", "", "a "},
+        {"const { a = 1 } = require('./m');\n", "", "a "},
+        {"const { a, ...rest } = require('./m');\n", "", "a rest "},
+        {"const { a } = load('./m');\n", "", "a "},
+        {"const m = require('./m');\n", "", "m "},
+        {"const {} = require('./m');\n", "", ""},
+    };
+    for (const auto &c : cases) {
+        CBMFileResult *r = cbm_extract_file(c.src, (int)strlen(c.src), CBM_LANG_JAVASCRIPT, "t",
+                                            "main.js", 0, NULL, NULL);
+        ASSERT_NOT_NULL(r);
+        std::string members;
+        for (int i = 0; i < r->imports.count; i++) {
+            const CBMImport &imp = r->imports.items[i];
+            if (imp.require_member) {
+                members += std::string(imp.local_name) + "=" + imp.require_member + " ";
+            }
+        }
+        std::string vars;
+        for (int i = 0; i < r->defs.count; i++) {
+            if (strcmp(r->defs.items[i].label, "Variable") == 0) {
+                vars += std::string(r->defs.items[i].name) + " ";
+            }
+        }
+        ASSERT_STR_EQ(members.c_str(), c.members);
+        ASSERT_STR_EQ(vars.c_str(), c.vars);
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
 TEST(js_import_local_name_synthesized) {
     CBMFileResult *r = do_extract("import axios from 'axios';\n"
                                   "import * as fs from 'node:fs';\n"
@@ -1415,5 +1457,6 @@ SUITE(extraction_imports) {
 
     /* #1128 binding facts for the same-module bound-receiver guard */
     RUN_TEST(js_import_local_name_synthesized);
+    RUN_TEST(js_destructured_require_names_are_imports);
     RUN_TEST(js_amd_dependency_receiver_flag);
 }

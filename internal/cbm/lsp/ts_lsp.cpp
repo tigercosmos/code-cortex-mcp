@@ -2154,6 +2154,8 @@ static void bind_variable_declarator(TSLSPContext* ctx, TSNode decl) {
     TSNode tann = ts_node_child_by_field_name(decl, "type", TS_LSP_FIELD_LEN("type"));
     TSNode value = ts_node_child_by_field_name(decl, "value", TS_LSP_FIELD_LEN("value"));
     if (ts_node_is_null(name)) return;
+    // `const { a } = require('./x')` binds imports, found as those of `import { a }` are.
+    if (cbm_cjs_flat_require_pattern(decl, ctx->source)) return;
 
     const CBMType* declared = NULL;
     if (!ts_node_is_null(tann)) {
@@ -2210,10 +2212,45 @@ static void bind_variable_declarator(TSLSPContext* ctx, TSNode decl) {
     }
 }
 
+/* Bind the names of a JavaScript parameter: the grammar gives the bare pattern, with no
+ * type. The names must be known all the same, since they hide an import of that name
+ * (`function f(lift) { lift(); }` beside `import { lift }`). A JSDoc type replaces the
+ * unknown one (process_function_body). */
+static void ts_bind_js_parameter(TSLSPContext *ctx, TSNode pattern, int nesting) {
+    enum { MAX_NESTING = 8 };
+    if (ts_node_is_null(pattern) || nesting > MAX_NESTING)
+        return;
+    const char *kind = ts_node_type(pattern);
+    if (strcmp(kind, "identifier") == 0 ||
+        strcmp(kind, "shorthand_property_identifier_pattern") == 0) {
+        char *name = node_text(ctx, pattern);
+        if (name)
+            cbm_scope_bind(ctx->current_scope, name, cbm_type_unknown());
+    } else if (strcmp(kind, "assignment_pattern") == 0 ||
+               strcmp(kind, "object_assignment_pattern") == 0) {
+        ts_bind_js_parameter(
+            ctx, ts_node_child_by_field_name(pattern, "left", TS_LSP_FIELD_LEN("left")),
+            nesting + 1);
+    } else if (strcmp(kind, "pair_pattern") == 0) {
+        ts_bind_js_parameter(
+            ctx, ts_node_child_by_field_name(pattern, "value", TS_LSP_FIELD_LEN("value")),
+            nesting + 1);
+    } else if (strcmp(kind, "object_pattern") == 0 || strcmp(kind, "array_pattern") == 0 ||
+               strcmp(kind, "rest_pattern") == 0) {
+        uint32_t count = ts_node_named_child_count(pattern);
+        for (uint32_t i = 0; i < count; i++)
+            ts_bind_js_parameter(ctx, ts_node_named_child(pattern, i), nesting + 1);
+    }
+}
+
 // Bind a single TS parameter into the current scope. Robust against grammar field-name
 // variations: tries `pattern`, `name`, then falls back to first named child of the param.
 static void bind_parameter(TSLSPContext* ctx, TSNode param) {
     const char* pk = ts_node_type(param);
+    if (ctx->js_mode) {
+        ts_bind_js_parameter(ctx, param, 0);
+        return;
+    }
     if (strcmp(pk, "required_parameter") != 0 &&
         strcmp(pk, "optional_parameter") != 0 &&
         strcmp(pk, "tuple_parameter") != 0 &&
@@ -3527,6 +3564,28 @@ static void ts_lsp_add_import_alias(TSLSPContext *ctx, const char *local, const 
     ctx->import_alias_count++;
 }
 
+/* The renamed names of `const { foo: bar } = require('./x')` (upstream 5ea878ef). */
+static void ts_lsp_collect_require_aliases(TSLSPContext *ctx, TSNode declaration) {
+    uint32_t count = ts_node_named_child_count(declaration);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode decl = ts_node_named_child(declaration, i);
+        if (!cbm_cjs_flat_require_pattern(decl, ctx->source))
+            continue;
+        TSNode pattern = ts_node_child_by_field_name(decl, "name", TS_LSP_FIELD_LEN("name"));
+        uint32_t entries = ts_node_named_child_count(pattern);
+        for (uint32_t j = 0; j < entries; j++) {
+            TSNode member;
+            TSNode local;
+            if (!cbm_cjs_flat_pattern_entry(ts_node_named_child(pattern, j), &member, &local))
+                continue;
+            char *exported = node_text(ctx, member);
+            char *bound = node_text(ctx, local);
+            if (exported && bound && strcmp(exported, bound) != 0)
+                ts_lsp_add_import_alias(ctx, bound, exported);
+        }
+    }
+}
+
 /* Record each `import { foo as bar }` binding of the file (upstream #2297). The
  * import map holds only local bindings, so a renamed binding spelled
  * `<module>.bar`, named nothing, and every call through it lost its CALLS edge.
@@ -3541,6 +3600,11 @@ static void ts_lsp_collect_import_aliases(TSLSPContext *ctx, TSNode root) {
     uint32_t kn = 0;
     TSNode *kids = collect_children(ctx->arena, root, &kn);
     for (uint32_t i = 0; i < kn; i++) {
+        if (node_kind_is(kids[i], "lexical_declaration") ||
+            node_kind_is(kids[i], "variable_declaration")) {
+            ts_lsp_collect_require_aliases(ctx, kids[i]);
+            continue;
+        }
         if (!node_kind_is(kids[i], "import_statement"))
             continue;
         TSNode named = find_first_kind(find_first_kind(kids[i], "import_clause"), "named_imports");
