@@ -60,8 +60,12 @@ typedef struct cbm_store cbm_store_t;
  *     `written_by` on edges their source's file did not write, Folder chains
  *     without gaps (2026-12-30 upstream sync).
  * 9 = the file_defs table: an incremental update resolves against the
- *     definitions of the unchanged files. */
-#define CBM_INDEX_FORMAT_VERSION 9
+ *     definitions of the unchanged files.
+ * 10 = C++ QNs with their namespaces; Rust, Java, Kotlin and PHP imports and
+ *     bases at the definition they name, TypeScript/JavaScript calls under
+ *     their own function, `member` on IMPORTS edges; stored definitions of
+ *     every file that declares a namespace (2026-12-31). */
+#define CBM_INDEX_FORMAT_VERSION 10
 
 /* ── Data structures ────────────────────────────────────────────── */
 

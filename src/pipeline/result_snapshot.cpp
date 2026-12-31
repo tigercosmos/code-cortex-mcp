@@ -318,7 +318,7 @@ uint64_t checksum(std::span<const std::byte> bytes) {
     }
     return hash;
 }
-constexpr uint64_t magic = 0x3350414e534d4243ULL; // CBMSNAP3, native scalar representation.
+constexpr uint64_t magic = 0x3450414e534d4243ULL; // CBMSNAP4, native scalar representation.
 } // namespace
 
 bool encode_result_snapshot(const CBMFileResult &result, std::vector<std::byte> &output,
