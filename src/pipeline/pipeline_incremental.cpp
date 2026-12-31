@@ -1745,18 +1745,52 @@ static void incr_collect_symbol(const cbm_gbuf_node_t *node, void *userdata) {
     }
 }
 
-/* Enter every definition file by file, in the order of a full index: of equally
+/* Put an unchanged file's symbols in the order its definitions are stored in, which
+ * is that of the extraction. The graph lists them by name. */
+static void incr_order_symbols(const CBMFileResult *stored,
+                               std::vector<const cbm_gbuf_node_t *> *nodes) {
+    if (!stored || nodes->size() < PAIR_LEN) {
+        return;
+    }
+    std::unordered_map<std::string_view, int> at;
+    at.reserve((size_t)stored->defs.count);
+    for (int i = 0; i < stored->defs.count; i++) {
+        if (stored->defs.items[i].qualified_name) {
+            at.emplace(stored->defs.items[i].qualified_name, i);
+        }
+    }
+    std::vector<std::pair<int, const cbm_gbuf_node_t *>> order;
+    order.reserve(nodes->size());
+    for (const cbm_gbuf_node_t *node : *nodes) {
+        auto it = at.find(node->qualified_name);
+        order.emplace_back(it == at.end() ? stored->defs.count : it->second, node);
+    }
+    std::stable_sort(order.begin(), order.end(),
+                     [](const auto &a, const auto &b) { return a.first < b.first; });
+    for (size_t i = 0; i < order.size(); i++) {
+        (*nodes)[i] = order[i].second;
+    }
+}
+
+/* Enter every definition in the order of a full index, files and symbols: of equally
  * good candidates for a name the resolver takes the first one entered. The
  * files read are not in the graph at this point. */
 static void incr_seed_registry(const registry_seed_t *seed, const cbm_gbuf_t *gbuf,
                                const cbm_file_info_t *files, int file_count,
-                               const incr_reads_t *reads) {
+                               const incr_context_t *context, const incr_reads_t *reads) {
     incr_symbols_t symbols;
     symbols.by_file.resize((size_t)file_count + SKIP_ONE);
     for (int i = 0; i < file_count; i++) {
         symbols.index.emplace(files[i].rel_path, i);
     }
     cbm_gbuf_foreach_node(gbuf, incr_collect_symbol, &symbols);
+    for (size_t f = 0; f < context->files.size(); f++) {
+        auto it = context->stored[f] ? symbols.index.find(context->files[f].rel_path)
+                                     : symbols.index.end();
+        if (it != symbols.index.end()) {
+            incr_order_symbols(context->cache[f], &symbols.by_file[(size_t)it->second]);
+        }
+    }
     size_t read = 0;
     for (int i = 0; i <= file_count; i++) {
         CBMLanguage lang = i < file_count ? files[i].language : CBM_LANG_COUNT;
@@ -2354,7 +2388,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     registry_seed_t seed = {registry, project, {}};
     incr_first_labels(&context, &seed.first_labels);
-    incr_seed_registry(&seed, existing, files, file_count, &reads);
+    incr_seed_registry(&seed, existing, files, file_count, &context, &reads);
     cbm_log_info("incremental.registry_seed", "symbols", itoa_buf(cbm_registry_size(registry)),
                  "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
 

@@ -17473,18 +17473,22 @@ static const ParityFile g_parity_files[] = {
 
 typedef std::map<std::string, int> ParityGraph;
 
-/* Every node ("label qn") and every edge ("type source -> target strategy") but
- * the similarity scores. */
+/* Every node ("label qn"), every edge ("type source -> target") but the
+ * similarity scores, and how each was resolved ("BY strategy type ..."). */
 static ParityGraph parity_graph(const std::string &db_path) {
     ParityGraph graph;
     sqlite3 *db = NULL;
     if (sqlite3_open_v2(db_path.c_str(), &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK) {
         for (const char *sql :
              {"SELECT label || ' ' || qualified_name FROM nodes",
-              "SELECT e.type || ' ' || s.qualified_name || ' -> ' || t.qualified_name || ' ' || "
-              "COALESCE(json_extract(e.properties, '$.strategy'), '') FROM edges e "
+              "SELECT e.type || ' ' || s.qualified_name || ' -> ' || t.qualified_name FROM edges e "
               "JOIN nodes s ON s.id=e.source_id JOIN nodes t ON t.id=e.target_id "
               "WHERE e.type NOT IN ('SIMILAR_TO','SEMANTICALLY_RELATED')",
+              "SELECT 'BY ' || json_extract(e.properties, '$.strategy') || ' ' || e.type || ' ' || "
+              "s.qualified_name || ' -> ' || t.qualified_name FROM edges e "
+              "JOIN nodes s ON s.id=e.source_id JOIN nodes t ON t.id=e.target_id "
+              "WHERE json_extract(e.properties, '$.strategy') IS NOT NULL "
+              "AND e.type NOT IN ('SIMILAR_TO','SEMANTICALLY_RELATED')",
               "SELECT 'INVALID ' || id FROM edges WHERE NOT json_valid(properties)"}) {
             sqlite3_stmt *st = NULL;
             if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK) {
@@ -18599,8 +18603,21 @@ static int stray_brace_failures(int pad_files) {
         repo.put(path, broken);
         bad += repo.index(db) != 0;
         ParityGraph graph = parity_graph(db);
-        const char *renamed = strstr(path, ".cc") ? "UseTwo -> " : "Class ";
-        bad += parity_count(graph, renamed) != parity_count(base, renamed);
+        std::string ref = db + ".full";
+        bad += repo.index(ref) != 0;
+        ParityGraph full = parity_graph(ref);
+        for (const auto &item : full) {
+            if (graph[item.first] != item.second) {
+                printf("    %s broken: missing: %s\n", path, item.first.c_str());
+                bad++;
+            }
+        }
+        for (const auto &item : graph) {
+            if (item.second > 0 && !full.count(item.first)) {
+                printf("    %s broken: stale: %s\n", path, item.first.c_str());
+                bad++;
+            }
+        }
         bad += parity_count(graph, "cc.n.Mem") == 0; /* the brace did rename */
         repo.put(path, text);
         bad += repo.index(db) != 0;
@@ -18829,11 +18846,10 @@ static const ReachEdit g_package_edits[] = {
 
 static bool reach_has_edge(const ParityGraph &graph, const char *user, const char *target) {
     std::string from = std::string(user) + " -> ";
-    std::string to = std::string(target) + " ";
     for (const auto &item : graph) {
         size_t at = item.first.find(from);
         if (item.second > 0 && at != std::string::npos &&
-            item.first.find(to, at + from.size()) != std::string::npos) {
+            item.first.size() >= at + from.size() + strlen(target) && item.first.ends_with(target)) {
             return true;
         }
     }
@@ -18910,6 +18926,28 @@ TEST(incremental_update_reaches_unchanged_files_sequential) {
 TEST(incremental_update_reaches_unchanged_files_parallel) {
     ASSERT_EQ(reach_failures(g_reach_files, g_reach_edits, 40), 0);
     ASSERT_EQ(reach_failures(g_package_files, g_package_edits, 40), 0);
+    PASS();
+}
+
+/* Two methods of one file fit `chan.send()` equally well. A full index takes the
+ * one written first; the graph lists a file's symbols by name. */
+TEST(incremental_update_enters_symbols_in_source_order) {
+    for (int pad_files : {0, 60}) {
+        ParityRepo repo(pad_files, false);
+        const std::string user = "use crate::chan;\n\npub struct Permit {\n    chan: Foreign,\n}\n\n"
+                                 "impl Permit {\n    pub fn go(&self) {\n"
+                                 "        let chan = &self.chan;\n        chan.send();\n    }\n}\n";
+        repo.put("Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n");
+        repo.put("src/lib.rs", "pub mod chan;\npub mod user;\n");
+        repo.put("src/chan.rs", "pub struct Tx;\n\nimpl Tx {\n    pub fn send(&self) {}\n}\n\n"
+                                "pub struct Chan;\n\nimpl Chan {\n    pub fn send(&self) {}\n}\n");
+        repo.put("src/user.rs", user);
+        ASSERT_EQ(repo.index(repo.base_db), 0);
+        ParityGraph graph = parity_graph(repo.base_db);
+        ASSERT(parity_count(graph, "chan.Tx.send") > parity_count(graph, "chan.Chan.send"));
+        repo.put("src/user.rs", user + "// edited\n");
+        ASSERT_EQ(repo.diff("src/user.rs", &graph), 0);
+    }
     PASS();
 }
 
@@ -24369,6 +24407,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_python_package_order_follows_imports);
     RUN_TEST(incremental_update_reaches_unchanged_files_sequential);
     RUN_TEST(incremental_update_reaches_unchanged_files_parallel);
+    RUN_TEST(incremental_update_enters_symbols_in_source_order);
     RUN_TEST(incremental_update_reads_what_the_edit_reaches);
     RUN_TEST(incremental_update_without_stored_definitions_rebuilds);
 #ifdef _WIN32
