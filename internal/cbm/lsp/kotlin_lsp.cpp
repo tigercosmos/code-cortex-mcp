@@ -1187,8 +1187,8 @@ static void kt_process_class_decl(KotlinLSPContext *ctx, TSNode node) {
         TSNode dcontainer = ts_node_is_null(delegation) ? node : delegation;
         int parent_count = 0;
         uint32_t dnc = ts_node_named_child_count(dcontainer);
-        const char **parents = (const char **)cbm_arena_alloc(
-            ctx->arena, sizeof(const char *) * ((size_t)dnc + 1));
+        const char **parents =
+            (const char **)cbm_arena_alloc(ctx->arena, sizeof(const char *) * ((size_t)dnc + 1));
         for (uint32_t di = 0; parents && di < dnc; di++) {
             TSNode dc = ts_node_named_child(dcontainer, di);
             if (kt_node_is(dc, "delegation_specifier")) {
@@ -1426,8 +1426,8 @@ static void kt_process_object_decl(KotlinLSPContext *ctx, TSNode node, bool is_c
         TSNode dcontainer = ts_node_is_null(delegation) ? node : delegation;
         int parent_count = 0;
         uint32_t dnc = ts_node_named_child_count(dcontainer);
-        const char **parents = (const char **)cbm_arena_alloc(
-            ctx->arena, sizeof(const char *) * ((size_t)dnc + 1));
+        const char **parents =
+            (const char **)cbm_arena_alloc(ctx->arena, sizeof(const char *) * ((size_t)dnc + 1));
         for (uint32_t di = 0; parents && di < dnc; di++) {
             TSNode dc = ts_node_named_child(dcontainer, di);
             if (!kt_node_is(dc, "delegation_specifier")) {
