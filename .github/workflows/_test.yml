@@ -51,6 +51,12 @@ jobs:
         run: scripts/test.sh CC=${{ matrix.cc }} CXX=${{ matrix.cxx }}
         env:
           CBM_SKIP_PERF: ${{ inputs.skip_perf && '1' || '' }}
+          # gcc 13's libasan turns detect_stack_use_after_return on, and on arm64
+          # that makes CPU-bound tests about 50x slower than on x86 (complexity:
+          # 2759 s against 58 s), which cancelled two runs at 240 minutes on
+          # 2026-12-31. Only this one check is off here; the x86 leg runs the same
+          # tests with it on.
+          ASAN_OPTIONS: ${{ matrix.os == 'ubuntu-24.04-arm' && 'detect_stack_use_after_return=0' || '' }}
 
   test-windows:
     runs-on: windows-latest
