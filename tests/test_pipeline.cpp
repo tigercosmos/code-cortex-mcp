@@ -18390,6 +18390,32 @@ static const std::vector<RustEdge> g_rust_bind_edges = {
 };
 RUST_EDGE_TEST(rust_call_takes_the_import_target, g_rust_bind_files, g_rust_bind_edges)
 
+/* Two calls of one name in one function are two call sites, and a path the file
+ * alone cannot prove (`super::b::run`) is proven by the cross-file pass. Below the
+ * parallel threshold that proof was dropped: the unresolved row of the file's own
+ * pass had the same caller and callee. */
+static const std::vector<ParityFile> g_rust_site_files = {
+    {"Cargo.toml", "[package]\nname = \"site\"\nversion = \"0.1.0\"\n"},
+    {"src/lib.rs", "mod a;\nmod b;\nmod user;\n"},
+    {"src/a.rs", "pub struct A;\n\nimpl A {\n    pub fn new() -> A {\n        A\n    }\n}\n\n"
+                 "pub fn run() {}\n"},
+    {"src/b.rs", "pub struct B;\n\nimpl B {\n    pub fn new() -> B {\n        B\n    }\n}\n\n"
+                 "pub fn run() {}\n"},
+    {"src/user.rs", "pub fn only_b() {\n    super::b::run();\n}\n\n"
+                    "pub fn both() {\n    crate::a::run();\n    crate::b::run();\n}\n\n"
+                    "pub fn types() {\n    let _a = crate::a::A::new();\n"
+                    "    let _b = crate::b::B::new();\n}\n"},
+};
+static const std::vector<RustEdge> g_rust_site_edges = {
+    {true, "CALLS", "src.user.only_b", "src.b.run"},
+    {false, "CALLS", "src.user.only_b", "src.a.run"},
+    {true, "CALLS", "src.user.both", "src.a.run"},
+    {true, "CALLS", "src.user.both", "src.b.run"},
+    {true, "CALLS", "src.user.types", "src.a.A.new"},
+    {true, "CALLS", "src.user.types", "src.b.B.new"},
+};
+RUST_EDGE_TEST(rust_calls_resolve_per_call_site, g_rust_site_files, g_rust_site_edges)
+
 static std::atomic<int> g_defs_full_route{0};
 static void file_defs_route_sink(const char *line) {
     if (line && strstr(line, "path=file_defs_reindex")) {
@@ -23674,6 +23700,8 @@ SUITE(pipeline) {
     RUN_TEST(rust_module_import_reaches_its_subtree_parallel);
     RUN_TEST(rust_call_takes_the_import_target_sequential);
     RUN_TEST(rust_call_takes_the_import_target_parallel);
+    RUN_TEST(rust_calls_resolve_per_call_site_sequential);
+    RUN_TEST(rust_calls_resolve_per_call_site_parallel);
     RUN_TEST(incremental_update_without_stored_definitions_rebuilds);
 #ifdef _WIN32
     RUN_TEST(pipeline_lease_windows_ambiguous_missing_and_replaced_names);

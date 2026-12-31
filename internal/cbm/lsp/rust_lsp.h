@@ -88,6 +88,11 @@ typedef struct {
      * to every emitted CBMResolvedCall as `caller_qn`. */
     const char *enclosing_func_qn;
 
+    /* Start byte plus one of the call expression being resolved, as the
+     * extractor records it (CBMCall.source_byte); stamped on every row it
+     * emits. 0 = none, or a call inside re-parsed macro text. */
+    uint32_t call_source_byte;
+
     /* `Self` resolution: when inside `impl T { ... }` or
      * `impl Trait for T { ... }`, `self_type_qn` is `T`'s QN. NULL outside
      * an impl. `self_trait_qn` is the trait QN (only set for trait impls)

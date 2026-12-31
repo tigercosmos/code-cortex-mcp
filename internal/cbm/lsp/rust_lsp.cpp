@@ -3365,6 +3365,7 @@ static void rust_emit_resolved_call(RustLSPContext *ctx, const char *callee_qn,
         .strategy = strategy,
         .confidence = confidence,
         .reason = NULL,
+        .source_byte = ctx->call_source_byte,
     };
     cbm_resolvedcall_push(ctx->resolved_calls, ctx->arena, rc);
     if (ctx->inject_syn_calls > 0) {
@@ -3382,6 +3383,7 @@ static void rust_emit_unresolved_call(RustLSPContext *ctx, const char *expr_text
         .strategy = "lsp_unresolved",
         .confidence = 0.0f,
         .reason = reason,
+        .source_byte = ctx->call_source_byte,
     };
     cbm_resolvedcall_push(ctx->resolved_calls, ctx->arena, rc);
 }
@@ -3711,7 +3713,12 @@ static void rust_resolve_calls_in_node(RustLSPContext *ctx, TSNode node) {
 
     /* Resolve a call expression. */
     if (strcmp(kind, "call_expression") == 0) {
+        /* The call site tells `A::new()` from `B::new()` in one function: by
+         * caller and name alone one row answered for both. Text re-parsed from
+         * a macro has its own offsets, so it carries none. */
+        ctx->call_source_byte = ctx->macro_expand_depth > 0 ? 0 : ts_node_start_byte(node) + 1;
         rust_resolve_call_expression(ctx, node);
+        ctx->call_source_byte = 0;
         /* Closure-parameter inference: when the call is a known
          * iterator-style method that takes a closure of `Item`, stash
          * the receiver's element type so the closure_expression child

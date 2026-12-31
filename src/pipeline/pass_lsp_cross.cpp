@@ -2292,6 +2292,15 @@ bool cbm_pxc_has_cross_lsp(CBMLanguage lang) {
     }
 }
 
+/* pxc_append_results' key of one row. */
+static char *pxc_row_key(CBMArena *keys, const CBMResolvedCall *rc, bool with_site) {
+    if (with_site) {
+        return cbm_arena_sprintf(keys, "%s\x1f%s\x1f%u", rc->caller_qn, rc->callee_qn,
+                                 (unsigned)rc->source_byte);
+    }
+    return cbm_arena_sprintf(keys, "%s\x1f%s", rc->caller_qn, rc->callee_qn);
+}
+
 /* Append cross-file results from `src_out` (allocated in a scratch arena
  * about to be destroyed) into `dst_calls` (lives in cache_entry->arena),
  * copying every string field into dst_arena. Skips entries whose
@@ -2302,9 +2311,16 @@ bool cbm_pxc_has_cross_lsp(CBMLanguage lang) {
  * The previous linear strcmp scan made each append O(n), so a file that
  * resolved very many cross-calls turned the whole append into O(n^2) and could
  * peg a core for minutes (observed: an index hung in pxc_append_results/strcmp).
- * The key strings live in a scratch arena that is destroyed after the table. */
+ * The key strings live in a scratch arena that is destroyed after the table.
+ *
+ * `rust_rows`: Rust rows carry their call site, which is part of their key and
+ * is copied, and a row below the confidence floor (`lsp_unresolved`) blocks
+ * nothing. Resolved alone, a file writes `super::a::run()` as an unresolved row
+ * with the very callee QN that the cross-file pass then proves, and that proof
+ * was dropped here. The shared-registry route appends without this filter, so
+ * a project resolved differently below and above the parallel threshold. */
 static void pxc_append_results(CBMArena *dst_arena, CBMResolvedCallArray *dst_calls,
-                               const CBMResolvedCallArray *src_out) {
+                               const CBMResolvedCallArray *src_out, bool rust_rows) {
     if (!dst_calls || !src_out)
         return;
 
@@ -2314,8 +2330,11 @@ static void pxc_append_results(CBMArena *dst_arena, CBMResolvedCallArray *dst_ca
 
     for (int i = 0; i < dst_calls->count; i++) {
         const CBMResolvedCall *rc = &dst_calls->items[i];
+        if (rust_rows && rc->confidence < CBM_LSP_CONFIDENCE_FLOOR) {
+            continue;
+        }
         if (rc->caller_qn && rc->callee_qn) {
-            char *k = cbm_arena_sprintf(&keys, "%s\x1f%s", rc->caller_qn, rc->callee_qn);
+            char *k = pxc_row_key(&keys, rc, rust_rows);
             if (k) {
                 cbm_ht_set(seen, k, (void *)(uintptr_t)1);
             }
@@ -2327,7 +2346,7 @@ static void pxc_append_results(CBMArena *dst_arena, CBMResolvedCallArray *dst_ca
         const CBMResolvedCall *src = &src_out->items[j];
         if (!src->caller_qn || !src->callee_qn)
             continue;
-        char *k = cbm_arena_sprintf(&keys, "%s\x1f%s", src->caller_qn, src->callee_qn);
+        char *k = pxc_row_key(&keys, src, rust_rows);
         if (k && cbm_ht_has(seen, k)) {
             /* #1186: PHP vendor evidence exists only in the cross-file pass.
              * The per-file pass saw the same call as a below-floor
@@ -2357,6 +2376,9 @@ static void pxc_append_results(CBMArena *dst_arena, CBMResolvedCallArray *dst_ca
         dst.strategy = src->strategy ? cbm_arena_strdup(dst_arena, src->strategy) : NULL;
         dst.confidence = src->confidence;
         dst.reason = src->reason ? cbm_arena_strdup(dst_arena, src->reason) : NULL;
+        if (rust_rows) {
+            dst.source_byte = src->source_byte;
+        }
         cbm_resolvedcall_push(dst_calls, dst_arena, dst);
     }
 
@@ -2504,8 +2526,8 @@ void cbm_pxc_run_one(CBMLanguage lang, CBMFileResult *r, const char *source, int
         break;
     }
 
-    pxc_append_results(&r->arena, &r->resolved_calls, &out);
-    pxc_append_results(&r->arena, &r->field_refs, &field_out);
+    pxc_append_results(&r->arena, &r->resolved_calls, &out, lang == CBM_LANG_RUST);
+    pxc_append_results(&r->arena, &r->field_refs, &field_out, false);
     cbm_arena_destroy(&scratch);
 }
 
@@ -2523,7 +2545,7 @@ void cbm_pxc_run_one_ts(CBMFileResult *r, const char *source, int source_len, co
     cbm_run_ts_lsp_cross(&scratch, source, source_len, module_qn, js_mode, jsx_mode, dts_mode, defs,
                          def_count, imp_names, imp_qns, imp_count, r->cached_tree, &out, rel_path);
 
-    pxc_append_results(&r->arena, &r->resolved_calls, &out);
+    pxc_append_results(&r->arena, &r->resolved_calls, &out, false);
     cbm_arena_destroy(&scratch);
 }
 
