@@ -18685,11 +18685,19 @@ static const ParityFile g_reach_files[] = {
     {"jr/Sub.java", "package jr;\npublic class Sub extends Top { }\n"},
     {"jr/User.java",
      "package jr;\npublic class User { void userJava(Sub s, Top t) { s.tidy(); t.lift(); } }\n"},
-    /* C#: resolved by namespace */
+    /* C# and PHP: resolved by namespace */
     {"cs/Lib.cs", "namespace Lib.Core;\npublic class Tool { public void Cut() {} }\n"},
     {"cs/Alt.cs", "namespace Lib.Alt;\npublic class Saw { public void Cut() {} }\n"},
     {"cs/User.cs", "using Lib.Core;\nnamespace App;\n"
                    "public class UserCs { public void Go(Tool t) { t.Cut(); } }\n"},
+    {"ph/Lib.php", "<?php\nnamespace Lib;\nclass Pen { public function write() {} }\n"},
+    {"ph/Alt.php", "<?php\nnamespace Alt;\nclass Nib { public function write() {} }\n"},
+    {"ph/User.php", "<?php\nnamespace App;\nuse Lib\\Pen;\n"
+                    "class UserPhp { public function go(Pen $p) { $p->write(); } }\n"},
+    /* Clojure: a namespace, and no types */
+    {"cl/core.clj", "(ns lib.core)\n(defn mend [x] x)\n"},
+    {"cl/user.clj", "(ns app.user\n  (:require [lib.core :as core]))\n"
+                    "(defn user-clj [] (core/mend 1))\n"},
     /* Rust */
     {"rr/src/lib.rs", "pub mod left;\npub mod right;\npub mod user;\n"},
     {"rr/src/left.rs", "pub struct LRow;\nimpl LRow { pub fn seal(&self) {} }\n"
@@ -18768,6 +18776,21 @@ static const ReachEdit g_reach_edits[] = {
      NULL},
     {"C#: namespace renamed", "cs/Lib.cs",
      "namespace Lib.Moved;\npublic class Tool { public void Cut() {} }\n", "UserCs.Go", NULL, NULL},
+    {"PHP: method renamed", "ph/Lib.php",
+     "<?php\nnamespace Lib;\nclass Pen { public function write2() {} }\n", "UserPhp.go", NULL,
+     "Nib.write"},
+    {"PHP: namespace renamed", "ph/Lib.php",
+     "<?php\nnamespace Moved;\nclass Pen { public function write() {} }\n", "UserPhp.go", NULL,
+     NULL},
+    {"Clojure: comment in the user", "cl/user.clj",
+     "(ns app.user\n  (:require [lib.core :as core]))\n(defn user-clj [] (core/mend 1))\n;; x\n",
+     "user", NULL, NULL},
+    {"Clojure: namespace renamed", "cl/core.clj", "(ns lib.other)\n(defn mend [x] x)\n", "user",
+     NULL, NULL},
+    {"PHP: comment in the user", "ph/User.php",
+     "<?php\nnamespace App;\nuse Lib\\Pen;\n"
+     "class UserPhp { public function go(Pen $p) { $p->write(); } }\n// x\n",
+     "UserPhp.go", NULL, NULL},
     {"Rust: return type", "rr/src/left.rs",
      "use crate::right::RRow;\npub struct LRow;\nimpl LRow { pub fn seal(&self) {} }\n"
      "pub fn row() -> RRow { RRow }\n",

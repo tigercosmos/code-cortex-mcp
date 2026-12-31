@@ -185,13 +185,6 @@ typedef struct {
     char **seq_cross_def_modules;
     int seq_cross_def_module_count;
 
-    /* True when the namespace map is built from a SUBSET of the project's
-     * files (an incremental run without the stored files). Such a map
-     * cannot prove that a PHP namespace is undeclared, so PHP `use` imports
-     * keep the generic (PHP-only) strategies and no vendor evidence is
-     * recorded (#1186). */
-    bool namespace_map_partial;
-
     /* Called once per run when every definition node exists and before the
      * first import is resolved. An incremental run re-links the unchanged
      * files' IMPORTS edges into re-parsed files there: a Python package's

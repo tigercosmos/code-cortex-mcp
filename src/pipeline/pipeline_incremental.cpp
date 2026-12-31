@@ -1272,7 +1272,8 @@ static cbm::DefinitionChanges incr_definition_changes(const cbm_gbuf_t *gbuf,
             packages.insert(path.substr(0, path.rfind('/') + 1));
         }
         auto it = records.find(file.rel_path);
-        if (!cbm_pxc_has_cross_lsp(file.language)) {
+        if (!cbm_pxc_has_cross_lsp(file.language) && it == records.end() &&
+            !(now && now->namespace_name)) {
             cbm::compare_definitions(file, NULL, NULL, comes_or_goes, changes);
             return;
         }
@@ -1647,6 +1648,7 @@ static bool incr_load_context(std::vector<cbm::FileDefs> all, const cbm_file_inf
                               int deleted_count, incr_context_t *out) {
     std::unordered_set<std::string> gone;
     std::vector<CBMLanguage> languages; /* one of each family that changed */
+    bool others = false;                /* so did a file without cross-file types */
     for (int i = 0; i < deleted_count; i++) {
         if (deleted[i]) {
             gone.insert(deleted[i]);
@@ -1659,7 +1661,9 @@ static bool incr_load_context(std::vector<cbm::FileDefs> all, const cbm_file_inf
     for (int i = 0; i < file_count; i++) {
         if (is_changed[i]) {
             gone.insert(files[i].rel_path);
-            if (cbm_pxc_has_cross_lsp(files[i].language) && !needed(files[i].language)) {
+            if (!cbm_pxc_has_cross_lsp(files[i].language)) {
+                others = true;
+            } else if (!needed(files[i].language)) {
                 languages.push_back(files[i].language);
             }
         }
@@ -1686,6 +1690,9 @@ static bool incr_load_context(std::vector<cbm::FileDefs> all, const cbm_file_inf
                 return false;
             }
             job.records.push_back(it->second);
+        } else if (others && !cbm_pxc_has_cross_lsp(files[i].language) &&
+                   by_path.count(files[i].rel_path)) {
+            job.records.push_back(by_path[files[i].rel_path]); /* for its namespace */
         } else {
             continue;
         }
@@ -2296,8 +2303,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
         cbm_gbuf_foreach_node(existing, incr_note_cpp_node, &edges);
     }
     ctx.before_imports_data = &edges;
-    /* The stored files of each changed language are in the import maps too. */
-    ctx.namespace_map_partial = context.files.empty();
+    /* The import maps cover the stored files as well. */
     ctx.project_files = context.files.data();
     ctx.project_results = context.cache.data();
     ctx.project_file_count = (int)context.files.size();

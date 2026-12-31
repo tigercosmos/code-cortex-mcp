@@ -4681,10 +4681,9 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
     }
     /* A PHP namespaced `use` resolves only through declared namespaces when the
      * namespace map covers every project file. A global-namespace `use
-     * Closure;`, the CALLS import map (no namespace map) and an incremental run
-     * (map built from the changed files only) keep the generic strategies, but
-     * a PHP `use` never binds to a non-PHP file (#1186). */
-    if (php_use == PHP_USE_NAMESPACED && namespace_map && !ctx->namespace_map_partial) {
+     * Closure;` and the CALLS import map (no namespace map) keep the generic
+     * strategies, but a PHP `use` never binds to a non-PHP file (#1186). */
+    if (php_use == PHP_USE_NAMESPACED && namespace_map) {
         return resolve_php_declared_use(ctx, source_file_qn, imp, namespace_map);
     }
     return resolve_import_strategies(ctx, source_rel, source_file_qn, imp, namespace_map, true);
@@ -4744,9 +4743,9 @@ bool cbm_pipeline_php_base_type(const cbm_gbuf_t *gbuf, const char *project_name
  * declares, judged against a namespace map that covers every project file.
  * Exactly the imports resolve_php_declared_use leaves unresolved for lack of
  * a bucket; a self-only bucket or an unusable map is not proof (#1186). */
-static bool php_import_known_absent(const cbm_pipeline_ctx_t *ctx, const char *rel,
-                                    const CBMImport *imp, CBMHashTable *namespace_map) {
-    if (!namespace_map || ctx->namespace_map_partial || !imp->local_name || !imp->local_name[0] ||
+static bool php_import_known_absent(const char *rel, const CBMImport *imp,
+                                    CBMHashTable *namespace_map) {
+    if (!namespace_map || !imp->local_name || !imp->local_name[0] ||
         php_use_shape(rel, imp) != PHP_USE_NAMESPACED) {
         return false;
     }
@@ -4778,14 +4777,13 @@ void cbm_pipeline_php_classify_imports(const cbm_pipeline_ctx_t *ctx, CBMFileRes
     result->php_vendor_names = NULL;
     result->php_vendor_qns = NULL;
     result->php_vendor_count = 0;
-    if (!namespace_map || ctx->namespace_map_partial ||
-        cbm_language_for_filename(path_leaf(rel)) != CBM_LANG_PHP || result->imports.count <= 0 ||
-        !result->imports.items) {
+    if (!namespace_map || cbm_language_for_filename(path_leaf(rel)) != CBM_LANG_PHP ||
+        result->imports.count <= 0 || !result->imports.items) {
         return;
     }
     int absent = 0;
     for (int i = 0; i < result->imports.count; i++) {
-        if (php_import_known_absent(ctx, rel, &result->imports.items[i], namespace_map)) {
+        if (php_import_known_absent(rel, &result->imports.items[i], namespace_map)) {
             absent++;
         }
     }
@@ -4803,7 +4801,7 @@ void cbm_pipeline_php_classify_imports(const cbm_pipeline_ctx_t *ctx, CBMFileRes
     int n = 0;
     for (int i = 0; i < result->imports.count && n < absent; i++) {
         const CBMImport *imp = &result->imports.items[i];
-        if (!php_import_known_absent(ctx, rel, imp, namespace_map)) {
+        if (!php_import_known_absent(rel, imp, namespace_map)) {
             continue;
         }
         char key[CBM_SZ_1K];

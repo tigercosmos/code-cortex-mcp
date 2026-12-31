@@ -30,7 +30,9 @@ struct PackJob {
 
 void pack_one(int i, void *userdata) {
     auto *job = static_cast<PackJob *>(userdata);
-    if (!cbm_pxc_has_cross_lsp(job->files[i].language) || !job->files[i].rel_path) {
+    /* Files of other languages (Clojure) are resolved by their namespace. */
+    if (!job->files[i].rel_path || (!cbm_pxc_has_cross_lsp(job->files[i].language) &&
+                                    !(job->cache[i] && job->cache[i]->namespace_name))) {
         return;
     }
     FileDefs &record = (*job->out)[(size_t)i];
