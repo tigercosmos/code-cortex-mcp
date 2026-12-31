@@ -1547,26 +1547,14 @@ static bool incr_label_is_registry_symbol(const char *label) {
 typedef struct {
     cbm_registry_t *registry;
     const char *project; /* bounds Python function-local detection per file */
-    /* QN -> label, where a file defines one QN as two kinds of symbol (a C++
-     * class whose parse went wrong can leave a function of its name): the graph
-     * keeps the last definition, the registry the first. Borrowed strings. */
-    std::unordered_map<std::string_view, const char *> first_labels;
 } registry_seed_t;
 
 /* `file_lang`: the language discovery gave the node's file (user extension
  * mappings included), as the full index extracted it with; CBM_LANG_COUNT when
  * the file is not in the current discovery. */
 static void registry_add_node(const registry_seed_t *seed, const cbm_gbuf_node_t *node,
-                              CBMLanguage file_lang) {
+                              const char *label, CBMLanguage file_lang) {
     cbm_registry_t *r = seed->registry;
-    if (!incr_label_is_registry_symbol(node->label)) {
-        return;
-    }
-    const char *label = node->label;
-    if (!seed->first_labels.empty()) {
-        auto it = seed->first_labels.find(node->qualified_name);
-        label = it == seed->first_labels.end() ? label : it->second;
-    }
     /* A generated member stays out of the short-name index here as in the
      * full index (pass_definitions.cpp); its stored node carries the mark
      * (the incremental gbuf is loaded with full properties). */
@@ -1712,29 +1700,14 @@ static bool incr_load_context(std::vector<cbm::FileDefs> all, const cbm_file_inf
     return true;
 }
 
-/* See registry_seed_t.first_labels. */
-static void incr_first_labels(const incr_context_t *context,
-                              std::unordered_map<std::string_view, const char *> *labels) {
-    std::unordered_map<std::string_view, const char *> seen;
-    for (size_t f = 0; f < context->cache.size(); f++) {
-        const CBMFileResult *result = context->stored[f] ? context->cache[f] : NULL;
-        seen.clear();
-        for (int i = 0; result && i < result->defs.count; i++) {
-            const CBMDefinition &def = result->defs.items[i];
-            if (def.qualified_name && incr_label_is_registry_symbol(def.label)) {
-                const char *first = seen.emplace(def.qualified_name, def.label).first->second;
-                if (strcmp(first, def.label) != 0) {
-                    labels->emplace(def.qualified_name, first);
-                }
-            }
-        }
-    }
-}
-
 typedef struct {
     std::unordered_map<std::string_view, int> index;           /* rel_path -> discovered file */
     std::vector<std::vector<const cbm_gbuf_node_t *>> by_file; /* and one for the rest */
 } incr_symbols_t;
+
+static bool incr_is_python_builtin(const cbm_gbuf_node_t *node) {
+    return node->qualified_name && strncmp(node->qualified_name, "builtins.", 9) == 0;
+}
 
 static void incr_collect_symbol(const cbm_gbuf_node_t *node, void *userdata) {
     incr_symbols_t *st = (incr_symbols_t *)userdata;
@@ -1745,30 +1718,27 @@ static void incr_collect_symbol(const cbm_gbuf_node_t *node, void *userdata) {
     }
 }
 
-/* Put an unchanged file's symbols in the order its definitions are stored in, which
- * is that of the extraction. The graph lists them by name. */
-static void incr_order_symbols(const CBMFileResult *stored,
-                               std::vector<const cbm_gbuf_node_t *> *nodes) {
-    if (!stored || nodes->size() < PAIR_LEN) {
-        return;
-    }
-    std::unordered_map<std::string_view, int> at;
-    at.reserve((size_t)stored->defs.count);
+/* Enter the definitions of an unchanged file as they are stored: in the order of
+ * the source, and a symbol with the QN of a file too (`devtools` of index.ts
+ * beside devtools.ts). The graph lists a file's nodes by name and keeps one
+ * node of each QN. */
+static void incr_seed_stored(const registry_seed_t *seed, const cbm_gbuf_t *gbuf, const char *rel,
+                             CBMLanguage lang, const CBMFileResult *stored) {
+    size_t prefix_len =
+        lang == CBM_LANG_PYTHON ? cbm_pipeline_fqn_symbol_prefix_len(seed->project, rel) : 0;
     for (int i = 0; i < stored->defs.count; i++) {
-        if (stored->defs.items[i].qualified_name) {
-            at.emplace(stored->defs.items[i].qualified_name, i);
+        const CBMDefinition *def = &stored->defs.items[i];
+        const cbm_gbuf_node_t *node = NULL;
+        if (def->name && def->qualified_name && incr_label_is_registry_symbol(def->label)) {
+            node = cbm_gbuf_find_by_qn(gbuf, def->qualified_name);
         }
-    }
-    std::vector<std::pair<int, const cbm_gbuf_node_t *>> order;
-    order.reserve(nodes->size());
-    for (const cbm_gbuf_node_t *node : *nodes) {
-        auto it = at.find(node->qualified_name);
-        order.emplace_back(it == at.end() ? stored->defs.count : it->second, node);
-    }
-    std::stable_sort(order.begin(), order.end(),
-                     [](const auto &a, const auto &b) { return a.first < b.first; });
-    for (size_t i = 0; i < order.size(); i++) {
-        (*nodes)[i] = order[i].second;
+        /* The node has what the record leaves out (test, generated). */
+        if (node && node->name && node->file_path && strcmp(node->name, def->name) == 0 &&
+            (strcmp(node->file_path, rel) == 0 || incr_is_python_builtin(node))) {
+            registry_add_node(seed, node, def->label, lang);
+        } else {
+            (void)cbm_pipeline_register_def(seed->registry, def, rel, lang, prefix_len);
+        }
     }
 }
 
@@ -1783,31 +1753,44 @@ static void incr_seed_registry(const registry_seed_t *seed, const cbm_gbuf_t *gb
     for (int i = 0; i < file_count; i++) {
         symbols.index.emplace(files[i].rel_path, i);
     }
-    cbm_gbuf_foreach_node(gbuf, incr_collect_symbol, &symbols);
+    std::vector<const CBMFileResult *> stored((size_t)file_count + SKIP_ONE);
     for (size_t f = 0; f < context->files.size(); f++) {
-        auto it = context->stored[f] ? symbols.index.find(context->files[f].rel_path)
-                                     : symbols.index.end();
-        if (it != symbols.index.end()) {
-            incr_order_symbols(context->cache[f], &symbols.by_file[(size_t)it->second]);
+        auto it = symbols.index.find(context->files[f].rel_path);
+        if (context->stored[f] && it != symbols.index.end()) {
+            stored[(size_t)it->second] = context->cache[f];
         }
     }
+    cbm_gbuf_foreach_node(gbuf, incr_collect_symbol, &symbols);
     size_t read = 0;
+    bool builtins = false;
     for (int i = 0; i <= file_count; i++) {
         CBMLanguage lang = i < file_count ? files[i].language : CBM_LANG_COUNT;
-        for (const cbm_gbuf_node_t *node : symbols.by_file[(size_t)i]) {
-            registry_add_node(seed, node, lang);
+        if (stored[(size_t)i]) {
+            incr_seed_stored(seed, gbuf, files[i].rel_path, lang, stored[(size_t)i]);
+        } else {
+            for (const cbm_gbuf_node_t *node : symbols.by_file[(size_t)i]) {
+                registry_add_node(seed, node, node->label, lang);
+            }
         }
-        if (read == reads->at.size() || reads->at[read] != i) {
-            continue;
+        if (read < reads->at.size() && reads->at[read] == i) {
+            const CBMFileResult *result = reads->cache[read++];
+            size_t prefix_len =
+                lang == CBM_LANG_PYTHON
+                    ? cbm_pipeline_fqn_symbol_prefix_len(seed->project, files[i].rel_path)
+                    : 0;
+            for (int d = 0; result && d < result->defs.count; d++) {
+                (void)cbm_pipeline_register_def(seed->registry, &result->defs.items[d],
+                                                files[i].rel_path, lang, prefix_len);
+            }
         }
-        const CBMFileResult *result = reads->cache[read++];
-        size_t prefix_len =
-            lang == CBM_LANG_PYTHON
-                ? cbm_pipeline_fqn_symbol_prefix_len(seed->project, files[i].rel_path)
-                : 0;
-        for (int d = 0; result && d < result->defs.count; d++) {
-            (void)cbm_pipeline_register_def(seed->registry, &result->defs.items[d],
-                                            files[i].rel_path, lang, prefix_len);
+        /* Every Python file defines the builtins, after its own symbols. */
+        if (lang == CBM_LANG_PYTHON && !builtins) {
+            builtins = true;
+            for (const cbm_gbuf_node_t *node : symbols.by_file.back()) {
+                if (incr_is_python_builtin(node)) {
+                    registry_add_node(seed, node, node->label, lang);
+                }
+            }
         }
     }
 }
@@ -2386,8 +2369,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
 
     /* Step 5: Registry + resolve */
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-    registry_seed_t seed = {registry, project, {}};
-    incr_first_labels(&context, &seed.first_labels);
+    registry_seed_t seed = {registry, project};
     incr_seed_registry(&seed, existing, files, file_count, &context, &reads);
     cbm_log_info("incremental.registry_seed", "symbols", itoa_buf(cbm_registry_size(registry)),
                  "elapsed_ms", itoa_buf((int)elapsed_ms(t)));

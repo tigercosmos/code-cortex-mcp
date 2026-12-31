@@ -18951,6 +18951,32 @@ TEST(incremental_update_enters_symbols_in_source_order) {
     PASS();
 }
 
+/* `devtools` of web/index.ts and the file web/devtools.ts have one QN, web.devtools. The
+ * graph keeps the file's node; a full index still finds the symbol by that name. */
+TEST(incremental_update_knows_a_symbol_named_as_a_file) {
+    for (int pad_files : {0, 60}) {
+        ParityRepo repo(pad_files, false);
+        const std::string user = "import { added } from './devtools';\n"
+                                 "export function mount() {\n  added();\n}\n";
+        const std::string legacy = "export function check(n) {\n  indent = n;\n  return indent;\n}\n";
+        repo.put("web/devtools.ts", "const make = (n: number) => () => n;\n"
+                                    "export const added = make(1);\n");
+        repo.put("web/index.ts", "export const devtools = 1;\n");
+        repo.put("web/indent.js", "module.exports = { create() {} };\n");
+        repo.put("web/index.js", "module.exports = { indent: () => require('./indent') };\n");
+        repo.put("web/legacy.js", legacy);
+        repo.put("web/user.ts", user);
+        ASSERT_EQ(repo.index(repo.base_db), 0);
+        ParityGraph graph;
+        repo.put("web/user.ts", user + "// edited\n");
+        ASSERT_EQ(repo.diff("web/user.ts", &graph), 0);
+        repo.put("web/user.ts", user);
+        repo.put("web/legacy.js", legacy + "// edited\n");
+        ASSERT_EQ(repo.diff("web/legacy.js", &graph), 0);
+    }
+    PASS();
+}
+
 static std::atomic<int> g_reach_read{0};
 static std::atomic<int> g_reach_too_wide{0};
 static void reach_cost_sink(const char *line) {
@@ -24408,6 +24434,7 @@ SUITE(pipeline) {
     RUN_TEST(incremental_update_reaches_unchanged_files_sequential);
     RUN_TEST(incremental_update_reaches_unchanged_files_parallel);
     RUN_TEST(incremental_update_enters_symbols_in_source_order);
+    RUN_TEST(incremental_update_knows_a_symbol_named_as_a_file);
     RUN_TEST(incremental_update_reads_what_the_edit_reaches);
     RUN_TEST(incremental_update_without_stored_definitions_rebuilds);
 #ifdef _WIN32
