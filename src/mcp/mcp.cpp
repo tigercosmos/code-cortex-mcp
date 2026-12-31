@@ -9038,7 +9038,7 @@ static char *index_repository_in_process(cbm_mcp_server_t *srv, const char *args
     /* Bootstrap from artifact if no local DB exists */
     try_artifact_bootstrap(project_name, repo_path);
 
-    /* Close cached store — pipeline will delete + recreate the .db file */
+    /* Close cached store — the pipeline replaces the .db file */
     if (srv->owns_store && srv->store) {
         cbm_store_close(srv->store);
         srv->store = NULL;

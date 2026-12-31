@@ -87,6 +87,7 @@ typedef struct {
     char action[32];
     char from[128];
     int reparsed;
+    int nodes; /* committed; -1 for none */
 } bi_run_t;
 
 static char g_bi_project[1024];
@@ -94,7 +95,7 @@ static char g_bi_root[1024]; /* the checkout g_bi_project was last indexed from 
 
 /* Index repo into the default cache database. keep < 0: pipeline default. */
 static bi_run_t bi_index_named(const char *repo, int keep, const char *name) {
-    bi_run_t r = {CBM_NOT_FOUND, "", "", -1};
+    bi_run_t r = {CBM_NOT_FOUND, "", "", -1, -1};
     cbm_pipeline_t *p = cbm_pipeline_new(repo, NULL, CBM_MODE_FULL);
     if (!p) {
         return r;
@@ -112,6 +113,7 @@ static bi_run_t bi_index_named(const char *repo, int keep, const char *name) {
     const char *action = NULL;
     const char *from = NULL;
     cbm_pipeline_get_branch_switch(p, &action, &from, NULL, &r.reparsed);
+    cbm_pipeline_get_committed_counts(p, &r.nodes, NULL);
     snprintf(r.action, sizeof(r.action), "%s", action ? action : "");
     snprintf(r.from, sizeof(r.from), "%s", from ? from : "");
     cbm_pipeline_free(p);
@@ -925,6 +927,14 @@ TEST(branch_index_config_applies_in_process) {
 /* index_status's index_matches_checkout for the project: 1, 0, or -1 when
  * the field is missing. */
 static int bi_status_matches(cbm_mcp_server_t *srv) {
+#ifdef _WIN32
+    /* A server keeps the database open after a query, and Windows replaces no
+     * open file: an index run would fail while srv lives. Ask another one. */
+    srv = cbm_mcp_server_new(NULL);
+    if (!srv) {
+        return -1;
+    }
+#endif
     char args[1200];
     snprintf(args, sizeof(args), "{\"project\":\"%s\"}", g_bi_project);
     char *resp = cbm_mcp_handle_tool(srv, "index_status", args);
@@ -933,6 +943,9 @@ static int bi_status_matches(cbm_mcp_server_t *srv) {
             : strstr(resp, "\\\"index_matches_checkout\\\":false") ? 0
                                                                    : -1;
     free(resp);
+#ifdef _WIN32
+    cbm_mcp_server_free(srv);
+#endif
     return r;
 }
 
@@ -2310,6 +2323,129 @@ static int bi_index_persist(const char *repo) {
     return rc;
 }
 
+#ifndef _WIN32
+static void bi_lock_cache_dir(void * /*unused*/) {
+    (void)chmod(cbm_resolve_cache_dir(), 0500);
+}
+static void bi_lock_cache_dir_before_dump(const cbm_gbuf_t * /*unused*/, void * /*unused*/) {
+    bi_lock_cache_dir(NULL);
+}
+
+/* The stored content hash of a file, "" when there is none. */
+static std::string bi_file_hash(const char *rel_path) {
+    char db[1024];
+    std::string sha;
+    cbm_store_t *s = cbm_store_open_path_query(bi_db_path(db, sizeof(db)));
+    cbm_file_hash_t *hashes = NULL;
+    int count = 0;
+    if (s && cbm_store_get_file_hashes(s, g_bi_project, &hashes, &count) == CBM_STORE_OK) {
+        for (int i = 0; i < count; i++) {
+            if (strcmp(hashes[i].rel_path, rel_path) == 0 && hashes[i].sha256) {
+                sha = hashes[i].sha256;
+            }
+        }
+    }
+    cbm_store_free_file_hashes(hashes, count);
+    cbm_store_close(s);
+    return sha;
+}
+#endif
+
+/* A run whose database write fails reports it and leaves the last run's
+ * database as it was, on both routes; the next run picks the edit up. */
+TEST(index_failed_dump_keeps_old_database) {
+#ifdef _WIN32
+    PASS(); /* no directory permissions to take away */
+#else
+    if (geteuid() == 0) {
+        PASS(); /* root writes through 0500 */
+    }
+    for (bool full : {false, true}) {
+        char *repo = bi_make_repo("cbm_bi_dumpfail");
+        ASSERT_NOT_NULL(repo);
+        char saved[256];
+        snprintf(saved, sizeof(saved), "%s", repo);
+        repo = saved;
+        ASSERT_EQ(bi_index(repo, -1).rc, 0);
+        ASSERT_EQ(bi_adr_put("## CONTEXT\nkept"), CBM_STORE_OK);
+        const std::string hash = bi_file_hash("src/a.py");
+        ASSERT_FALSE(hash.empty());
+        const int main_nodes = bi_count("only_main");
+        ASSERT_GT(main_nodes, 0);
+
+        th_write_file(TH_PATH(repo, "src/a.py"), "def edited_main():\n    return 1\n");
+        ASSERT_EQ(bi_git(repo, "commit -q -am edit"), 0);
+        if (full) { /* an index of an older format is rebuilt */
+            char db[1024];
+            cbm_store_t *s = cbm_store_open_path(bi_db_path(db, sizeof(db)));
+            ASSERT_NOT_NULL(s);
+            ASSERT_EQ(cbm_store_set_format_version(s, 0), CBM_STORE_OK);
+            cbm_store_close(s);
+            cbm_pipeline_set_before_dump_hook_for_tests(bi_lock_cache_dir_before_dump, NULL);
+        } else {
+            cbm_pipeline_test_after_classify(bi_lock_cache_dir, NULL);
+        }
+        bi_run_t r = bi_index(repo, -1);
+        cbm_pipeline_set_before_dump_hook_for_tests(NULL, NULL);
+        cbm_pipeline_test_after_classify(NULL, NULL);
+        struct stat st = {};
+        const bool locked = stat(cbm_resolve_cache_dir(), &st) == 0 && (st.st_mode & 0200) == 0;
+        (void)chmod(cbm_resolve_cache_dir(), 0755);
+        ASSERT_TRUE(locked); /* the run came to the point of the failure */
+        ASSERT_NEQ(r.rc, 0);
+        char adr[256];
+        ASSERT_EQ(bi_count("only_main"), main_nodes);
+        ASSERT_EQ(r.nodes, -1); /* nothing committed */
+        ASSERT_EQ(bi_count("edited_main"), 0);
+        ASSERT_STR_EQ(bi_adr(adr, sizeof(adr)), "## CONTEXT\nkept");
+        ASSERT_TRUE(bi_file_hash("src/a.py") == hash);
+        ASSERT_FALSE(bi_head_matches_index(repo)); /* still the old commit's graph */
+
+        r = bi_index(repo, -1);
+        ASSERT_EQ(r.rc, 0);
+        ASSERT_GT(r.nodes, 0);
+        ASSERT_EQ(bi_count("only_main"), 0);
+        ASSERT_GT(bi_count("edited_main"), 0);
+        ASSERT_STR_EQ(bi_adr(adr, sizeof(adr)), "## CONTEXT\nkept");
+        ASSERT_FALSE(bi_file_hash("src/a.py") == hash);
+        ASSERT_TRUE(bi_head_matches_index(repo));
+        bi_cleanup(repo);
+    }
+    PASS();
+#endif
+}
+
+static void bi_write_adr_before_dump(const cbm_gbuf_t * /*unused*/, void *rc) {
+    *(int *)rc = bi_adr_put("## CONTEXT\nnewer");
+}
+
+/* The old database stays in use during a full rebuild: an ADR written to it
+ * then is carried over too. */
+TEST(index_full_rebuild_keeps_adr_written_meanwhile) {
+    char *repo = bi_make_repo("cbm_bi_adrlate");
+    ASSERT_NOT_NULL(repo);
+    char saved[256];
+    snprintf(saved, sizeof(saved), "%s", repo);
+    repo = saved;
+    ASSERT_EQ(bi_index(repo, -1).rc, 0);
+    ASSERT_EQ(bi_adr_put("## CONTEXT\nolder"), CBM_STORE_OK);
+    char db[1024];
+    cbm_store_t *s = cbm_store_open_path(bi_db_path(db, sizeof(db)));
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(cbm_store_set_format_version(s, 0), CBM_STORE_OK);
+    cbm_store_close(s);
+    int put_rc = CBM_STORE_ERR;
+    cbm_pipeline_set_before_dump_hook_for_tests(bi_write_adr_before_dump, &put_rc);
+    bi_run_t r = bi_index(repo, -1);
+    cbm_pipeline_set_before_dump_hook_for_tests(NULL, NULL);
+    ASSERT_EQ(r.rc, 0);
+    ASSERT_EQ(put_rc, CBM_STORE_OK);
+    char adr[256];
+    ASSERT_STR_EQ(bi_adr(adr, sizeof(adr)), "## CONTEXT\nnewer");
+    bi_cleanup(repo);
+    PASS();
+}
+
 /* An artifact export the run was asked for fails the run, also when it is
  * the end-of-run export (a restore with nothing re-extracted); refreshing an
  * existing artifact nobody asked for stays best-effort. */
@@ -2767,7 +2903,7 @@ TEST(branch_legacy_slot_link_not_adopted) {
 
 /* Index repo in `mode` into the default cache database. */
 static bi_run_t bi_index_mode(const char *repo, cbm_index_mode_t mode) {
-    bi_run_t r = {CBM_NOT_FOUND, "", "", -1};
+    bi_run_t r = {CBM_NOT_FOUND, "", "", -1, -1};
     cbm_pipeline_t *p = cbm_pipeline_new(repo, NULL, mode);
     if (!p) {
         return r;
@@ -3250,7 +3386,7 @@ TEST(branch_session_start_notes_moved_checkout) {
 
 /* Index repo with explicit parking limits. */
 static bi_run_t bi_index_lim(const char *repo, int keep, int64_t budget) {
-    bi_run_t r = {CBM_NOT_FOUND, "", "", -1};
+    bi_run_t r = {CBM_NOT_FOUND, "", "", -1, -1};
     cbm_pipeline_t *p = cbm_pipeline_new(repo, NULL, CBM_MODE_FULL);
     if (!p) {
         return r;
@@ -4348,6 +4484,8 @@ SUITE(branch_index) {
     RUN_TEST(branch_slot_name_avoids_windows_devices);
     RUN_TEST(branch_long_names_park_and_restore);
 #ifndef _WIN32
+    RUN_TEST(index_failed_dump_keeps_old_database);
+    RUN_TEST(index_full_rebuild_keeps_adr_written_meanwhile);
     RUN_TEST(branch_requested_export_failure_fails_run);
 #endif
     RUN_TEST(branch_slots_reject_other_roots);

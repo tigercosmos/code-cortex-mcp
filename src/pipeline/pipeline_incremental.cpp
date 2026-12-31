@@ -14,7 +14,7 @@
  */
 #include "foundation/constants.h"
 
-enum { INCR_RING_BUF = 4, INCR_RING_MASK = 3, INCR_TS_BUF = 24, INCR_WAL_BUF = 1040 };
+enum { INCR_RING_BUF = 4, INCR_RING_MASK = 3, INCR_TS_BUF = 24 };
 #include "pipeline/pipeline.h"
 #include "pipeline/artifact.h"
 #include <stdio.h>
@@ -1937,13 +1937,15 @@ static void run_postpasses(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *chang
 /* Delete old DB and dump merged graph + hashes to disk.
  * Mode-skipped hash rows are preserved across the rebuild so subsequent
  * reindexes can correctly distinguish "never indexed" from "indexed but
- * not visited this pass". */
-static void dump_and_persist(cbm_pipeline_t *p, cbm_gbuf_t *gbuf, const char *db_path,
-                             const char *project, cbm_file_info_t *files, int file_count,
-                             const cbm_file_hash_t *mode_skipped, int mode_skipped_count,
-                             const char *repo_path, const cbm_coverage_row_t *cov, int cov_count,
-                             const classified_version *versions,
-                             const std::vector<cbm::FileDefs> &file_defs) {
+ * not visited this pass".
+ * Returns 0, or non-zero when the graph could not be written: the database is
+ * then the one of the last run, and nothing of this run is in it. */
+static int dump_and_persist(cbm_pipeline_t *p, cbm_gbuf_t *gbuf, const char *db_path,
+                            const char *project, cbm_file_info_t *files, int file_count,
+                            const cbm_file_hash_t *mode_skipped, int mode_skipped_count,
+                            const char *repo_path, const cbm_coverage_row_t *cov, int cov_count,
+                            const classified_version *versions,
+                            const std::vector<cbm::FileDefs> &file_defs) {
     struct timespec t;
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
 
@@ -1964,22 +1966,26 @@ static void dump_and_persist(cbm_pipeline_t *p, cbm_gbuf_t *gbuf, const char *db
     cbm_store_adr_free(&adr);
     cbm_store_close(adr_store);
 
-    cbm_unlink(db_path);
-    char wal[INCR_WAL_BUF];
-    char shm[INCR_WAL_BUF];
-    snprintf(wal, sizeof(wal), "%s-wal", db_path);
-    snprintf(shm, sizeof(shm), "%s-shm", db_path);
-    cbm_unlink(wal);
-    cbm_unlink(shm);
-
+    /* The writer renames a finished file over the old database and removes the
+     * old -wal and -shm then: until that, the old database stays whole. */
+    const int nodes = cbm_gbuf_node_count(gbuf); /* the dump frees the node index */
+    const int edges = cbm_gbuf_edge_count(gbuf);
     int dump_rc = cbm_gbuf_dump_to_sqlite(gbuf, db_path);
     cbm_log_info("incremental.dump", "rc", itoa_buf(dump_rc), "elapsed_ms",
                  itoa_buf((int)elapsed_ms(t)));
+    if (dump_rc != 0) {
+        /* This run's hashes in the old database would call it current. */
+        cbm_log_error("incremental.err", "msg", "dump_failed", "project", project);
+        free(saved_adr);
+        return dump_rc;
+    }
+    /* For the #334 plausibility gate, as on the full route. */
+    cbm_pipeline_set_committed_counts(p, nodes, edges);
 
     bool stamp_failed = false;
     cbm_store_t *hash_store = cbm_store_open_path(db_path);
     if (hash_store) {
-        /* #769: this path DELETES and re-dumps the DB, so the format stamp has
+        /* #769: this path REPLACES the DB, so the format stamp has
          * to be re-applied here as well as on the full-index dump. Without it
          * every run after an incremental reads user_version 0 and is forced
          * through a needless full rebuild. */
@@ -2017,13 +2023,18 @@ static void dump_and_persist(cbm_pipeline_t *p, cbm_gbuf_t *gbuf, const char *db
          * name this one before the artifact below copies the database. After
          * the FTS rebuild, so the stamp finds the Branch node's entry and
          * replaces it (cbm_store_set_branch). */
-        if (dump_rc == 0 && !atomic_load(cbm_pipeline_cancelled_ptr(p))) {
+        if (!atomic_load(cbm_pipeline_cancelled_ptr(p))) {
             stamp_failed = cbm_pipeline_stamp_branch_store(p, hash_store) < 0;
         }
 
         cbm_store_close(hash_store);
     }
     free(saved_adr);
+    if (!hash_store) {
+        /* No format version either: the next run rebuilds. */
+        cbm_log_error("incremental.err", "msg", "reopen_failed", "project", project);
+        return CBM_STORE_ERR;
+    }
 
     /* Auto-update artifact if one already exists (persistence was enabled
      * previously). Not after a failed stamp: the copy would carry the new
@@ -2034,6 +2045,7 @@ static void dump_and_persist(cbm_pipeline_t *p, cbm_gbuf_t *gbuf, const char *db
         cbm_artifact_export(db_path, repo_path, project, CBM_ARTIFACT_FAST) == 0) {
         cbm_pipeline_set_artifact_stale(p, false);
     }
+    return 0;
 }
 
 /* Whether a full index costs less than an update that reads `total` files. An
@@ -2057,7 +2069,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     cbm_store_t *store = cbm_store_open_path(db_path);
     if (!store) {
         cbm_log_error("incremental.err", "msg", "open_db_failed", "path", db_path);
-        return CBM_NOT_FOUND;
+        return CBM_INCREMENTAL_NEEDS_FULL;
     }
 
     /* Load stored file hashes */
@@ -2156,7 +2168,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     cbm_store_close(store);
     if (load_rc != 0) {
         cbm_log_error("incremental.err", "msg", "load_db_failed");
-        return give_up(CBM_NOT_FOUND);
+        return give_up(CBM_INCREMENTAL_NEEDS_FULL);
     }
     if (!records_ok) {
         return give_up(CBM_INCREMENTAL_NEEDS_FULL);
@@ -2419,25 +2431,27 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
         }
     }
 
+    const bool cancelled = cbm_pipeline_check_cancel(&ctx) != 0;
     release_ctx();
 
     /* Step 7: Dump to disk (preserves mode-skipped hash rows so the next
      * reindex can correctly classify those files instead of seeing them
      * as never-existed; also exports a fast-mode artifact when one is
      * already present alongside the repo). */
-    /* Record committed counts before dump_and_persist (whose dump frees the
-     * gbuf node index, zeroing the count) so the #334 plausibility gate also
-     * covers incremental reindexes, not just full ones. */
-    cbm_pipeline_set_committed_counts(p, cbm_gbuf_node_count(existing),
-                                      cbm_gbuf_edge_count(existing));
-    dump_and_persist(p, existing, db_path, project, files, file_count, mode_skipped,
-                     mode_skipped_count, cbm_pipeline_repo_path(p), cov, cov_n, versions.data(),
-                     context.records);
+    /* A cancelled run has not resolved every file: not written either. */
+    int rc = cancelled
+                 ? CBM_NOT_FOUND
+                 : dump_and_persist(p, existing, db_path, project, files, file_count, mode_skipped,
+                                    mode_skipped_count, cbm_pipeline_repo_path(p), cov, cov_n,
+                                    versions.data(), context.records);
     free(cov);
     cbm_store_free_coverage(old_cov, old_cov_count);
     free_mode_skipped(mode_skipped, mode_skipped_count);
     cbm_gbuf_free(existing);
 
+    if (rc != 0) {
+        return CBM_NOT_FOUND; /* never CBM_INCREMENTAL_NEEDS_FULL */
+    }
     cbm_log_info("incremental.done", "elapsed_ms", itoa_buf((int)elapsed_ms(t0)));
     return 0;
 }

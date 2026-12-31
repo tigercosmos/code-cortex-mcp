@@ -17,7 +17,7 @@
  */
 #include "foundation/constants.h"
 
-enum { CBM_DIR_PERMS = 0755, PL_RING = 4, PL_RING_MASK = 3, PL_SEQ_PASSES = 6, PL_WAL_BUF = 1040 };
+enum { CBM_DIR_PERMS = 0755, PL_RING = 4, PL_RING_MASK = 3, PL_SEQ_PASSES = 6 };
 #define PL_NSEC_PER_SEC 1000000000LL
 #include "pipeline/pipeline.h"
 #include "pipeline/artifact.h"
@@ -1804,17 +1804,18 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
     return check_cancel(p) ? CBM_NOT_FOUND : 0;
 }
 
-/* Try incremental pipeline or delete old DB for reindex.
- * Returns >= 0 if incremental was used (the return code), or -1 to proceed with full. */
-static int try_incremental_or_delete_db(cbm_pipeline_t *p, cbm_file_info_t *files, int file_count) {
+/* Try the incremental route. True when it ran, with its result in *out_rc;
+ * false to proceed with the full one, which replaces the database. */
+static bool try_incremental(cbm_pipeline_t *p, cbm_file_info_t *files, int file_count,
+                            int *out_rc) {
     char *db_path = resolve_db_path(p);
     if (!db_path) {
-        return CBM_NOT_FOUND;
+        return false;
     }
     struct stat db_st;
     if (stat(db_path, &db_st) != 0) {
         free(db_path);
-        return CBM_NOT_FOUND;
+        return false;
     }
     /* Another directory's database (pipeline_check_foreign_db): nothing in
      * it is this checkout's -- not its file hashes, not its ADR. */
@@ -1863,7 +1864,8 @@ static int try_incremental_or_delete_db(cbm_pipeline_t *p, cbm_file_info_t *file
             int rc = cbm_pipeline_run_incremental(p, db_path, files, file_count);
             if (rc != CBM_INCREMENTAL_NEEDS_FULL) {
                 free(db_path);
-                return rc;
+                *out_rc = rc;
+                return true;
             }
             cbm_log_info("pipeline.route", "path", "file_defs_reindex");
         } else if (hash_count > 0) {
@@ -1873,32 +1875,27 @@ static int try_incremental_or_delete_db(cbm_pipeline_t *p, cbm_file_info_t *file
     } else if (check_store) {
         cbm_store_close(check_store);
     }
-    cbm_log_info("pipeline.route", "path", "reindex", "action", "deleting old db");
-    /* Capture any ADR before deleting the DB so the full-reindex rebuild can
-     * restore it (project_summaries is otherwise lost). Issue #516. */
-    if (!p->foreign_db || p->foreign_same_repo) {
-        cbm_store_t *adr_store = cbm_store_open_path(db_path);
-        if (adr_store) {
-            cbm_adr_t existing;
-            if (cbm_store_adr_get(adr_store, p->project_name, &existing) == CBM_STORE_OK) {
-                if (existing.content) {
-                    free(p->saved_adr);
-                    p->saved_adr = strdup(existing.content);
-                }
-                cbm_store_adr_free(&existing);
-            }
-            cbm_store_close(adr_store);
-        }
-    }
-    cbm_unlink(db_path);
-    char wal[PL_WAL_BUF];
-    char shm[PL_WAL_BUF];
-    snprintf(wal, sizeof(wal), "%s-wal", db_path);
-    snprintf(shm, sizeof(shm), "%s-shm", db_path);
-    cbm_unlink(wal);
-    cbm_unlink(shm);
+    cbm_log_info("pipeline.route", "path", "reindex", "action", "replacing old db");
     free(db_path);
-    return CBM_NOT_FOUND;
+    return false;
+}
+
+/* Take the ADR out of the database the dump is about to replace
+ * (project_summaries is otherwise lost, #516). Right before the dump: that
+ * database stays in use while the full route runs, and an ADR can be written
+ * to it. */
+static void pipeline_capture_adr(cbm_pipeline_t *p, const char *db_path) {
+    if ((p->foreign_db && !p->foreign_same_repo) || !cbm_file_exists(db_path)) {
+        return;
+    }
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    cbm_adr_t existing = {0};
+    if (store && cbm_store_adr_get(store, p->project_name, &existing) == CBM_STORE_OK) {
+        free(p->saved_adr);
+        p->saved_adr = existing.content ? strdup(existing.content) : NULL;
+        cbm_store_adr_free(&existing);
+    }
+    cbm_store_close(store);
 }
 
 /* Get platform-specific mtime in nanoseconds. */
@@ -1947,14 +1944,20 @@ static int dump_and_persist_hashes(cbm_pipeline_t *p, const cbm_file_info_t *fil
     if (g_before_dump_hook) {
         g_before_dump_hook(p->gbuf, g_before_dump_hook_ctx);
     }
-    p->committed_nodes = cbm_gbuf_node_count(p->gbuf);
-    p->committed_edges = cbm_gbuf_edge_count(p->gbuf);
+    const int nodes = cbm_gbuf_node_count(p->gbuf);
+    const int edges = cbm_gbuf_edge_count(p->gbuf);
+    pipeline_capture_adr(p, db_path);
     cbm_pipeline_mem_profile("pre_dump", p->gbuf, NULL, 0);
     int rc = cbm_gbuf_dump_to_sqlite(p->gbuf, db_path);
     if (rc != 0) {
+        /* The database of the last run, if any, is still in place. */
         cbm_log_error("pipeline.err", "phase", "dump");
+        free(p->saved_adr);
+        p->saved_adr = NULL;
         return rc;
     }
+    p->committed_nodes = nodes;
+    p->committed_edges = edges;
     p->db_committed = true;
     cbm_log_info("pass.timing", "pass", "dump", "elapsed_ms", itoa_buf((int)elapsed_ms(*t)));
     /* Persist-tail spans (phase "persist"): attribute the ~60s that lands here
@@ -2066,6 +2069,11 @@ static int dump_and_persist_hashes(cbm_pipeline_t *p, const cbm_file_info_t *fil
     }
     free(p->saved_adr);
     p->saved_adr = NULL;
+    if (!hash_store) {
+        /* No format version either: the next run rebuilds. */
+        cbm_log_error("pipeline.err", "phase", "reopen", "project", p->project_name);
+        return CBM_STORE_ERR;
+    }
 
     /* Export persistent artifact if enabled */
     cbm_pipeline_set_artifact_stale(p, true);
@@ -2519,6 +2527,9 @@ int cbm_pipeline_run(cbm_pipeline_t *p) {
     }
     p->export_error[0] = '\0';
     p->stamp_failed = false;
+    p->db_committed = false;
+    p->committed_nodes = -1;
+    p->committed_edges = -1;
     int claim_rc = cbm_pipeline_claim_index(p);
     if (claim_rc != 0) {
         return claim_rc;
@@ -2705,9 +2716,8 @@ static int pipeline_run_claimed(cbm_pipeline_t *p) {
         goto cleanup;
     }
 
-    /* Check for existing DB → try incremental or delete for reindex */
-    rc = try_incremental_or_delete_db(p, files, file_count);
-    if (rc >= 0) {
+    /* Check for existing DB → try incremental */
+    if (try_incremental(p, files, file_count, &rc)) {
         cbm_discover_free(files, file_count);
         if (rc == 0 && !check_cancel(p)) {
             pipeline_refresh_session_brief(p, false);
