@@ -13647,14 +13647,12 @@ TEST(extract_cpp_enum_scoping_c1) {
     static const struct {
         const char *qn_tail;
         const char *parent_tail;
-    } want[] = {/* FORK: a C++ namespace is no QN segment in this fork's
-                 * extractor (pre-existing divergence), so `gfx.` is absent. */
-                {"RED", "Color"},
+    } want[] = {{"RED", "Color"},
                 {"GREEN", "Color"},
-                {"ADD", "Blend"},
-                {"MULTIPLY", "Blend"},
-                {"Brush.ROUND", "Brush.Shape"},
-                {"Brush.SQUARE", "Brush.Shape"},
+                {"gfx.ADD", "gfx.Blend"},
+                {"gfx.MULTIPLY", "gfx.Blend"},
+                {"gfx.Brush.ROUND", "gfx.Brush.Shape"},
+                {"gfx.Brush.SQUARE", "gfx.Brush.Shape"},
                 {"Mode.FAST", "Mode"},
                 {"Mode.SLOW", "Mode"},
                 {"Level.LOW", "Level"},
@@ -13940,8 +13938,7 @@ TEST(extract_cpp_template_specialization_preprocessed_qn_single_spelling) {
     ASSERT_EQ(first_count, 1);
     ASSERT_EQ(second_count, 1);
     ASSERT_NOT_NULL(first_qn);
-    /* FORK: no C++ namespace segment in QNs here (pre-existing). */
-    ASSERT_NOT_NULL(strstr(first_qn, "box<int, 2>.first"));
+    ASSERT_STR_EQ(first_qn, "t.box.ns.box<int, 2>.first");
     /* Call scopes and LSP-resolved endpoints name the same single spelling, so
      * no CALLS edge lands on (or starts from) a phantom second node. */
     for (int i = 0; i < r->calls.count; i++) {
@@ -14758,10 +14755,10 @@ TEST(cpp_namespace_opened_after_many_sibling_blocks_stays_a_function) {
     PASS();
 }
 
-/* FORK: definition QNs carry no C++ namespace, so the namespaces of a qualifier
- * are dropped from the parent; a class that shares its namespace's name, or
- * that is written inside that namespace, keeps its own. */
-TEST(cpp_out_of_line_parent_drops_file_namespaces) {
+/* An out-of-line definition gets the QN it would have inside its namespace: the
+ * namespaces of the qualifier are namespaces there too, an alias stands for its
+ * target, and a class that shares its namespace's name keeps its own segment. */
+TEST(cpp_out_of_line_parent_keeps_file_namespaces) {
     CBMFileResult *r = extract("namespace util { struct K { void m(); }; void g(); }\n"
                                "namespace fs = util;\n"
                                "namespace foo { struct foo { void c(); }; }\n"
@@ -14770,11 +14767,127 @@ TEST(cpp_out_of_line_parent_drops_file_namespaces) {
                                "void late::L::n() {}\nvoid ::util::K::m2() {}\n",
                                CBM_LANG_CPP, "t", "m.cpp");
     ASSERT_NOT_NULL(r);
-    ASSERT_NOT_NULL(def_at_qn(r, "Method", "t.m.K.m"));
-    ASSERT_NOT_NULL(def_at_qn(r, "Method", "t.m.K.m2"));
-    ASSERT_NOT_NULL(def_at_qn(r, "Method", "t.m.foo.c"));
-    ASSERT_NOT_NULL(def_at_qn(r, "Method", "t.m.L.n"));
+    ASSERT_NOT_NULL(def_at_qn(r, "Method", "t.m.util.K.m"));
+    ASSERT_NOT_NULL(def_at_qn(r, "Method", "t.m.util.K.m2"));
+    ASSERT_NOT_NULL(def_at_qn(r, "Method", "t.m.foo.foo.c"));
+    ASSERT_NOT_NULL(def_at_qn(r, "Method", "t.m.late.L.n"));
+    ASSERT_NOT_NULL(def_at_qn(r, "Function", "t.m.util.g"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Every call of `r` starts from a definition the file has. */
+static bool calls_start_from_defs(CBMFileResult *r) {
+    for (int i = 0; i < r->calls.count; i++) {
+        const char *owner = r->calls.items[i].enclosing_func_qn;
+        bool found = false;
+        for (int d = 0; d < r->defs.count && !found; d++) {
+            found = owner && strcmp(r->defs.items[d].qualified_name, owner) == 0;
+        }
+        if (!found) {
+            fprintf(stderr, "  no definition %s\n", owner ? owner : "(null)");
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Two classes of one name in one file are two definitions (upstream e1bf7cc68). */
+TEST(cpp_qualified_names_include_the_namespace) {
+    CBMFileResult *r =
+        extract("namespace a { class X { public: void f() { go(); } }; void g() { go(); } }\n"
+                "namespace b { class X { public: void f() { go(); } }; enum E { ONE }; }\n"
+                "namespace a::c { struct X { void f() { go(); } }; }\n"
+                "namespace a { namespace c { void again() { go(); } } struct Y { void f(); }; }\n"
+                "namespace a { void Y::f() { go(); } }\n"
+                "void a::c::out() { go(); }\n"
+                "void plain() { go(); }\n",
+                CBM_LANG_CPP, "t", "m.cpp");
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(def_at_qn(r, "Class", "t.m.a.X"));
+    ASSERT_NOT_NULL(def_at_qn(r, "Class", "t.m.b.X"));
+    ASSERT_NOT_NULL(def_at_qn(r, "Method", "t.m.a.X.f"));
+    ASSERT_NOT_NULL(def_at_qn(r, "Method", "t.m.b.X.f"));
+    ASSERT_NOT_NULL(def_at_qn(r, "Method", "t.m.a.c.X.f"));
+    ASSERT_NOT_NULL(def_at_qn(r, "Method", "t.m.a.Y.f"));
+    ASSERT_NOT_NULL(def_at_qn(r, "Function", "t.m.a.g"));
+    ASSERT_NOT_NULL(def_at_qn(r, "Function", "t.m.a.c.again"));
+    ASSERT_NOT_NULL(def_at_qn(r, "Function", "t.m.a.c.out"));
+    ASSERT_NOT_NULL(def_at_qn(r, "Function", "t.m.plain"));
+    ASSERT_EQ(r->calls.count, 8);
+    ASSERT(calls_start_from_defs(r));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* An inline or unnamed namespace, a linkage block, and one that C cannot see
+ * around shared declarations add no segment. */
+TEST(cpp_namespaces_that_add_no_segment) {
+    CBMFileResult *r = extract("namespace a { inline namespace v1 { void f() { go(); } } }\n"
+                               "namespace a { namespace { void hidden() { go(); } } }\n"
+                               "namespace a::inline v2 { void g() { go(); } }\n"
+                               "extern \"C\" { void c_api() { go(); } }\n"
+                               "LIB_BEGIN_NAMESPACE\nvoid lib() { go(); }\nLIB_END_NAMESPACE\n",
+                               CBM_LANG_CPP, "t", "m.cpp");
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(def_at_qn(r, "Function", "t.m.a.f"));
+    ASSERT_NOT_NULL(def_at_qn(r, "Function", "t.m.a.hidden"));
+    ASSERT_NOT_NULL(def_at_qn(r, "Function", "t.m.a.g"));
+    ASSERT_NOT_NULL(def_at_qn(r, "Function", "t.m.c_api"));
+    ASSERT_NOT_NULL(def_at_qn(r, "Function", "t.m.lib"));
+    ASSERT(calls_start_from_defs(r));
+    cbm_free_result(r);
+
+    r = extract("#ifdef __cplusplus\nnamespace shared {\n#endif\n"
+                "static inline int both(void) { return go(); }\n"
+                "#ifdef __cplusplus\n}\nnamespace only { inline int cpp() { return go(); } }\n"
+                "#endif\nstatic inline int after(void) { return go(); }\n",
+                CBM_LANG_CPP, "t", "m.h");
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(def_at_qn(r, "Function", "t.m.both"));
+    ASSERT_NOT_NULL(def_at_qn(r, "Function", "t.m.only.cpp"));
+    ASSERT_NOT_NULL(def_at_qn(r, "Function", "t.m.after"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The word in a comment, a literal or a using-directive opens nothing, and a
+ * brace in one closes nothing. */
+TEST(cpp_namespace_is_read_from_code_only) {
+    CBMFileResult *r = extract("// namespace no1 {\n/* namespace no2 { */\n"
+                               "namespace a {\n"
+                               "const char *s = \"} namespace no3 {\";\n"
+                               "const char *t = R\"x(} \" namespace no4 { )x\";\n"
+                               "char c = '}'; int n = 1'000;\n"
+                               "using namespace std;\n"
+                               "#define OPEN namespace no5 {\n"
+                               "void f() { go(); }\n"
+                               "}\nvoid g() { go(); }\n",
+                               CBM_LANG_CPP, "t", "m.cpp");
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(def_at_qn(r, "Function", "t.m.a.f"));
     ASSERT_NOT_NULL(def_at_qn(r, "Function", "t.m.g"));
+    ASSERT(calls_start_from_defs(r));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A definition written through an alias, or naming an inline namespace, joins
+ * the declaration's name, and its calls start there. */
+TEST(cpp_out_of_line_name_resolves_alias_and_inline_namespace) {
+    CBMFileResult *r = extract("namespace a { namespace b { struct K { void m(); }; void g(); }\n"
+                               "inline namespace v1 { struct L { void n(); }; void h(); } }\n"
+                               "namespace ab = a::b;\n"
+                               "void ab::K::m() { go(); }\nvoid ab::g() { go(); }\n"
+                               "void a::v1::L::n() { go(); }\nvoid a::v1::h() { go(); }\n",
+                               CBM_LANG_CPP, "t", "m.cpp");
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(def_at_qn(r, "Method", "t.m.a.b.K.m"));
+    ASSERT_NOT_NULL(def_at_qn(r, "Function", "t.m.a.b.g"));
+    ASSERT_NOT_NULL(def_at_qn(r, "Method", "t.m.a.L.n"));
+    ASSERT_NOT_NULL(def_at_qn(r, "Function", "t.m.a.h"));
+    ASSERT_EQ(r->calls.count, 4);
+    ASSERT(calls_start_from_defs(r));
     cbm_free_result(r);
     PASS();
 }
@@ -15243,21 +15356,21 @@ TEST(cpp_class_left_open_by_conditional_initializer_ends_at_its_brace) {
         "\n"
         "}  // namespace leveldb\n";
     static const want_def_t want[] = {
-        {"Method", "Acquire", 18, "t.m.Limiter.Acquire"},
-        {"Method", "Release", 19, "t.m.Limiter.Release"},
-        {"Field", "max_acquires_", 23, "t.m.Limiter.max_acquires_"},
-        {"Field", "allowed_", 26, "t.m.Limiter.allowed_"},
-        {"Class", "File0", 29, "t.m.File0"},
-        {"Method", "~File0", 32, "t.m.File0.~File0"},
-        {"Method", "Read", 33, "t.m.File0.Read"},
-        {"Function", "LockOrUnlock", 50, "t.m.LockOrUnlock"},
-        {"Class", "PosixEnv", 52, "t.m.PosixEnv"},
-        {"Method", "~PosixEnv", 55, "t.m.PosixEnv.~PosixEnv"},
-        {"Function", "MaxMmaps", 62, "t.m.MaxMmaps"},
-        {"Method", "PosixEnv", 66, "t.m.PosixEnv.PosixEnv"},
-        {"Method", "Schedule", 68, "t.m.PosixEnv.Schedule"},
-        {"Method", "SetLimit", 75, "t.m.Helper.SetLimit"},
-        {"Method", "Default", 77, "t.m.Env.Default"},
+        {"Method", "Acquire", 18, "t.m.leveldb.Limiter.Acquire"},
+        {"Method", "Release", 19, "t.m.leveldb.Limiter.Release"},
+        {"Field", "max_acquires_", 23, "t.m.leveldb.Limiter.max_acquires_"},
+        {"Field", "allowed_", 26, "t.m.leveldb.Limiter.allowed_"},
+        {"Class", "File0", 29, "t.m.leveldb.File0"},
+        {"Method", "~File0", 32, "t.m.leveldb.File0.~File0"},
+        {"Method", "Read", 33, "t.m.leveldb.File0.Read"},
+        {"Function", "LockOrUnlock", 50, "t.m.leveldb.LockOrUnlock"},
+        {"Class", "PosixEnv", 52, "t.m.leveldb.PosixEnv"},
+        {"Method", "~PosixEnv", 55, "t.m.leveldb.PosixEnv.~PosixEnv"},
+        {"Function", "MaxMmaps", 62, "t.m.leveldb.MaxMmaps"},
+        {"Method", "PosixEnv", 66, "t.m.leveldb.PosixEnv.PosixEnv"},
+        {"Method", "Schedule", 68, "t.m.leveldb.PosixEnv.Schedule"},
+        {"Method", "SetLimit", 75, "t.m.leveldb.Helper.SetLimit"},
+        {"Method", "Default", 77, "t.m.leveldb.Env.Default"},
     };
     CBMFileResult *r = extract(src, CBM_LANG_CPP, "t", "m.cpp");
     ASSERT_NOT_NULL(r);
@@ -15285,11 +15398,11 @@ TEST(cpp_class_left_open_by_conditional_initializer_ends_at_its_brace) {
         ASSERT_FALSE(c->start_line > (int)class_end &&
                      strstr(c->enclosing_func_qn, "Limiter.") != NULL);
         if (strcmp(c->callee_name, "control") == 0) {
-            ASSERT_STR_EQ(c->enclosing_func_qn, "t.m.LockOrUnlock");
+            ASSERT_STR_EQ(c->enclosing_func_qn, "t.m.leveldb.LockOrUnlock");
             scoped++;
         }
         if (strcmp(c->callee_name, "mmap_limiter_.Acquire") == 0) {
-            ASSERT_STR_EQ(c->enclosing_func_qn, "t.m.PosixEnv.Schedule");
+            ASSERT_STR_EQ(c->enclosing_func_qn, "t.m.leveldb.PosixEnv.Schedule");
             scoped++;
         }
         ASSERT_STR_NEQ(c->callee_name, "Schedule"); /* the head is no call */
@@ -15421,9 +15534,9 @@ TEST(cpp_rescued_export_class_keeps_declared_members) {
                                "}\n",
                                CBM_LANG_CPP, "t", "it.h");
     ASSERT_NOT_NULL(r);
-    ASSERT_NOT_NULL(def_at_qn(r, "Class", "t.it.Iterator"));
-    ASSERT_NOT_NULL(def_at_qn(r, "Method", "t.it.Iterator.size"));
-    ASSERT_NOT_NULL(def_at_qn(r, "Field", "t.it.Iterator.size_"));
+    ASSERT_NOT_NULL(def_at_qn(r, "Class", "t.it.l.Iterator"));
+    ASSERT_NOT_NULL(def_at_qn(r, "Method", "t.it.l.Iterator.size"));
+    ASSERT_NOT_NULL(def_at_qn(r, "Field", "t.it.l.Iterator.size_"));
     for (const char *name : {"Valid", "Next"}) {
         int declared = 0;
         for (int i = 0; i < r->defs.count; i++) {
@@ -16042,7 +16155,11 @@ SUITE(extraction) {
     RUN_TEST(cpp_namespace_qualified_definition_stays_a_function);
     RUN_TEST(cpp_nested_and_namespaced_out_of_line_methods_belong_to_their_class);
     RUN_TEST(cpp_namespace_opened_after_many_sibling_blocks_stays_a_function);
-    RUN_TEST(cpp_out_of_line_parent_drops_file_namespaces);
+    RUN_TEST(cpp_out_of_line_parent_keeps_file_namespaces);
+    RUN_TEST(cpp_qualified_names_include_the_namespace);
+    RUN_TEST(cpp_namespaces_that_add_no_segment);
+    RUN_TEST(cpp_namespace_is_read_from_code_only);
+    RUN_TEST(cpp_out_of_line_name_resolves_alias_and_inline_namespace);
     RUN_TEST(cpp_macro_before_a_scoped_return_type_keeps_the_definition);
     RUN_TEST(cpp_class_rescued_with_standalone_macro_in_if_issue3498);
     RUN_TEST(cpp_class_rescued_with_comment_in_multiline_macro_call_issue3498);

@@ -351,11 +351,28 @@ static void build_def_props(char *buf, size_t bufsize, const CBMDefinition *def)
     }
 }
 
+/* `qn` is `base` with whole segments inserted at one place. */
+static bool qn_adds_segments(const char *qn, const char *base) {
+    size_t qn_len = strlen(qn);
+    size_t base_len = strlen(base);
+    if (qn_len <= base_len) {
+        return false;
+    }
+    size_t head = 0; /* the common segments, with the '.' behind them */
+    for (size_t i = 0; i < base_len && qn[i] == base[i]; i++) {
+        if (base[i] == '.') {
+            head = i + 1;
+        }
+    }
+    size_t tail = base_len - head;
+    return head > 0 && qn[qn_len - tail - 1] == '.' && strcmp(qn + qn_len - tail, base + head) == 0;
+}
+
 /* See pipeline_internal.h. By-name fallback for out-of-line / cross-file method
  * parents (Go methods, C++ .h/.cpp split) whose rel_path-derived parent QN does
  * not match a node. Links only on a unique type-like match. */
 const cbm_gbuf_node_t *cbm_pipeline_resolve_method_parent(const cbm_gbuf_t *gb,
-                                                          const char *parent_qn) {
+                                                          const char *parent_qn, CBMLanguage lang) {
     if (!parent_qn || !parent_qn[0]) {
         return nullptr;
     }
@@ -369,8 +386,11 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_method_parent(const cbm_gbuf_t *gb,
     if (cbm_gbuf_find_by_name(gb, short_name, &cand, &ncand) != 0) {
         return nullptr;
     }
+    const bool cpp = lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA;
     const cbm_gbuf_node_t *match = nullptr;
     int matches = 0;
+    const cbm_gbuf_node_t *widened = nullptr;
+    int widened_matches = 0;
     for (int k = 0; k < ncand; k++) {
         const char *lbl = cand[k]->label;
         if (lbl && (strcmp(lbl, "Class") == 0 || strcmp(lbl, "Struct") == 0 ||
@@ -379,7 +399,14 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_method_parent(const cbm_gbuf_t *gb,
                     strcmp(lbl, "Protocol") == 0 || strcmp(lbl, "Type") == 0)) {
             match = cand[k];
             matches++;
+            if (cpp && qn_adds_segments(cand[k]->qualified_name, parent_qn)) {
+                widened = cand[k];
+                widened_matches++;
+            }
         }
+    }
+    if (widened_matches == 1) {
+        return widened;
     }
     return matches == 1 ? match : nullptr;
 }
@@ -492,13 +519,14 @@ static void pd_add_file_doc(const cbm_gbuf_node_t *file_node, const char *doc) {
 /* DEFINES_METHOD from a method's type. The parent is looked up by QN (with the
  * fork's suffix fallback), so the parent's node must already exist. Twin:
  * pass_parallel.cpp register_and_link_def. */
-static void link_def_parent(cbm_pipeline_ctx_t *ctx, const CBMDefinition *def, int64_t node_id) {
+static void link_def_parent(cbm_pipeline_ctx_t *ctx, const CBMDefinition *def, CBMLanguage lang,
+                            int64_t node_id) {
     if (node_id <= 0 || !def->parent_class || !def->label || strcmp(def->label, "Method") != 0) {
         return;
     }
     const cbm_gbuf_node_t *parent = cbm_gbuf_find_by_qn(ctx->gbuf, def->parent_class);
     if (!parent) {
-        parent = cbm_pipeline_resolve_method_parent(ctx->gbuf, def->parent_class);
+        parent = cbm_pipeline_resolve_method_parent(ctx->gbuf, def->parent_class, lang);
     }
     if (parent) {
         cbm_gbuf_insert_edge(ctx->gbuf, parent->id, node_id, "DEFINES_METHOD", "{}");
@@ -580,7 +608,7 @@ static void process_def(cbm_pipeline_ctx_t *ctx, const CBMDefinition *def, const
     }
     free(file_qn);
     if (link_parent) {
-        link_def_parent(ctx, def, node_id);
+        link_def_parent(ctx, def, lang, node_id);
     }
 }
 
@@ -591,8 +619,8 @@ static void process_def(cbm_pipeline_ctx_t *ctx, const CBMDefinition *def, const
  * it while files were still being registered found no parent, so the
  * sequential pipeline lost the edge -- and the IMPLEMENTS / OVERRIDE edges
  * derived from it -- that the parallel registry build keeps. */
-static void link_cached_def_parents(cbm_pipeline_ctx_t *ctx, CBMFileResult *const *cache,
-                                    int file_count) {
+static void link_cached_def_parents(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
+                                    CBMFileResult *const *cache, int file_count) {
     for (int i = 0; i < file_count; i++) {
         if (cbm_pipeline_check_cancel(ctx)) {
             return;
@@ -609,7 +637,7 @@ static void link_cached_def_parents(cbm_pipeline_ctx_t *ctx, CBMFileResult *cons
             }
             const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(ctx->gbuf, def->qualified_name);
             if (node) {
-                link_def_parent(ctx, def, node->id);
+                link_def_parent(ctx, def, files[i].language, node->id);
             }
         }
     }
@@ -959,7 +987,7 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
     /* Every file's nodes exist now: link methods to their types (without the
      * cache each file linked its own above). */
     if (local_cache) {
-        link_cached_def_parents(ctx, local_cache, file_count);
+        link_cached_def_parents(ctx, files, local_cache, file_count);
     }
 
     if (local_cache) {

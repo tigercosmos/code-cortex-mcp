@@ -81,6 +81,8 @@ typedef struct {
     /* The preprocessed per-file run only: the raw view's GoogleTest spans and
      * the line map (cbm_test_span_owner_qn). Borrowed; NULL otherwise. */
     const CBMTestSpanMap *pp_test_spans;
+    // The file's namespaces, its raw text's (cbm_cpp_namespace_at). NULL in C.
+    const CBMNamespaceMap *cpp_namespaces;
     // C member access `a.b` / `a->b`: one row per (caller, owner field), the
     // callee_qn naming the Field `b` of the type of `a`. Kept apart from
     // resolved_calls so no call join ever sees them. NULL = do not emit.

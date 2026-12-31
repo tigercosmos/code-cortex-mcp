@@ -1045,6 +1045,12 @@ static bool csharp_is_extension_member(const CBMExtractCtx *ctx, TSNode node) {
            cbm_csharp_is_extension_block(owner, class_node, ctx->source);
 }
 
+// The class around `node`, else its C++ namespace: the scope the def walk names
+// a function or class in.
+static const char *outer_scope_qn(CBMExtractCtx *ctx, TSNode node, const WalkState *state) {
+    return state->enclosing_class_qn ? state->enclosing_class_qn : cbm_cpp_namespace_qn(ctx, node);
+}
+
 // Compute function QN for scope tracking (mirrors cbm_enclosing_func_qn logic).
 static const char *compute_func_qn(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                                    WalkState *state) {
@@ -1188,8 +1194,8 @@ static const char *compute_func_qn(CBMExtractCtx *ctx, TSNode node, const CBMLan
         strcmp(ts_node_type(node), "function_definition") == 0 &&
         cbm_c_misread_qualified_head(node, &qualifier, &name_node) && !ts_node_is_null(name_node)) {
         return cbm_arena_sprintf(ctx->arena, "%s.%s",
-                                 cbm_fqn_compute(ctx->arena, ctx->project, ctx->rel_path,
-                                                 cbm_node_text(ctx->arena, qualifier, ctx->source)),
+                                 cbm_scoped_fqn(ctx, outer_scope_qn(ctx, node, state),
+                                                cbm_node_text(ctx->arena, qualifier, ctx->source)),
                                  cbm_node_text(ctx->arena, name_node, ctx->source));
     }
     if (ts_node_is_null(name_node)) {
@@ -1213,16 +1219,16 @@ static const char *compute_func_qn(CBMExtractCtx *ctx, TSNode node, const CBMLan
     /* C++/CUDA out-of-line method `void Foo::bar() {...}`: the def extractor
      * records this as Method "proj.file.Foo.bar". The call-scope QN must match
      * (be class-qualified) so an in-body call sources to the method, not a bare
-     * "proj.file.bar" that no node carries (#554/#621). The out-of-line def is at
-     * file scope, so enclosing_class_qn is NULL — derive the class from the
-     * qualified declarator instead. */
+     * "proj.file.bar" that no node carries (#554/#621). The out-of-line def is
+     * at namespace scope, so the class comes from the qualified declarator. */
     if ((ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA) &&
         strcmp(ts_node_type(node), "function_definition") == 0) {
-        char *scope_name = cbm_cpp_out_of_line_parent_class(ctx, node);
-        if (scope_name && scope_name[0]) {
-            const char *class_qn =
-                cbm_fqn_compute(ctx->arena, ctx->project, ctx->rel_path, scope_name);
-            return cbm_arena_sprintf(ctx->arena, "%s.%s", class_qn, name);
+        bool names_class = false;
+        const char *scope_name = cbm_cpp_out_of_line_scope(ctx, node, &names_class);
+        if (scope_name) {
+            return cbm_arena_sprintf(
+                ctx->arena, "%s.%s",
+                cbm_scoped_fqn(ctx, outer_scope_qn(ctx, node, state), scope_name), name);
         }
     }
 
@@ -1272,8 +1278,8 @@ static const char *compute_func_qn(CBMExtractCtx *ctx, TSNode node, const CBMLan
         }
     }
 
-    const char *outer_qn =
-        ctx->language == CBM_LANG_PYTHON ? py_nearest_scope_qn(state) : state->enclosing_class_qn;
+    const char *outer_qn = ctx->language == CBM_LANG_PYTHON ? py_nearest_scope_qn(state)
+                                                            : outer_scope_qn(ctx, node, state);
     if (outer_qn) {
         return cbm_arena_sprintf(ctx->arena, "%s.%s", outer_qn, qn_name);
     }
@@ -1345,7 +1351,7 @@ static const char *compute_class_qn(CBMExtractCtx *ctx, TSNode node, const WalkS
     const char *outer_qn = NULL;
     if (state) {
         outer_qn = ctx->language == CBM_LANG_PYTHON ? py_nearest_scope_qn(state)
-                                                    : state->enclosing_class_qn;
+                                                    : outer_scope_qn(ctx, node, state);
     }
     if (outer_qn) {
         return cbm_arena_sprintf(ctx->arena, "%s.%s", outer_qn, name);

@@ -529,11 +529,12 @@ void cbm_registry_import_map_cache_end(void) {
  * are set together with NAME_RULE_PY_BARE (resolve_python_bare). */
 typedef enum : uint8_t {
     NAME_RULE_ANY = 0,
-    NAME_RULE_C_CALL = 1,     /* bare C call: no Field, no Method */
-    NAME_RULE_PY_BARE = 2,    /* bare Python name: no Method */
-    NAME_RULE_PY_OWN = 4,     /* ... except one of a class of this file (class body) */
-    NAME_RULE_PY_WRITE = 8,   /* ... and nothing else: an assignment */
-    NAME_RULE_PY_DOTTED = 16, /* dotted Python name: no Method on a module receiver */
+    NAME_RULE_C_CALL = 1,      /* bare C call: no Field, no Method */
+    NAME_RULE_PY_BARE = 2,     /* bare Python name: no Method */
+    NAME_RULE_PY_OWN = 4,      /* ... except one of a class of this file (class body) */
+    NAME_RULE_PY_WRITE = 8,    /* ... and nothing else: an assignment */
+    NAME_RULE_PY_DOTTED = 16,  /* dotted Python name: no Method on a module receiver */
+    NAME_RULE_CPP_SCOPED = 32, /* C++: a namespace of the calling file may hold the name */
 } name_rule_t;
 
 /* ── Per-file full-result cache for cbm_registry_resolve ──────────
@@ -603,13 +604,63 @@ static bool rust_mod_reaches(const char *cand_mod, const char *import_val) {
            strncmp(cand_mod, import_val, len - 3) == 0;
 }
 
+/* No segment of `qn` between `from` and `to` ends the name of a registered
+ * symbol: what is there are namespaces. */
+static bool cpp_only_namespaces(const cbm_registry_t *r, const char *qn, size_t from, size_t to) {
+    char prefix[CBM_SZ_1K];
+    if (to >= sizeof(prefix)) {
+        return false;
+    }
+    for (size_t i = from; i <= to; i++) {
+        if (i > from && (i == to || qn[i] == '.')) {
+            memcpy(prefix, qn, i);
+            prefix[i] = '\0';
+            if (cbm_ht_get(r->exact, prefix)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/* Only namespaces stand between the C++ `candidate_qn` and the module of the
+ * included file `import_val` names (`<stem>.h.__file__`; the module is the stem). */
+static bool cpp_include_holds(const cbm_registry_t *r, const char *candidate_qn,
+                              const char *import_val) {
+    static const char file_mark[] = ".__file__";
+    size_t len = strlen(import_val);
+    if (len < sizeof(file_mark) ||
+        strcmp(import_val + len - (sizeof(file_mark) - SKIP_ONE), file_mark) != 0) {
+        return false;
+    }
+    len -= sizeof(file_mark) - SKIP_ONE;
+    while (len > 0 && import_val[len - SKIP_ONE] != '.') { /* the extension */
+        len--;
+    }
+    const char *leaf = strrchr(candidate_qn, '.');
+    return len > SKIP_ONE && leaf && strncmp(candidate_qn, import_val, len) == 0 &&
+           (size_t)(leaf - candidate_qn) > len &&
+           cpp_only_namespaces(r, candidate_qn, len, (size_t)(leaf - candidate_qn));
+}
+
+/* ... and the candidate is a symbol at namespace level, no member. */
+static bool cpp_include_defines(const cbm_registry_t *r, const char *candidate_qn,
+                                const char *import_val) {
+    /* `Status DB::Put(...)` in a .cc: its class is registered under the header. */
+    const char *label = cbm_registry_label_of(r, candidate_qn);
+    if (label && (strcmp(label, "Method") == 0 || strcmp(label, "Field") == 0)) {
+        return false;
+    }
+    return cpp_include_holds(r, candidate_qn, import_val);
+}
+
 /* Check if candidate's module prefix appears in import map values.
  * Uses stack buffer to avoid malloc/free per call in hot resolution loop.
  * Per-file memoization via TLS cache: repeated lookups of the same
  * candidate_qn (same name appears in many call sites) become O(1)
  * after the first computation. */
-static bool is_import_reachable(const char *candidate_qn, const char **import_vals,
-                                int import_count) {
+static bool is_import_reachable(const cbm_registry_t *r, const char *candidate_qn,
+                                const char **import_vals, int import_count) {
     if (_reach_cache) {
         void *cached = (void *)cbm_ht_get(_reach_cache, candidate_qn);
         if (cached == REACH_CACHE_TRUE)
@@ -636,6 +687,15 @@ static bool is_import_reachable(const char *candidate_qn, const char **import_va
             rust_mod_reaches(cand_mod, import_vals[i])) {
             reachable = true;
             break;
+        }
+    }
+    if (!reachable && last && import_count > 0) {
+        CBMLanguage lang = registry_entry_lang(r, candidate_qn);
+        for (int i = 0; (lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA) && i < import_count; i++) {
+            if (cpp_include_defines(r, candidate_qn, import_vals[i])) {
+                reachable = true;
+                break;
+            }
         }
     }
 
@@ -1991,6 +2051,60 @@ static cbm_resolution_t resolve_same_module(const cbm_registry_t *r, const char 
     return empty_result();
 }
 
+/* C++ and CUDA: definition QNs spell the namespaces of the symbol
+ * (`<module>.ns.f`), a name in the source seldom does. `name` with "::" as '.',
+ * for a name the scope of the reference decides: false for a member access, a
+ * template-id, a rooted name and a name that does not fit. */
+static bool cpp_scoped_name(const char *name, char *out, size_t cap) {
+    if (!name || name[0] == ':' || strpbrk(name, ".<") || strstr(name, "->") ||
+        strlen(name) >= cap) {
+        return false;
+    }
+    size_t w = 0;
+    for (const char *s = name; *s; s++) {
+        if (s[0] == ':' && s[1] == ':') {
+            out[w++] = '.';
+            s++;
+        } else {
+            out[w++] = *s;
+        }
+    }
+    out[w] = '\0';
+    return w > 0;
+}
+
+static bool registry_is_member(const cbm_registry_t *r, const char *qn, const char *label);
+
+/* The one symbol `name` (cpp_scoped_name) names in some namespace of the
+ * calling file: a using-directive, a reference outside every function, or a
+ * second namespace of the file leaves the enclosing scopes without it. Never a
+ * member: a header's class can lack its node in this module (`K::K` in a .cc). */
+static const char *cpp_module_namespace_match(const cbm_registry_t *r, const char *name,
+                                              const char *module_qn) {
+    const char *leaf = strrchr(name, '.');
+    const qn_array_t *arr =
+        (const qn_array_t *)cbm_ht_get(r->by_name, leaf ? leaf + SKIP_ONE : name);
+    size_t module_len = module_qn ? strlen(module_qn) : 0;
+    size_t name_len = strlen(name);
+    const char *found = NULL;
+    for (int i = 0; module_len && arr && i < arr->count; i++) {
+        const char *qn = arr->items[i];
+        size_t len = qn ? strlen(qn) : 0;
+        if (len < module_len + name_len + 2 || strncmp(qn, module_qn, module_len) != 0 ||
+            qn[module_len] != '.' || qn[len - name_len - SKIP_ONE] != '.' ||
+            strcmp(qn + len - name_len, name) != 0 ||
+            registry_is_member(r, qn, cbm_registry_label_of(r, qn)) ||
+            !cpp_only_namespaces(r, qn, module_len + SKIP_ONE, len - name_len - SKIP_ONE)) {
+            continue;
+        }
+        if (found && strcmp(found, qn) != 0) {
+            return NULL;
+        }
+        found = qn;
+    }
+    return found;
+}
+
 void cbm_registry_index_file_begin(const cbm_gbuf_t *gb, const char *rel_path) {
     _index_gbuf = gb;
     _index_rel = gb ? rel_path : NULL;
@@ -2034,7 +2148,7 @@ static cbm_resolution_t resolve_multi_with_imports(const cbm_registry_t *r, cons
     const char *filtered[CBM_SZ_256];
     int fcount = 0;
     for (int i = 0; i < arr->count && fcount < CBM_SZ_256; i++) {
-        if (is_import_reachable(arr->items[i], import_vals, import_count)) {
+        if (is_import_reachable(r, arr->items[i], import_vals, import_count)) {
             filtered[fcount++] = arr->items[i];
         }
     }
@@ -2811,7 +2925,7 @@ static bool value_receiver_blind(const cbm_registry_t *r, const qn_array_t *arr,
     if (!ctor && self_receiver_root(root.text, root.len)) {
         return false;
     }
-    if (import_count > 0 && is_import_reachable(chosen, import_vals, import_count)) {
+    if (import_count > 0 && is_import_reachable(r, chosen, import_vals, import_count)) {
         return false;
     }
     size_t mlen = module_qn ? strlen(module_qn) : 0;
@@ -2913,10 +3027,11 @@ static bool qn_has_segment(const char *qn, const char *seg, size_t len) {
 
 /* C/C++ CALLS: a callee written with an explicit namespace qualifier
  * (`std::move`, `fmt::format`, `port::AcquireLoad`) names a symbol of that
- * namespace. Definition QNs spell a namespace only where a directory mirrors
- * it (include/fmt/...), so each qualifier segment restricts the candidates
- * only when some candidate spells it -- then the ones that do not are not
- * the call's target (fmt: `fmt::format` bound a test file's
+ * namespace. Definition QNs spell it, but not an inline namespace, an alias or
+ * one that a macro opens (FMT_BEGIN_NAMESPACE), so each qualifier segment
+ * restricts the candidates only when some candidate spells it, as a namespace
+ * or as a directory (include/fmt/...) -- then the ones that do not are not the
+ * call's target (fmt: `fmt::format` bound a test file's
  * formatter<copy_throwable>.format). `std` is never project code: a `std::`
  * callee keeps only candidates that spell `std` (fmt: `std::move` bound
  * test/mock-allocator.h's allocator_ref.move 67 times). The surviving
@@ -3073,7 +3188,7 @@ static cbm_resolution_t resolve_name_candidates(const cbm_registry_t *r, const q
         }
         double conf = CONF_UNIQUE_NAME;
         if (import_vals && import_count > 0 &&
-            !is_import_reachable(arr->items[0], import_vals, import_count)) {
+            !is_import_reachable(r, arr->items[0], import_vals, import_count)) {
             conf *= DEFAULT_CONFIDENCE;
         }
         return (cbm_resolution_t){arr->items[0], "unique_name", conf, REG_RESOLVED};
@@ -3087,7 +3202,7 @@ static cbm_resolution_t resolve_name_candidates(const cbm_registry_t *r, const q
          * that ranks every candidate: a name-only guess like the exits here,
          * so on the CALLS path it passes the same receiver gates. */
         if (gate != GATE_OFF && res.qualified_name && res.qualified_name[0] &&
-            !is_import_reachable(res.qualified_name, import_vals, import_count) &&
+            !is_import_reachable(r, res.qualified_name, import_vals, import_count) &&
             (type_receiver_blind(arr, callee_name, res.qualified_name, lang) ||
              value_receiver_blind(r, arr, callee_name, res.qualified_name, module_qn, import_vals,
                                   import_count, lang))) {
@@ -3127,7 +3242,8 @@ static void candidates_for_python_bare(const cbm_registry_t *r, const qn_array_t
         bool method = label_is_method(cbm_registry_label_of(r, arr->items[i]));
         if (method == own &&
             (own ? py_own_class_member(r, arr->items[i], module_qn, scope_len)
-                 : import_vals && is_import_reachable(arr->items[i], import_vals, import_count))) {
+                 : import_vals &&
+                       is_import_reachable(r, arr->items[i], import_vals, import_count))) {
             items[n++] = arr->items[i];
         }
     }
@@ -3210,7 +3326,7 @@ static cbm_resolution_t resolve_name_lookup(const cbm_registry_t *r, const char 
         return resolve_python_bare(r, arr, callee_name, module_qn, import_vals, import_count,
                                    scope_len, rule, lang, caller_test);
     }
-    bool c_call = rule == NAME_RULE_C_CALL;
+    bool c_call = (rule & NAME_RULE_C_CALL) != 0;
     if (c_call || cpp_member_callee(callee_name, lang)) {
         candidates_without(r, arr, c_call, &view, view_items);
         if (view.count == 0) {
@@ -3280,6 +3396,14 @@ static cbm_resolution_t registry_resolve_chain(const cbm_registry_t *r, const ch
     if (!(res.qualified_name && res.qualified_name[0])) {
         /* Strategy 2: same module */
         res = resolve_same_module(r, callee_name, suffix, module_qn, scope_len);
+    }
+    char scoped[CBM_SZ_512];
+    if ((rule & NAME_RULE_CPP_SCOPED) && !(res.qualified_name && res.qualified_name[0]) &&
+        cpp_scoped_name(callee_name, scoped, sizeof(scoped))) {
+        const char *qn = cpp_module_namespace_match(r, scoped, module_qn);
+        if (qn) {
+            res = (cbm_resolution_t){qn, "same_module", CONF_SAME_MODULE, REG_RESOLVED};
+        }
     }
     if (res.qualified_name && res.qualified_name[0] && cpp_member_callee(callee_name, lang)) {
         /* The two strategies above look the bare suffix up: a free function
@@ -3389,6 +3513,149 @@ cbm_resolution_t cbm_registry_resolve(const cbm_registry_t *r, const char *calle
                                    NAME_RULE_ANY, CBM_LANG_COUNT, NULL);
 }
 
+/* What `name` (cpp_scoped_name) names in the innermost scope of `scope_qn`, a
+ * symbol of the module, that has it. The scopes are the namespaces, and the
+ * classes for a base clause (`in_class`; a member call is the LSP's to bind).
+ * The module itself is left to strategy 2. */
+static const char *cpp_lexical_match(const cbm_registry_t *r, const char *name,
+                                     const char *scope_qn, const char *module_qn, bool in_class) {
+    char candidate[CBM_SZ_1K];
+    size_t module_len = strlen(module_qn);
+    size_t name_len = strlen(name);
+    size_t len = strlen(scope_qn);
+    if (len + name_len + 2 > sizeof(candidate)) {
+        return NULL;
+    }
+    memcpy(candidate, scope_qn, len);
+    for (; len > module_len; len--) {
+        if (candidate[len - SKIP_ONE] == '.' || (len < strlen(scope_qn) && scope_qn[len] != '.')) {
+            continue;
+        }
+        candidate[len] = '\0';
+        const char *label = cbm_registry_label_of(r, candidate);
+        if (label && !(in_class && cbm_label_is_type_like(label))) {
+            continue;
+        }
+        candidate[len] = '.';
+        memcpy(candidate + len + SKIP_ONE, name, name_len + SKIP_ONE);
+        const char *hit = (const char *)cbm_ht_get_key(r->exact, candidate);
+        memcpy(candidate, scope_qn, strlen(scope_qn));
+        if (hit && strcmp(hit, scope_qn) != 0 && !constructor_qn(hit)) {
+            return hit;
+        }
+    }
+    return NULL;
+}
+
+/* Of the same-name candidates a suffix match had to guess among, the one in
+ * the innermost namespace that encloses `scope_qn`: `run()` in namespace b is
+ * b::run of another file before a::run. Reached candidates (by import or
+ * include) come first; `guess` stands where the namespaces do not decide. */
+static const char *cpp_enclosing_namespace_match(const cbm_registry_t *r, const char *name,
+                                                 const char *scope_qn, const char *module_qn,
+                                                 const char **import_vals, int import_count,
+                                                 const char *guess,
+                                                 const test_caller_t *caller_test) {
+    const char *leaf = strrchr(name, '.');
+    const qn_array_t *arr =
+        (const qn_array_t *)cbm_ht_get(r->by_name, leaf ? leaf + SKIP_ONE : name);
+    if (!arr || arr->count > REG_MAX_CANDIDATES) {
+        return guess;
+    }
+    const char *scope = scope_qn + strlen(module_qn) + SKIP_ONE;
+    size_t name_len = strlen(name);
+    bool guess_reached = is_import_reachable(r, guess, import_vals, import_count) ||
+                         include_closure_reaches(r, guess);
+    size_t scope_len = strlen(scope);
+    while (scope_len > 0) {
+        do {
+            scope_len--;
+        } while (scope_len > 0 && scope[scope_len] != '.');
+        if (scope_len == 0) {
+            break;
+        }
+        const char *reached[REG_MAX_CANDIDATES];
+        const char *other[REG_MAX_CANDIDATES];
+        int reached_count = 0;
+        int other_count = 0;
+        for (int i = 0; i < arr->count; i++) {
+            const char *qn = arr->items[i];
+            size_t len = strlen(qn);
+            size_t tail = scope_len + name_len + SKIP_ONE;
+            if (len <= tail + SKIP_ONE || qn[len - tail - SKIP_ONE] != '.' ||
+                strncmp(qn + len - tail, scope, scope_len) != 0 ||
+                qn[len - name_len - SKIP_ONE] != '.' || strcmp(qn + len - name_len, name) != 0) {
+                continue;
+            }
+            if (strcmp(qn, guess) == 0) {
+                return guess;
+            }
+            if (constructor_qn(qn)) {
+                continue;
+            }
+            bool included = is_import_reachable(r, qn, import_vals, import_count) ||
+                            include_closure_reaches(r, qn);
+            for (int v = 0; v < import_count && !included; v++) {
+                included = cpp_include_holds(r, qn, import_vals[v]);
+            }
+            if (included) {
+                reached[reached_count++] = qn;
+            } else {
+                other[other_count++] = qn;
+            }
+        }
+        const char *best = NULL;
+        if (reached_count > 0) {
+            best = best_by_import_distance(r, reached, reached_count, module_qn, caller_test);
+        } else if (!guess_reached && other_count > 0) {
+            best = best_by_import_distance(r, other, other_count, module_qn, caller_test);
+        }
+        if (best) {
+            return best;
+        }
+    }
+    return guess;
+}
+
+/* registry_resolve_scoped for a C++ or CUDA name written in `scope_qn`, the QN
+ * of the enclosing function or class; NULL or the module's own when unknown. */
+static cbm_resolution_t resolve_cpp_scoped(const cbm_registry_t *r, const char *name,
+                                           const char *module_qn, const char **import_map_keys,
+                                           const char **import_map_vals, int import_map_count,
+                                           uint8_t rule, CBMLanguage call_lang,
+                                           const char *scope_qn, bool in_class,
+                                           const test_caller_t *caller_test) {
+    char scoped[CBM_SZ_512];
+    size_t module_len = module_qn ? strlen(module_qn) : 0;
+    bool has_scope = r && module_len && scope_qn && strncmp(scope_qn, module_qn, module_len) == 0 &&
+                     scope_qn[module_len] == '.' && cpp_scoped_name(name, scoped, sizeof(scoped));
+    if (has_scope) {
+        const char *hit = cpp_lexical_match(r, scoped, scope_qn, module_qn, in_class);
+        if (!hit && strstr(name, "::")) { /* `struct Table::Rep {` keeps its spelling */
+            hit = cpp_lexical_match(r, name, scope_qn, module_qn, in_class);
+        }
+        if (hit) {
+            return (cbm_resolution_t){hit, "same_module", CONF_SAME_MODULE, REG_RESOLVED};
+        }
+    }
+    cbm_resolution_t res = registry_resolve_scoped(
+        r, name, module_qn, import_map_keys, import_map_vals, import_map_count, module_len,
+        (uint8_t)(rule | NAME_RULE_CPP_SCOPED), call_lang, caller_test);
+    /* The one candidate left counts as a guess too: `void b::f() {}` of a file
+     * that does not open b is a Method, which a bare call never competes for. */
+    if (has_scope && res.qualified_name && res.qualified_name[0] && res.strategy &&
+        (strcmp(res.strategy, "suffix_match") == 0 || strcmp(res.strategy, "unique_name") == 0)) {
+        res.qualified_name =
+            cpp_enclosing_namespace_match(r, scoped, scope_qn, module_qn, import_map_vals,
+                                          import_map_count, res.qualified_name, caller_test);
+    }
+    return res;
+}
+
+static bool lang_is_cpp(CBMLanguage lang) {
+    return lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA;
+}
+
 static size_t lang_scope_len(const char *module_qn, CBMLanguage lang) {
     return lang == CBM_LANG_PYTHON ? cbm_fqn_symbol_scope_len(module_qn)
                                    : (module_qn ? strlen(module_qn) : 0);
@@ -3398,6 +3665,11 @@ cbm_resolution_t cbm_registry_resolve_lang(const cbm_registry_t *r, const char *
                                            const char *module_qn, const char **import_map_keys,
                                            const char **import_map_vals, int import_map_count,
                                            CBMLanguage lang) {
+    if (lang_is_cpp(lang)) {
+        return resolve_cpp_scoped(r, callee_name, module_qn, import_map_keys, import_map_vals,
+                                  import_map_count, NAME_RULE_ANY, CBM_LANG_COUNT, NULL, false,
+                                  NULL);
+    }
     return registry_resolve_scoped(r, callee_name, module_qn, import_map_keys, import_map_vals,
                                    import_map_count, lang_scope_len(module_qn, lang), NAME_RULE_ANY,
                                    CBM_LANG_COUNT, NULL);
@@ -3424,11 +3696,14 @@ static uint8_t python_bare_rule(const cbm_registry_t *r, const char *name, const
 cbm_resolution_t cbm_registry_resolve_base_lang(const cbm_registry_t *r, const char *base_name,
                                                 const char *module_qn, const char **import_map_keys,
                                                 const char **import_map_vals, int import_map_count,
-                                                CBMLanguage lang) {
-    bool cpp = lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA;
+                                                CBMLanguage lang, const char *class_qn) {
+    if (lang_is_cpp(lang)) {
+        return resolve_cpp_scoped(r, base_name, module_qn, import_map_keys, import_map_vals,
+                                  import_map_count, NAME_RULE_C_CALL, CBM_LANG_COUNT, class_qn,
+                                  true, NULL);
+    }
     return registry_resolve_scoped(r, base_name, module_qn, import_map_keys, import_map_vals,
-                                   import_map_count, lang_scope_len(module_qn, lang),
-                                   (uint8_t)(cpp ? NAME_RULE_C_CALL : NAME_RULE_ANY),
+                                   import_map_count, lang_scope_len(module_qn, lang), NAME_RULE_ANY,
                                    CBM_LANG_COUNT, NULL);
 }
 
@@ -3438,6 +3713,11 @@ cbm_resolution_t cbm_registry_resolve_ref(const cbm_registry_t *r, const char *r
                                           CBMLanguage lang, const char *scope_qn, bool is_write,
                                           const char *caller_test) {
     test_caller_t tc = {caller_test, lang};
+    if (lang_is_cpp(lang)) {
+        return resolve_cpp_scoped(r, ref_name, module_qn, import_map_keys, import_map_vals,
+                                  import_map_count, NAME_RULE_ANY, CBM_LANG_COUNT, scope_qn, false,
+                                  caller_test ? &tc : NULL);
+    }
     return registry_resolve_scoped(r, ref_name, module_qn, import_map_keys, import_map_vals,
                                    import_map_count, lang_scope_len(module_qn, lang),
                                    lang == CBM_LANG_PYTHON
@@ -3452,6 +3732,11 @@ static cbm_resolution_t resolve_call_lang(const cbm_registry_t *r, const char *c
                                           CBMLanguage lang, const char *scope_qn,
                                           const char *caller_test) {
     test_caller_t tc = {caller_test, lang};
+    if (lang_is_cpp(lang)) {
+        return resolve_cpp_scoped(r, callee_name, module_qn, import_map_keys, import_map_vals,
+                                  import_map_count, NAME_RULE_ANY, lang, scope_qn, false,
+                                  caller_test ? &tc : NULL);
+    }
     /* A bare C call never names a member: a struct member is reached through
      * its object (cbm_call_onto_field_policy refuses every Field it lands on)
      * and C has no methods. So its Field and Method namesakes do not compete
@@ -3496,11 +3781,12 @@ cbm_resolution_t cbm_registry_resolve_lineage(const cbm_registry_t *r, const cha
 /* ── Fuzzy Resolve ──────────────────────────────────────────────── */
 
 /* Filter candidates by import reachability. Returns count of reachable. */
-static int filter_import_reachable(const char **candidates, int count, const char **import_vals,
-                                   int import_count, const char **out, int max_out) {
+static int filter_import_reachable(const cbm_registry_t *r, const char **candidates, int count,
+                                   const char **import_vals, int import_count, const char **out,
+                                   int max_out) {
     int n = 0;
     for (int i = 0; i < count && n < max_out; i++) {
-        if (is_import_reachable(candidates[i], import_vals, import_count)) {
+        if (is_import_reachable(r, candidates[i], import_vals, import_count)) {
             out[n++] = candidates[i];
         }
     }
@@ -3532,7 +3818,7 @@ cbm_fuzzy_result_t cbm_registry_fuzzy_resolve(const cbm_registry_t *r, const cha
     if (arr->count == SKIP_ONE) {
         double conf = CONF_FUZZY_SINGLE;
         if (have_imports &&
-            !is_import_reachable(arr->items[0], import_map_vals, import_map_count)) {
+            !is_import_reachable(r, arr->items[0], import_map_vals, import_map_count)) {
             conf *= DEFAULT_CONFIDENCE;
         }
         return (cbm_fuzzy_result_t){{arr->items[0], "fuzzy", conf, REG_RESOLVED}, true};
@@ -3544,7 +3830,7 @@ cbm_fuzzy_result_t cbm_registry_fuzzy_resolve(const cbm_registry_t *r, const cha
     const char **fptr = (const char **)arr->items;
 
     if (have_imports) {
-        fcount = filter_import_reachable((const char **)arr->items, arr->count, import_map_vals,
+        fcount = filter_import_reachable(r, (const char **)arr->items, arr->count, import_map_vals,
                                          import_map_count, filtered, CBM_SZ_256);
         fptr = filtered;
     }
@@ -3623,7 +3909,7 @@ int cbm_registry_find_ending_with(const cbm_registry_t *r, const char *suffix, c
 /* Public wrapper for is_import_reachable (testing). */
 bool cbm_registry_is_import_reachable(const char *candidate_qn, const char **import_vals,
                                       int import_count) {
-    return is_import_reachable(candidate_qn, import_vals, import_count);
+    return is_import_reachable(NULL, candidate_qn, import_vals, import_count);
 }
 
 /* #725: drop a suffix_match CALLS edge when the caller language and the target

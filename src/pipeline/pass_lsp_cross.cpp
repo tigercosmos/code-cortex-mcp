@@ -1136,14 +1136,22 @@ static void pxc_attach_cpp_identity(CBMFileResult **cache, int file_count, CBMLS
         const char *method = strrchr(semantic, '.');
         if (!method)
             continue; // A free function has no declaring class.
+        /* The class of the declaration's own scope; by its bare name only when
+         * the two views of the file name that scope differently. */
         std::string owner_name(semantic, method);
         auto dot = owner_name.rfind('.');
         std::string leaf = owner_name.substr(dot == std::string::npos ? 0 : dot + 1);
+        const std::string exact = std::string(d.def_module_qn) + "." + owner_name;
         const char *owner_qn = nullptr;
         bool ambiguous = false;
         for (int ci : classes[def_files[i]]) {
             if (leaf != defs[ci].short_name)
                 continue;
+            if (exact == defs[ci].qualified_name) {
+                owner_qn = defs[ci].qualified_name;
+                ambiguous = false;
+                break;
+            }
             if (owner_qn && strcmp(owner_qn, defs[ci].qualified_name) != 0)
                 ambiguous = true;
             owner_qn = defs[ci].qualified_name;
@@ -1292,18 +1300,22 @@ static void pxc_attach_cpp_identity(CBMFileResult **cache, int file_count, CBMLS
  * module in front. That misses every base another file declares and every base
  * written with "::". Each base is resolved here once, from the DERIVED class's
  * position, to the QN of the type it names:
- *   1. the derived class's own file, at each enclosing class of the derived
- *      class, innermost first;
- *   2. else the one C++ type of that name the derived class's file reaches
- *      through its includes, directly or transitively.
+ *   1. the derived class's own file, at each enclosing class and namespace of
+ *      the derived class, innermost first;
+ *   2. else, among the C++ types its file reaches through its includes,
+ *      directly or transitively, the one in the innermost of those scopes;
+ *   3. else the one reached type of that name: a using-directive, or a macro
+ *      that opens a namespace, hides the scope of either class.
  * A name two reached types carry, one no reached file declares, and a "std::"
- * base stay as written: no guess.
+ * base stay as written: no guess. Nested types are exact: `Outer::Inner` never
+ * answers for `Inner`.
  *
- * FORK: upstream (bb5cd4be3) looks the scoped name up at each enclosing
- * namespace. Definition QNs here do not carry namespaces, so step 2 needs the
- * include evidence instead. REVISIT when they do: `namespaced_as` and
- * the namespace-blind parts of step 2 then become an exact scope lookup.
- * Nested types are exact already: `Outer::Inner` never answers for `Inner`. */
+ * FORK: upstream (bb5cd4be3) looks the scoped name up project-wide; here the
+ * type must be reached through includes.
+ *
+ * The same evidence names the class of a method defined out of line when the
+ * definition's own QN names none: `using namespace app; void Disk::Sync() {}`
+ * in a .cc whose header declares app::Disk (cpp_declaring_type). */
 class PxcCppBases {
   public:
     PxcCppBases(CBMFileResult **cache, int file_count, CBMLSPDef *defs, int def_count,
@@ -1312,24 +1324,18 @@ class PxcCppBases {
           includes_(includes), reached_(file_count, -1) {}
 
     void resolve_all() {
-        bool has_bases = false;
-        for (int i = 0; i < def_count_; ++i) {
-            if (is_type(defs_[i]))
-                has_bases |= defs_[i].embedded_types && defs_[i].embedded_types[0];
-        }
-        if (!has_bases)
-            return;
         for (int i = 0; i < def_count_; ++i) {
             const CBMLSPDef &d = defs_[i];
             if (is_type(d)) {
                 ++types_[d.qualified_name];
                 by_name_[d.short_name].push_back(i);
-            } else if (d.cpp_declaring_type && strcmp(d.label, "Declaration") == 0) {
-                note_namespace(d);
             }
         }
         for (int i = 0; i < def_count_; ++i) {
             CBMLSPDef &d = defs_[i];
+            if (is_cpp(d) && strcmp(d.label, "Method") == 0 && d.receiver_type &&
+                !d.cpp_declaring_type && !types_.count(d.receiver_type))
+                d.cpp_declaring_type = declaring_type(i);
             if (!is_type(d) || !d.embedded_types || !d.embedded_types[0])
                 continue;
             std::string joined;
@@ -1357,15 +1363,17 @@ class PxcCppBases {
   private:
     static constexpr size_t max_reached = 4096;
 
-    static bool is_type(const CBMLSPDef &d) {
-        return (d.lang == CBM_LANG_CPP || d.lang == CBM_LANG_CUDA) &&
-               cbm_label_is_type_like(d.label);
+    static bool is_cpp(const CBMLSPDef &d) {
+        return d.lang == CBM_LANG_CPP || d.lang == CBM_LANG_CUDA;
     }
 
-    /* The type's name inside its file ("Outer.Inner"); empty when the QN does
-     * not carry its module. */
-    static std::string_view scoped_name(const CBMLSPDef &d) {
-        std::string_view qn = d.qualified_name;
+    static bool is_type(const CBMLSPDef &d) {
+        return is_cpp(d) && cbm_label_is_type_like(d.label);
+    }
+
+    /* `qn`, a name of d's file, inside that file ("ns.Outer.Inner"); empty when
+     * it does not carry the module. */
+    static std::string_view scoped_name(const CBMLSPDef &d, std::string_view qn) {
         std::string_view module = d.def_module_qn ? d.def_module_qn : "";
         if (module.empty() || qn.size() <= module.size() + 1 || !qn.starts_with(module) ||
             qn[module.size()] != '.')
@@ -1377,20 +1385,6 @@ class PxcCppBases {
     static bool ends_with_path(std::string_view name, std::string_view tail) {
         return name.ends_with(tail) &&
                (name.size() == tail.size() || name[name.size() - tail.size() - 1] == '.');
-    }
-
-    /* The namespace-qualified name of a class with a method prototype is in the
-     * prototype's own name (`<module>.__decl_<n>.app.detail.Buffer.push`). */
-    void note_namespace(const CBMLSPDef &decl) {
-        const char *marker = strstr(decl.qualified_name, ".__decl_");
-        const char *name = marker ? strchr(marker + 1, '.') : nullptr;
-        const char *method = name ? strrchr(name + 1, '.') : nullptr;
-        if (!method)
-            return;
-        std::string_view full(name + 1, (size_t)(method - name - 1));
-        auto [it, added] = namespaced_as_.emplace(decl.cpp_declaring_type, full);
-        if (!added && it->second != full)
-            it->second = {}; /* two classes share the QN: unknown */
     }
 
     /* "::detail::Buffer" as "detail.Buffer"; false for anything but identifiers
@@ -1439,7 +1433,7 @@ class PxcCppBases {
         std::string path;
         bool rooted = false;
         std::string_view self = d.qualified_name;
-        std::string_view scope = scoped_name(d);
+        std::string_view scope = scoped_name(d, self);
         if (scope.empty() || !parse(spelled, &path, &rooted))
             return nullptr;
         /* 1. The derived class's own file. */
@@ -1467,28 +1461,66 @@ class PxcCppBases {
         bool parameter = qualifier.size() == 1 && qualifier[0] >= 'A' && qualifier[0] <= 'Z';
         if (path.starts_with("std.") || parameter)
             return nullptr;
+        size_t outer = scope.rfind('.');
+        return reached_type(derived, self,
+                            rooted || outer == std::string_view::npos ? std::string_view{}
+                                                                      : scope.substr(0, outer),
+                            path);
+    }
+
+    /* The type `path` names from `scope`, a class or namespace path in the file
+     * of def `from`, among the types that file reaches; not `self`. */
+    const char *reached_type(int from, std::string_view self, std::string_view scope,
+                             std::string_view path) {
+        size_t dot = path.rfind('.');
+        std::string_view name = path.substr(dot == std::string_view::npos ? 0 : dot + 1);
+        std::string_view qualifier = path.substr(0, dot == std::string_view::npos ? 0 : dot);
+        qualifier.remove_prefix(qualifier.rfind('.') + 1); /* npos + 1 == 0 */
         auto named = by_name_.find(name);
-        if (named == by_name_.end() || !reach(def_files_[derived]))
+        if (named == by_name_.end() || !reach(def_files_[from]))
             return nullptr;
-        bool class_qualified = qualified && by_name_.count(qualifier) != 0;
+        bool class_qualified = !qualifier.empty() && by_name_.count(qualifier) != 0;
         const char *found = nullptr;
+        bool ambiguous = false;
+        size_t best = 0;
         for (int i : named->second) {
             const CBMLSPDef &c = defs_[i];
-            if (reached_[def_files_[i]] != def_files_[derived] || self == c.qualified_name)
+            if (reached_[def_files_[i]] != def_files_[from] || self == c.qualified_name)
                 continue;
-            std::string_view inside = scoped_name(c);
-            bool nested = inside.find('.') != std::string_view::npos;
-            if (nested ? !ends_with_path(path, inside) : class_qualified)
+            std::string_view inside = scoped_name(c, c.qualified_name);
+            size_t rank = 0; /* 0: the scope does not tell; else deeper is better */
+            if (ends_with_path(inside, path)) {
+                std::string_view holder = inside.substr(0, inside.size() - path.size());
+                if (!holder.empty())
+                    holder.remove_suffix(1);
+                if (holder.empty() || scope == holder ||
+                    (scope.starts_with(holder) && scope[holder.size()] == '.')) {
+                    rank = holder.size() + 1;
+                } else {
+                    std::string_view qn = c.qualified_name;
+                    if (types_.count(qn.substr(0, qn.size() - path.size() - 1)))
+                        continue; /* nested in a class the path does not name */
+                }
+            } else if (!ends_with_path(path, inside) ||
+                       (class_qualified && inside.find('.') == std::string_view::npos)) {
+                continue; /* in another namespace or class */
+            }
+            if (rank < best)
                 continue;
-            auto full = namespaced_as_.find(c.qualified_name);
-            if (qualified && full != namespaced_as_.end() && !full->second.empty() &&
-                !ends_with_path(full->second, path) && !ends_with_path(path, full->second))
-                continue; /* known to live in another namespace */
-            if (found && strcmp(found, c.qualified_name) != 0)
-                return nullptr; /* ambiguous */
+            ambiguous = rank == best && found && (ambiguous || strcmp(found, c.qualified_name));
+            best = rank;
             found = c.qualified_name;
         }
-        return found;
+        return ambiguous ? nullptr : found;
+    }
+
+    /* The class of a method whose own QN names no class of its module. */
+    const char *declaring_type(int method) {
+        const CBMLSPDef &d = defs_[method];
+        std::string_view path = scoped_name(d, d.receiver_type);
+        if (path.empty() || path.find('<') != std::string_view::npos)
+            return nullptr;
+        return reached_type(method, {}, {}, path);
     }
 
     CBMFileResult **cache_;
@@ -1499,7 +1531,6 @@ class PxcCppBases {
     /* Keys and values borrow the defs' strings. */
     std::unordered_map<std::string_view, int> types_; /* QN -> definitions */
     std::unordered_map<std::string_view, std::vector<int>> by_name_;
-    std::unordered_map<std::string_view, std::string_view> namespaced_as_;
     std::vector<int> reached_; /* file -> the last file whose walk reached it */
     int reach_of_ = -1;
     bool reach_complete_ = false;

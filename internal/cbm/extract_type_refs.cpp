@@ -333,8 +333,10 @@ static void extract_signature_type_refs(CBMExtractCtx *ctx, TSNode node, WalkSta
     }
 
     const char *func_qn;
-    if (state->enclosing_class_qn) {
-        func_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", state->enclosing_class_qn, func_name);
+    const char *outer_qn =
+        state->enclosing_class_qn ? state->enclosing_class_qn : cbm_cpp_namespace_qn(ctx, node);
+    if (outer_qn) {
+        func_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", outer_qn, func_name);
     } else {
         func_qn = cbm_fqn_compute(ctx->arena, ctx->project, ctx->rel_path, func_name);
     }

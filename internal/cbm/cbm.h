@@ -775,12 +775,47 @@ typedef struct {
     int span;
 } CBMTestViewDef;
 
+/* The C++ namespaces around a place in a file. `qn` is the scope they give the
+ * symbols there, "<module>.a.b", NULL for none: an anonymous namespace adds no
+ * segment, nor does an inline one (FORK: callers write its members as the
+ * enclosing namespace's, and most libraries open it through a macro anyway),
+ * nor one that a C header opens for C++ only, around content C reads as well
+ * (`#ifdef __cplusplus`; redis: croaring's `namespace roaring`). `entity` names
+ * the C++ entity, that last kind included: "a::b", empty for none. */
+typedef struct {
+    const char *qn;
+    const char *entity;
+    bool anonymous;
+} CBMNamespaceScope;
+
+/* From this byte (on this 1-based line) to the next mark, `scope` holds; NULL
+ * outside every namespace. */
+typedef struct {
+    uint32_t start_byte;
+    uint32_t line;
+    const CBMNamespaceScope *scope;
+} CBMNamespaceMark;
+
+/* The namespaces of a C++/CUDA file, read off its raw text for every view of
+ * it, so that a block only a macro opens (FMT_BEGIN_NAMESPACE) adds nothing in
+ * any of them, in the header or in the .cc. `names`: every name the file opens
+ * or aliases, inline ones included, each NUL-terminated, ended by an empty one.
+ * `aliases`: pairs of a name and the dotted path it adds to a QN, in the same
+ * form: the target of an alias, nothing for an inline namespace. */
+typedef struct {
+    const CBMNamespaceMark *marks;
+    int count;
+    const char *names;
+    const char *aliases;
+    const char *module_qn;
+} CBMNamespaceMap;
+
 /* What the preprocessed second view of a C/C++ file needs to name a test body
  * as the raw view did: the raw test definitions sorted by (start_line,
  * end_line), the preprocessor's 1-based map from expanded lines to raw lines
  * (0 = no raw line) with the lines that belong to the file itself, and the
  * view's top-level definitions that map onto a raw test span, in document
- * order (cbm_test_span_index_view). */
+ * order (cbm_test_span_index_view). Also the raw text's namespaces (C++/CUDA). */
 typedef struct {
     const CBMTestSpan *spans;
     int count;
@@ -789,6 +824,7 @@ typedef struct {
     int line_count;
     const CBMTestViewDef *view_defs;
     int view_def_count;
+    const CBMNamespaceMap *namespaces;
 } CBMTestSpanMap;
 
 // --- Extraction context passed to sub-extractors ---
@@ -822,7 +858,7 @@ typedef struct {
     const char *module_qn;
     TSNode root;
     EFCache ef_cache;                      // enclosing function cache
-    const char *enclosing_class_qn;        // for nested class QN computation
+    const char *enclosing_class_qn;        // enclosing class or C++ namespace, for def QNs
     CBMStringConstantMap string_constants; // module-level NAME = "value" pairs
     bool defer_cpp_operators; // Internal opt-in; preserve pending count without full call records.
     bool deduplicate_usages;
@@ -864,12 +900,11 @@ typedef struct {
     /* Go: what each block's statements bind (extract_calls.cpp), NULL until a
      * route call asks; allocated in `scratch`. */
     void *go_block_bindings;
-    /* C++/CUDA: the names of the namespaces this file opens or aliases, each
-     * NUL-terminated, the list ended by an empty name. NULL until a qualified
-     * definition asks (cbm_cpp_namespace_names); allocated in `scratch`. The
-     * preprocessed and projected views take the raw view's list, so that every
-     * view names a definition the same way. */
-    const char *cpp_namespace_names;
+    /* C++/CUDA: the file's namespaces. NULL until a definition asks
+     * (cbm_cpp_namespaces); allocated in `scratch`. The preprocessed and
+     * projected views take the raw view's, so that every view names a
+     * definition the same way. */
+    const CBMNamespaceMap *cpp_namespaces;
     /* C/C++/CUDA: the last class bodies with a parse error and where the text
      * closes them (cbm_class_body_end). */
     struct {
@@ -1114,6 +1149,15 @@ const char *cbm_test_span_owner_qn(const CBMTestSpanMap *map, TSNode function);
  * containers plus a binary search per definition. On allocation failure the
  * index stays empty and no body is named from a span. */
 void cbm_test_span_index_view(CBMTestSpanMap *map, CBMArena *a, TSNode root);
+/* Read the namespaces of a C++ file off its raw text; its scopes are QNs under
+ * `module_qn`. Everything is allocated in `a`; NULL when that fails. */
+const CBMNamespaceMap *cbm_cpp_namespace_map(CBMArena *a, const char *source, int source_len,
+                                             const char *module_qn);
+/* The namespaces around the start of `node`, NULL outside every one. `source`
+ * and `view` belong to the node's own view: `view` is NULL for the raw text and
+ * for one with the same bytes. */
+const CBMNamespaceScope *cbm_cpp_namespace_at(const CBMNamespaceMap *map, TSNode node,
+                                              const char *source, const CBMTestSpanMap *view);
 /* Sort the raw view's recorded test spans for cbm_test_span_owner_qn. */
 void cbm_test_spans_sort(CBMTestSpan *spans, int count);
 #ifdef CBM_ENABLE_TEST_SEAMS

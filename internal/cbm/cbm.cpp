@@ -3947,8 +3947,7 @@ static void cbm_rescue_defs_from_projection(CBMExtractCtx *raw_ctx, const TSLang
             .rel_path = raw_ctx->rel_path,
             .module_qn = result->module_qn,
             .root = ts_tree_root_node(tree),
-            .cpp_namespace_names =
-                raw_ctx->language == CBM_LANG_C ? NULL : cbm_cpp_namespace_names(raw_ctx),
+            .cpp_namespaces = cbm_cpp_namespaces(raw_ctx), /* same bytes */
         };
         cbm_rescue_gate_t gate = {held,  &result->defs,   result->defs.count,
                                   &regs, raw_ctx->source, raw_ctx->source_len};
@@ -4508,8 +4507,8 @@ const char *cbm_c_mask_crlf_splices(CBMArena *a, const char *source, int source_
 
 /* The raw view's GoogleTest definitions (recorded by the def walk), sorted, the
  * preprocessor's line map, and the index of the preprocessed view's top-level
- * definitions that map onto them, for that view of the same file. NULL when
- * the raw view named no test or the map is missing. */
+ * definitions that map onto them, for that view of the same file, with the
+ * file's namespaces. NULL when the raw view has neither or the map is missing. */
 static const CBMTestSpanMap *pp_test_span_map(CBMTestSpanMap *map, CBMExtractCtx *raw,
                                               const CBMPreprocessedSource *pp, TSNode pp_root,
                                               const char (*export_cands)[CBM_EXPORT_MACRO_NAME_MAX],
@@ -4536,7 +4535,8 @@ static const CBMTestSpanMap *pp_test_span_map(CBMTestSpanMap *map, CBMExtractCtx
         }
         raw->test_span_count = kept;
     }
-    if (raw->test_span_count <= 0 || !pp->original_line_by_expanded_line ||
+    const bool cpp = raw->language == CBM_LANG_CPP || raw->language == CBM_LANG_CUDA;
+    if ((raw->test_span_count <= 0 && !cpp) || !pp->original_line_by_expanded_line ||
         !pp->belongs_to_main_file) {
         return NULL;
     }
@@ -4550,7 +4550,8 @@ static const CBMTestSpanMap *pp_test_span_map(CBMTestSpanMap *map, CBMExtractCtx
                           pp->belongs_to_main_file,
                           pp->expanded_line_count,
                           NULL,
-                          0};
+                          0,
+                          cbm_cpp_namespaces(raw)};
     cbm_test_span_index_view(map, raw->scratch ? raw->scratch : raw->arena, pp_root);
     return map;
 }
@@ -5090,8 +5091,6 @@ static CBMFileResult *extract_file_impl_body(const char *source, int source_len,
                     const CBMTestSpanMap *pp_spans = pp_test_span_map(
                         &pp_map, &ctx, preprocessed, pp_root, export_cands, export_cand_count);
 
-                    const char *cpp_namespaces =
-                        language == CBM_LANG_C ? NULL : cbm_cpp_namespace_names(&ctx);
                     // Build context for expanded source — extract only calls via unified extractor
                     CBMExtractCtx pp_ctx = {
                         .arena = a,
@@ -5111,7 +5110,7 @@ static CBMFileResult *extract_file_impl_body(const char *source, int source_len,
                          * the larger of the two trees. */
                         .walk_deadline_cpu_ns = ctx.walk_deadline_cpu_ns,
                         .pp_test_spans = pp_spans,
-                        .cpp_namespace_names = cpp_namespaces,
+                        .cpp_namespaces = cbm_cpp_namespaces(&ctx),
                     };
                     // Re-run unified extraction on expanded source.
                     // This adds macro-expanded calls. Their locations are remapped

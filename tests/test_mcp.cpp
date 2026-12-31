@@ -6610,6 +6610,53 @@ TEST(tool_inspect_symbol_accepts_scoped_name) {
     PASS();
 }
 
+/* A path written without the C++ namespace, as QNs were before they had one,
+ * still finds the symbol; so does the C++ spelling. */
+TEST(tool_symbol_lookup_accepts_a_path_without_the_namespace) {
+    char tmp[256];
+    cbm_mcp_server_t *srv = setup_snippet_server(tmp, sizeof(tmp));
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    cbm_node_t m = {0};
+    m.project = "test-project";
+    m.label = "Method";
+    m.name = "Open";
+    m.qualified_name = "test-project.db.impl.kv.DB.Open";
+    m.file_path = "main.go";
+    m.start_line = 11;
+    m.end_line = 13;
+    cbm_store_upsert_node(st, &m);
+    static const struct {
+        const char *tool;
+        const char *key;
+        const char *value;
+    } asks[] = {
+        {"inspect_symbol", "symbol", "impl.DB.Open"},
+        {"inspect_symbol", "symbol", "test-project.db.impl.DB.Open"},
+        {"inspect_symbol", "symbol", "kv::DB::Open"},
+        {"get_code_snippet", "qualified_name", "test-project.db.impl.DB.Open"},
+        {"trace_path", "function_name", "db.impl.DB.Open"},
+    };
+    for (const auto &ask : asks) {
+        std::string request =
+            std::string("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{") +
+            "\"name\":\"" + ask.tool + "\",\"arguments\":{\"project\":\"test-project\",\"" +
+            ask.key + "\":\"" + ask.value + "\"}}}";
+        char *resp = cbm_mcp_server_handle(srv, request.c_str());
+        ASSERT_NOT_NULL(resp);
+        const bool found = !strstr(resp, "\"isError\":true") && !strstr(resp, "not found") &&
+                           (strcmp(ask.tool, "trace_path") == 0 || strstr(resp, "db.impl.kv.DB.Open"));
+        if (!found) {
+            printf("    %s %s: %.300s\n", ask.tool, ask.value, resp);
+        }
+        free(resp);
+        ASSERT_TRUE(found);
+    }
+    cbm_mcp_server_free(srv);
+    cleanup_snippet_dir(tmp);
+    PASS();
+}
+
 TEST(tool_inspect_symbol_ambiguous_returns_suggestions) {
     char tmp[256];
     cbm_mcp_server_t *srv = setup_snippet_server(tmp, sizeof(tmp));
@@ -10636,6 +10683,7 @@ SUITE(mcp) {
     RUN_TEST(tool_inspect_symbol_one_call);
     RUN_TEST(tool_inspect_symbol_reports_bounded_distinct_call_lines);
     RUN_TEST(tool_inspect_symbol_accepts_scoped_name);
+    RUN_TEST(tool_symbol_lookup_accepts_a_path_without_the_namespace);
     RUN_TEST(tool_inspect_symbol_ambiguous_returns_suggestions);
     RUN_TEST(tool_trace_path_python_class_includes_own_init_callers);
     RUN_TEST(tool_trace_path_constructor_bridge_scope);

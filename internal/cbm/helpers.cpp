@@ -1842,6 +1842,11 @@ const char *cbm_enclosing_func_qn(CBMArena *a, TSNode node, CBMLanguage lang, co
             }
             class_chain = class_chain ? cbm_arena_sprintf(a, "%s.%s", cname, class_chain) : cname;
         }
+        const char *space = ctx ? cbm_cpp_namespace_qn(ctx, func_node) : NULL;
+        if (space) {
+            return class_chain ? cbm_arena_sprintf(a, "%s.%s.%s", space, class_chain, name)
+                               : cbm_arena_sprintf(a, "%s.%s", space, name);
+        }
         if (class_chain) {
             const char *class_qn = cbm_fqn_compute(a, project, rel_path, class_chain);
             return cbm_arena_sprintf(a, "%s.%s", class_qn, name);

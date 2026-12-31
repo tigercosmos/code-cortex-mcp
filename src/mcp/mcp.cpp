@@ -5618,10 +5618,60 @@ static char *scoped_name_to_qn_suffix(const char *name) {
     return out;
 }
 
+/* True when `qn` ends in `path` with segments left out at one place: the
+ * namespaces of a C++ QN between file and class ("hash.Hash" for
+ * "util.hash.leveldb.Hash"). */
+static bool qn_ends_in_with_gap(const char *qn, const char *path) {
+    size_t qn_len = strlen(qn);
+    size_t path_len = strlen(path);
+    for (const char *dot = strchr(path, '.'); dot; dot = strchr(dot + 1, '.')) {
+        size_t head = (size_t)(dot - path);
+        size_t tail = path_len - head; /* with its dot */
+        if (qn_len <= path_len + 1 || strcmp(qn + qn_len - tail, dot) != 0) {
+            continue;
+        }
+        /* `head` as whole segments, one or more left out before `tail` */
+        for (size_t at = 0; at + head + 1 < qn_len - tail; at++) {
+            if ((at == 0 || qn[at - 1] == '.') && qn[at + head] == '.' &&
+                strncmp(qn + at, path, head) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* The nodes whose QN is `path` but for its namespaces. */
+static void find_nodes_by_namespace_gap(cbm_store_t *store, const char *project, const char *path,
+                                        cbm_node_t **out, int *count) {
+    const char *leaf = strrchr(path, '.');
+    cbm_node_t *nodes = NULL;
+    int n = 0;
+    if (!leaf ||
+        cbm_store_find_nodes_by_name(store, project, leaf + 1, &nodes, &n) != CBM_STORE_OK) {
+        return;
+    }
+    int kept = 0;
+    for (int i = 0; i < n; i++) {
+        if (nodes[i].qualified_name && qn_ends_in_with_gap(nodes[i].qualified_name, path)) {
+            nodes[kept++] = nodes[i];
+        } else {
+            free_node_contents(&nodes[i]);
+        }
+    }
+    if (kept == 0) {
+        free(nodes);
+        nodes = NULL;
+    }
+    *out = nodes;
+    *count = kept;
+}
+
 /* Resolve a scoped name ("pcpp::Packet::addLayer", "Packet.addLayer") to graph
- * nodes. Graph QNs are "<project>.<path>.<file stem>.<Class>.<method>" and
- * carry no C++ namespace, so after the "::" -> "." mapping the lookup tries
- * the whole suffix, then drops leading scopes one at a time until only
+ * nodes. Graph QNs are "<project>.<path>.<file stem>.<namespaces>.<Class>.<method>",
+ * so after the "::" -> "." mapping the lookup tries the whole suffix, then the
+ * name without its namespaces ("packet.Packet.addLayer"), then drops leading
+ * scopes one at a time (a namespace a macro opens is in no QN) until only
  * "<Class>.<member>" is left. First non-empty tier wins. */
 static int find_nodes_by_scoped_name(cbm_store_t *store, const char *project, const char *name,
                                      cbm_node_t **out, int *count) {
@@ -5636,6 +5686,12 @@ static int find_nodes_by_scoped_name(cbm_store_t *store, const char *project, co
         cbm_store_find_nodes_by_qn_suffix(store, project, cur, out, count);
         if (*count > 0) {
             break;
+        }
+        if (cur == suffix) {
+            find_nodes_by_namespace_gap(store, project, cur, out, count);
+            if (*count > 0) {
+                break;
+            }
         }
         const char *dot = strchr(cur, '.');
         if (!dot || !strchr(dot + 1, '.')) {

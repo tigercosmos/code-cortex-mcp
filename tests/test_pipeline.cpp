@@ -173,7 +173,7 @@ TEST(pipeline_cpp_pointer_members_match_in_memory_and_store) {
             ASSERT(bit != 0);
             ASSERT_EQ(seen & bit, 0);
             seen |= bit;
-            const char *owner = strcmp(caller, "shadow") == 0 ? ".src.RawPacket.MBufRawPacket.reallocateData" : ".src.RawPacket.RawPacket.reallocateData";
+            const char *owner = strcmp(caller, "shadow") == 0 ? ".src.RawPacket.pcpp.MBufRawPacket.reallocateData" : ".src.RawPacket.pcpp.RawPacket.reallocateData";
             ASSERT_NOT_NULL(strstr(target, owner));
             ASSERT_NOT_NULL(strategy);
             ASSERT_EQ(strncmp(strategy, "lsp_", 4), 0);
@@ -17699,6 +17699,11 @@ static const ParityFile g_typed_call_files[] = {
                "struct Pair { Disk *a; Mem *b; };\n"},
     {"cc/s.cc", "#include \"s.h\"\nvoid Disk::Sync() {}\nvoid Mem::Sync() {}\n"},
     {"cc/u.cc", "#include \"s.h\"\nvoid UseMem(Mem *m) { m->Sync(); }\n"},
+    {"cc/n.h", "namespace one { class Mem { public: void Drain(); }; }\n"
+               "namespace two { class Mem { public: void Drain(); }; void Fill(Mem *m); }\n"},
+    {"cc/n.cc", "#include \"n.h\"\nvoid one::Mem::Drain() {}\n"
+                "namespace two { void Mem::Drain() {} void Fill(Mem *m) { m->Drain(); } }\n"},
+    {"cc/un.cc", "#include \"n.h\"\nvoid UseTwo(two::Mem *m) { m->Drain(); two::Fill(m); }\n"},
     {"ts/s.ts", "export class Disk { drop() { return 1; } }\n"
                 "export class Mem { drop() { return 2; } }\n"
                 "export function open(): Mem { return new Mem(); }\n"},
@@ -17744,7 +17749,8 @@ static int typed_call_failures(int pad_files) {
     }
     ParityGraph graph = parity_graph(repo.base_db);
     int bad = 0;
-    for (const char *part : {"Use -> ", ".use -> ", "UseMem -> ", "useIt -> ", "Use.go -> "}) {
+    for (const char *part : {"Use -> ", ".use -> ", "UseMem -> ", "UseTwo -> ", "Fill -> ", "useIt -> ",
+                             "Use.go -> "}) {
         bool typed = false;
         for (const auto &item : graph) {
             typed = typed || (item.first.rfind("CALLS ", 0) == 0 &&
@@ -19733,7 +19739,7 @@ TEST(pipeline_cpp_enum_reference_reaches_flat_enumerator_c1) {
     char proj[256];
     snprintf(proj, sizeof(proj), "%s", cbm_pipeline_project_name(p));
 
-    static const char *const targets[] = {"shapes.RED", "shapes.ADD", "shapes.Brush.ROUND", /* fork: no namespace segment */
+    static const char *const targets[] = {"shapes.RED", "shapes.gfx.ADD", "shapes.gfx.Brush.ROUND",
                                           "shapes.Mode.FAST", "shapes.GREEN"};
     int usage[5];
     for (int i = 0; i < 5; i++) {
@@ -20547,10 +20553,10 @@ static int check_cpp_namespace_caller_edges(cbm_store_t *s, const char *project,
         const char *props;
         int want;
     } rows[] = {
-        {".lib.shapes.S.ge", ".lib.shapes.S.has", "\"strategy\":\"lsp_", 1},
-        {".lib.shapes.S.ne", ".lib.shapes.S.eq", "\"strategy\":\"lsp_", 1},
-        {".lib.run.run", ".lib.run.helper", "\"strategy\":\"lsp_", 1},
-        {".lib.shapes.S.ge", ".lib.shapes.T.has", NULL, 0},
+        {".lib.shapes.fmt.S.ge", ".lib.shapes.fmt.S.has", "\"strategy\":\"lsp_", 1},
+        {".lib.shapes.fmt.S.ne", ".lib.shapes.fmt.S.eq", "\"strategy\":\"lsp_", 1},
+        {".lib.run.demo.inner.run", ".lib.run.demo.inner.helper", "\"strategy\":\"lsp_", 1},
+        {".lib.shapes.fmt.S.ge", ".lib.shapes.T.has", NULL, 0},
     };
     int bad = 0;
     for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
@@ -20707,14 +20713,14 @@ static void write_cpp_base_in_other_file_fixture(const char *tmp) {
     write_temp_file(tmp, "gone/lone.cpp",
                     "struct Lone : detail::Gone {};\n"
                     "void through_unreached(Lone& l) { l.lost(); }\n");
-    /* Two reached types carry the name; QNs do not tell their namespaces. */
+    /* Two reached types carry the name: the base clause's namespace decides. */
     write_temp_file(tmp, "twin/one.h", "namespace one { struct Twin { void both() {} }; }\n");
     write_temp_file(tmp, "twin/two.h", "namespace two { struct Twin { void both() {} }; }\n");
     write_temp_file(tmp, "twin/pair.cpp",
                     "#include \"one.h\"\n"
                     "#include \"two.h\"\n"
                     "struct Pair : one::Twin {};\n"
-                    "void through_ambiguous(Pair& p) { p.both(); }\n");
+                    "void through_pair(Pair& p) { p.both(); }\n");
     /* Two classes that name each other end the walk. */
     write_temp_file(tmp, "ring/left.h",
                     "#pragma once\n#include \"right.h\"\nstruct Left : Right { void l() {} };\n");
@@ -20728,17 +20734,17 @@ static void write_cpp_base_in_other_file_fixture(const char *tmp) {
 static int check_cpp_base_in_other_file(cbm_store_t *s, const char *project, bool parallel) {
     static const char lsp[] = "\"strategy\":\"lsp_";
     static const CppCallRow rows[] = {
-        {".near.use.through_base", ".base.det.Buffer.push", lsp, 1},
-        {".near.use.through_base", ".base.det.Buffer.only", lsp, 1},
+        {".near.use.through_base", ".base.det.detail.Buffer.push", lsp, 1},
+        {".near.use.through_base", ".base.det.detail.Buffer.only", lsp, 1},
         {".near.use.through_base", ".near.oth.Oth.push", NULL, 0},
         {".near.use.through_base", ".near.oth.Oth.only", NULL, 0},
-        {".near.mem.Memory.grow", ".base.det.Buffer.push", "lsp_implicit_this", 1},
+        {".near.mem.Memory.grow", ".base.det.detail.Buffer.push", "lsp_implicit_this", 1},
         {".near.mem.Memory.grow", ".near.oth.Oth.push", NULL, 0},
-        {".deep.deep.through_transitive", ".base.det.Buffer.only", lsp, 1},
+        {".deep.deep.through_transitive", ".base.det.detail.Buffer.only", lsp, 1},
         {".own.own.through_own", ".own.own.Buffer.only", lsp, 1},
-        {".gone.lone.through_unreached", ".gone.gone.Gone.lost", lsp, 0},
-        {".twin.pair.through_ambiguous", ".twin.one.Twin.both", lsp, 0},
-        {".twin.pair.through_ambiguous", ".twin.two.Twin.both", lsp, 0},
+        {".gone.lone.through_unreached", ".gone.gone.detail.Gone.lost", lsp, 0},
+        {".twin.pair.through_pair", ".twin.one.one.Twin.both", lsp, 1},
+        {".twin.pair.through_pair", ".twin.two.two.Twin.both", NULL, 0},
         {".ring.ring.through_ring", ".ring.right.Right.r", lsp, 1},
     };
     return check_cpp_call_rows(s, project, parallel, rows, sizeof(rows) / sizeof(rows[0]));
@@ -23677,14 +23683,14 @@ static const GoTwinFile cpp_out_of_line_files[] = {
     {nullptr, nullptr}};
 
 static int cpp_out_of_line_check(sqlite3 *db, const char *mode) {
-    int nodes = cpp_twin_nodes(db, "Method", "skiplist.SkipList.Insert") +
-                cpp_twin_nodes(db, "Method", "skiplist.SkipList.Iterator.Next") +
-                cpp_twin_nodes(db, "Function", "util.grow") +
-                cpp_twin_nodes(db, "Method", "util.Pool.take");
-    int calls = go_twin_calls(db, "fill", "skiplist.SkipList.Insert", false) +
-                go_twin_calls(db, "drain", "util.Pool.take", false) +
-                go_twin_calls(db, "take", "util.grow", false);
-    int wrong = go_twin_calls(db, "walk", "skiplist.SkipList.Iterator.Next", false);
+    int nodes = cpp_twin_nodes(db, "Method", "skiplist.l.SkipList.Insert") +
+                cpp_twin_nodes(db, "Method", "skiplist.l.SkipList.Iterator.Next") +
+                cpp_twin_nodes(db, "Function", "util.l.grow") +
+                cpp_twin_nodes(db, "Method", "util.l.Pool.take");
+    int calls = go_twin_calls(db, "fill", "skiplist.l.SkipList.Insert", false) +
+                go_twin_calls(db, "drain", "util.l.Pool.take", false) +
+                go_twin_calls(db, "take", "util.l.grow", false);
+    int wrong = go_twin_calls(db, "walk", "skiplist.l.SkipList.Iterator.Next", false);
     printf("  cpp out-of-line (%s): nodes=%d calls=%d wrong=%d\n", mode, nodes, calls, wrong);
     return !(nodes == 4 && calls == 3 && wrong == 0);
 }
@@ -23801,7 +23807,65 @@ TEST(pipeline_cpp_transitive_include_decides_between_candidates) {
     return go_twins("cpptrans", cpp_transitive_files, cpp_transitive_check);
 }
 
+/* The namespace tells two classes and two functions of one file apart, wherever
+ * the definition is written and however the caller spells it (upstream
+ * e1bf7cc68, de4c8afc5). */
+static const GoTwinFile cpp_namespace_files[] = {
+    {"lib/shapes.h",
+     "namespace a {\nclass X { public: void run(); };\nvoid put(int v);\n}\n"
+     "namespace b {\nclass X { public: void run(); };\nvoid put(int v);\n"
+     "void pick(int v);\nvoid pick(int v, int w);\n}\n"},
+    {"lib/shapes.cc", "#include \"shapes.h\"\n"
+                      "namespace a {\nvoid X::run() {}\nvoid put(int v) {}\n}\n"
+                      "void b::X::run() {}\nvoid b::put(int v) {}\n"},
+    {"app/use.cc", "#include \"../lib/shapes.h\"\n"
+                   "void use_a(a::X *x) { x->run(); a::put(1); }\n"
+                   "void use_b(b::X *x) { x->run(); b::put(1); }\n"
+                   "namespace b { void inside(X *x) { x->run(); put(2); } }\n"
+                   "namespace a { void global(int v) { ::b::put(v); } }\n"
+                   "using b::X;\nvoid by_using(X &x) { x.run(); }\n"},
+    /* The parse reads the exported class as a function. */
+    {"app/reg.cc", "namespace r {\nclass LIB_API Reg {\n public:\n  void add(int v) {}\n"
+                   "  int n;\n};\nvoid use_reg(Reg *g) { g->add(1); }\n}\n"
+                   "namespace q { class Other { public: void add(int v) {} }; }\n"},
+    {nullptr, nullptr}};
+
+static int cpp_namespace_check(sqlite3 *db, const char *mode) {
+    static const struct {
+        const char *caller;
+        const char *right;
+        const char *wrong;
+    } calls[] = {
+        {"use_a", "lib.shapes.a.X.run", "lib.shapes.b.X.run"},
+        {"use_a", "lib.shapes.a.put", "lib.shapes.b.put"},
+        {"use_b", "lib.shapes.b.X.run", "lib.shapes.a.X.run"},
+        {"use_b", "lib.shapes.b.put", "lib.shapes.a.put"},
+        {"inside", "lib.shapes.b.X.run", "lib.shapes.a.X.run"},
+        {"inside", "lib.shapes.b.put", "lib.shapes.a.put"},
+        {"global", "lib.shapes.b.put", "lib.shapes.a.put"},
+        {"by_using", "lib.shapes.b.X.run", "lib.shapes.a.X.run"},
+        {"use_reg", "app.reg.r.Reg.add", "app.reg.q.Other.add"},
+    };
+    int bad = 0;
+    for (const auto &c : calls) {
+        const bool member = strcmp(strrchr(c.right, '.'), ".put") != 0;
+        int right = go_twin_calls(db, c.caller, c.right, member);
+        int wrong = go_twin_calls(db, c.caller, c.wrong, false);
+        if (right != 1 || wrong != 0) {
+            printf("  cpp namespaces (%s): %s -> %s=%d, %s=%d\n", mode, c.caller, c.right,
+                   right, c.wrong, wrong);
+            bad++;
+        }
+    }
+    return bad;
+}
+
+TEST(pipeline_cpp_namespaces_tell_same_names_apart) {
+    return go_twins("cppns", cpp_namespace_files, cpp_namespace_check);
+}
+
 SUITE(pipeline) {
+    RUN_TEST(pipeline_cpp_namespaces_tell_same_names_apart);
     RUN_TEST(pipeline_python_bare_call_skips_method_guess);
     RUN_TEST(pipeline_python_class_body_call_keeps_sibling_method);
     RUN_TEST(pipeline_python_bare_reference_never_binds_a_method);

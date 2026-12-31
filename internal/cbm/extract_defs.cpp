@@ -19,6 +19,7 @@
 #include <stdlib.h>          // getenv, atoi
 #include <string.h>
 #include <ctype.h>
+#include <memory>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -577,59 +578,474 @@ static bool cpp_namespace_listed(const char *list, const char *name, size_t len)
     return false;
 }
 
-/* Append every namespace name `ctx`'s file opens or aliases to `out`, each
- * once; with a NULL `out`, return an upper bound of the room they need. Only
- * containers that can hold a namespace are entered. */
-static size_t cpp_namespace_names_fill(const CBMExtractCtx *ctx, char *out, size_t cap) {
-    size_t used = 0;
-    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
-    bool more = ts_tree_cursor_goto_first_child(&cursor);
-    while (more) {
-        TSNode node = ts_tree_cursor_current_node(&cursor);
-        const char *kind = ts_node_type(node);
-        if (strcmp(kind, "namespace_identifier") == 0) {
-            uint32_t start = ts_node_start_byte(node);
-            size_t len = ts_node_end_byte(node) - start;
-            const char *text = ctx->source + start;
-            if (!out) {
-                used += len + SKIP_ONE;
-            } else if (used + len + SKIP_ONE < cap && !cpp_namespace_listed(out, text, len)) {
-                memcpy(out + used, text, len);
-                used += len;
-                out[used++] = '\0';
-                out[used] = '\0';
+/* A block of the scan: a namespace with the braces open inside it. */
+struct CppNamespaceBlock {
+    CppNamespaceBlock *outer;
+    uint32_t outer_depth;
+    std::string path;   /* the segments it adds to qualified names */
+    std::string entity; /* and those it adds to the C++ entity */
+    bool anonymous;
+    const CBMNamespaceScope *scope;
+};
+
+/* Reads the namespace blocks of a C++ file off its text. The syntax tree is no
+ * base for them: after a construct the grammar cannot read, tree-sitter drops
+ * `namespace a {` into an ERROR node or closes it early, and a third of the
+ * definitions of gmock-matchers.h lost their namespace that way. Of an #if with
+ * #else, the first branch decides which braces stay open. */
+struct CppNamespaceScan {
+    struct State {
+        CppNamespaceBlock *block;
+        uint32_t depth;
+    };
+    struct Conditional {
+        State before;
+        State after;
+        bool has_after;
+        bool never;     /* #if 0 */
+        bool cplusplus; /* #ifdef __cplusplus */
+    };
+
+    CBMArena *arena;
+    std::string_view text;
+    const char *module_qn;
+    size_t pos = 0;
+    uint32_t line = 1;
+    State state = {};
+    std::vector<Conditional> conditionals;
+    std::vector<CBMNamespaceMark> marks;
+    std::string names;
+    std::vector<std::pair<std::string, std::string>> aliases;
+
+    static bool word_char(char c) {
+        return isalnum((unsigned char)c) || c == '_';
+    }
+
+    std::string_view word() {
+        size_t start = pos;
+        while (pos < text.size() && word_char(text[pos])) {
+            pos++;
+        }
+        return text.substr(start, pos - start);
+    }
+
+    /* Move to `end`, counting lines. */
+    void skip_to(size_t end) {
+        end = std::min(end, text.size());
+        line += (uint32_t)std::count(text.begin() + (ptrdiff_t)pos, text.begin() + (ptrdiff_t)end,
+                                     '\n');
+        pos = end;
+    }
+
+    /* The end of the line at `from`, its continuation lines included. */
+    size_t line_end(size_t from) const {
+        for (;;) {
+            size_t end = text.find('\n', from);
+            if (end == std::string_view::npos) {
+                return text.size();
+            }
+            size_t last = end > from && text[end - 1] == '\r' ? end - 1 : end;
+            if (last == from || text[last - 1] != '\\') {
+                return end;
+            }
+            from = end + 1;
+        }
+    }
+
+    bool skip_comment() {
+        std::string_view rest = text.substr(pos);
+        if (rest.starts_with("//")) {
+            skip_to(line_end(pos));
+            return true;
+        }
+        if (rest.starts_with("/*")) {
+            size_t end = text.find("*/", pos + 2);
+            skip_to(end == std::string_view::npos ? text.size() : end + 2);
+            return true;
+        }
+        return false;
+    }
+
+    /* A string or character literal; one left open ends with its line. */
+    void skip_literal() {
+        char quote = text[pos];
+        size_t end = pos + 1;
+        while (end < text.size() && text[end] != quote && text[end] != '\n') {
+            end += text[end] == '\\' ? 2 : 1;
+        }
+        skip_to(end < text.size() && text[end] == quote ? end + 1 : end);
+    }
+
+    void skip_raw_string() {
+        size_t open = text.find('(', pos);
+        if (open == std::string_view::npos) {
+            pos++;
+            return;
+        }
+        std::string close = ")" + std::string(text.substr(pos + 1, open - pos - 1)) + "\"";
+        size_t end = text.find(close, open);
+        skip_to(end == std::string_view::npos ? text.size() : end + close.size());
+    }
+
+    void mark() {
+        const CBMNamespaceScope *scope = state.block ? state.block->scope : nullptr;
+        if (scope != (marks.empty() ? nullptr : marks.back().scope)) {
+            marks.push_back({(uint32_t)pos, line, scope});
+        }
+    }
+
+    void set_scope(CppNamespaceBlock *block) {
+        const CBMNamespaceScope *outer = block->outer ? block->outer->scope : nullptr;
+        const char *qn = outer ? outer->qn : nullptr;
+        const char *entity = outer ? outer->entity : "";
+        if (!block->path.empty()) {
+            qn = cbm_arena_sprintf(arena, "%s.%s", qn ? qn : module_qn, block->path.c_str());
+        }
+        if (!block->entity.empty()) {
+            entity = cbm_arena_sprintf(arena, "%s%s%s", entity, entity[0] ? "::" : "",
+                                       block->entity.c_str());
+        }
+        auto *scope =
+            static_cast<CBMNamespaceScope *>(cbm_arena_alloc(arena, sizeof(CBMNamespaceScope)));
+        if (scope && entity) {
+            *scope = {qn, entity, block->anonymous || (outer && outer->anonymous)};
+        }
+        block->scope = entity ? scope : nullptr;
+    }
+
+    /* C reads the blocks opened since `before` as well: they stay in the C++
+     * entity only, so that the symbols keep the names a .c file gives them. */
+    void share_with_c(const State &before) {
+        std::vector<CppNamespaceBlock *> opened;
+        CppNamespaceBlock *block = state.block;
+        for (; block && block != before.block; block = block->outer) {
+            opened.push_back(block);
+        }
+        if (block != before.block) {
+            return; /* this branch closes blocks */
+        }
+        for (size_t i = opened.size(); i-- > 0;) {
+            opened[i]->path.clear();
+            set_scope(opened[i]);
+        }
+    }
+
+    void directive() {
+        size_t end = line_end(pos);
+        pos++;
+        while (pos < end && (text[pos] == ' ' || text[pos] == '\t')) {
+            pos++;
+        }
+        std::string_view name = word();
+        std::string_view condition = text.substr(pos, end - pos);
+        while (!condition.empty() && isspace((unsigned char)condition.front())) {
+            condition.remove_prefix(1);
+        }
+        while (!condition.empty() && isspace((unsigned char)condition.back())) {
+            condition.remove_suffix(1);
+        }
+        skip_to(end);
+        if (name == "if" || name == "ifdef" || name == "ifndef") {
+            bool cplusplus = (name == "ifdef" && condition.starts_with("__cplusplus")) ||
+                             (name == "if" && condition.starts_with("defined") &&
+                              condition.find("__cplusplus") != condition.npos &&
+                              condition.find_first_of("<>=|&") == condition.npos);
+            conditionals.push_back({state, {}, false, name == "if" && condition == "0", cplusplus});
+            return;
+        }
+        if (conditionals.empty() || (!name.starts_with("el") && name != "endif")) {
+            return;
+        }
+        Conditional &top = conditionals.back();
+        if (top.cplusplus) {
+            share_with_c(top.before);
+            top.cplusplus = false;
+        }
+        if (!top.has_after && !top.never) {
+            top.after = state;
+            top.has_after = true;
+        }
+        top.never = false;
+        state = name == "endif" && top.has_after ? top.after : top.before;
+        if (name == "endif") {
+            conditionals.pop_back();
+        }
+        mark();
+    }
+
+    void add_name(std::string_view name) {
+        if (names.empty() || !cpp_namespace_listed(names.c_str(), name.data(), name.size())) {
+            names += name;
+            names += '\0';
+        }
+    }
+
+    const std::string *alias_target(std::string_view name) const {
+        for (const auto &[alias, target] : aliases) {
+            if (alias == name) {
+                return &target;
             }
         }
-        bool container = strcmp(kind, "namespace_definition") == 0 ||
-                         strcmp(kind, "namespace_alias_definition") == 0 ||
-                         strcmp(kind, "nested_namespace_specifier") == 0 ||
-                         strcmp(kind, "declaration_list") == 0 ||
-                         strcmp(kind, "linkage_specification") == 0 ||
-                         cbm_kind_in_set(node, cbm_conditional_block_types(CBM_LANG_CPP));
-        if (container && ts_tree_cursor_goto_first_child(&cursor)) {
-            continue;
-        }
-        while (more && !ts_tree_cursor_goto_next_sibling(&cursor)) {
-            more = ts_tree_cursor_goto_parent(&cursor);
+        return nullptr;
+    }
+
+    /* The first meaning of a name holds for the file. */
+    void add_alias(std::string_view name, const std::string &target) {
+        if (!alias_target(name)) {
+            aliases.emplace_back(std::string(name), target);
         }
     }
-    ts_tree_cursor_delete(&cursor);
-    return used;
+
+    /* Behind the word `namespace`: open its block, or note an alias. */
+    void namespace_head(bool is_inline) {
+        std::string path;
+        std::string entity;
+        std::string_view segment;
+        bool named = false;
+        std::string alias;
+        auto flush = [&]() {
+            if (segment.empty()) {
+                return;
+            }
+            named = true;
+            add_name(segment);
+            const std::string *known = alias_target(segment);
+            if (is_inline) {
+                add_alias(segment, "");
+            } else if (!known || !known->empty()) { /* `inline` may be left out on reopening */
+                path += (path.empty() ? "" : ".") + std::string(segment);
+                entity += (entity.empty() ? "" : "::") + std::string(segment);
+            }
+            is_inline = false;
+            segment = {};
+        };
+        while (pos < text.size()) {
+            char c = text[pos];
+            if (isspace((unsigned char)c)) {
+                skip_to(pos + 1);
+            } else if (skip_comment()) {
+                continue;
+            } else if (word_char(c)) {
+                std::string_view next = word();
+                if (next == "inline") {
+                    is_inline = true;
+                } else {
+                    segment = next; /* an attribute macro goes before the name */
+                }
+            } else if (c == '[' || c == '(') {
+                segment = c == '(' ? std::string_view{} : segment;
+                size_t end = text.find(c == '[' ? "]]" : ")", pos);
+                skip_to(end == std::string_view::npos ? text.size() : end + (c == '[' ? 2 : 1));
+            } else if (c == ')') {
+                pos++; /* __attribute__((...)) */
+            } else if (text.substr(pos).starts_with("::")) {
+                flush();
+                pos += 2;
+            } else if (c == '=' && alias.empty()) {
+                flush();
+                alias.swap(path);
+                pos++;
+                if (alias.empty()) {
+                    return;
+                }
+            } else {
+                flush();
+                break;
+            }
+        }
+        if (!alias.empty() && path != alias) {
+            add_alias(alias, path);
+        }
+        if (!alias.empty() || pos >= text.size() || text[pos] != '{') {
+            return;
+        }
+        pos++;
+        blocks.push_back(std::make_unique<CppNamespaceBlock>(
+            CppNamespaceBlock{state.block, state.depth, path, entity, !named, nullptr}));
+        set_scope(blocks.back().get());
+        state = {blocks.back().get(), 0};
+        mark();
+    }
+
+    std::vector<std::unique_ptr<CppNamespaceBlock>> blocks;
+
+    void run() {
+        bool line_start = true;
+        std::string_view previous; /* the word just before, with only space between */
+        while (pos < text.size()) {
+            char c = text[pos];
+            if (isspace((unsigned char)c)) {
+                line_start = line_start || c == '\n';
+                skip_to(pos + 1);
+                continue;
+            }
+            if (c == '#' && line_start) {
+                directive();
+                continue;
+            }
+            if (skip_comment()) {
+                continue;
+            }
+            line_start = false;
+            if (word_char(c)) {
+                std::string_view w = word();
+                if (isdigit((unsigned char)c)) {
+                    while (pos + 1 < text.size() && text[pos] == '\'' && word_char(text[pos + 1])) {
+                        pos++;
+                        word();
+                    }
+                } else if (pos < text.size() && text[pos] == '"' && w.ends_with('R') &&
+                           w.size() <= 3) {
+                    skip_raw_string();
+                } else if (w == "namespace" && previous != "using") {
+                    namespace_head(previous == "inline");
+                }
+                previous = w;
+                continue;
+            }
+            previous = {};
+            if (c == '"' || c == '\'') {
+                skip_literal();
+                continue;
+            }
+            pos++;
+            if (c == '{') {
+                state.depth++;
+            } else if (c == '}' && state.depth > 0) {
+                state.depth--;
+            } else if (c == '}' && state.block) {
+                state = {state.block->outer, state.block->outer_depth};
+                mark();
+            }
+        }
+    }
+};
+
+const CBMNamespaceMap *cbm_cpp_namespace_map(CBMArena *a, const char *source, int source_len,
+                                             const char *module_qn) {
+    auto *map = static_cast<CBMNamespaceMap *>(cbm_arena_alloc(a, sizeof(CBMNamespaceMap)));
+    if (!map) {
+        return NULL;
+    }
+    *map = {NULL, 0, "", "", module_qn ? module_qn : ""};
+    std::string_view text(source, source_len > 0 ? (size_t)source_len : 0);
+    if (text.find("namespace") == std::string_view::npos) {
+        return map;
+    }
+    CppNamespaceScan scan = {.arena = a, .text = text, .module_qn = map->module_qn};
+    scan.run();
+    auto *marks = static_cast<CBMNamespaceMark *>(
+        cbm_arena_alloc(a, (scan.marks.size() + SKIP_ONE) * sizeof(CBMNamespaceMark)));
+    auto *names = static_cast<char *>(cbm_arena_alloc(a, scan.names.size() + SKIP_ONE));
+    std::string pairs;
+    for (const auto &[alias, target] : scan.aliases) {
+        pairs += alias + '\0' + target + '\0';
+    }
+    auto *aliases = static_cast<char *>(cbm_arena_alloc(a, pairs.size() + SKIP_ONE));
+    if (marks && names && aliases) {
+        memcpy(aliases, pairs.c_str(), pairs.size() + SKIP_ONE);
+        map->aliases = aliases;
+        std::copy(scan.marks.begin(), scan.marks.end(), marks);
+        memcpy(names, scan.names.c_str(), scan.names.size() + SKIP_ONE);
+        map->marks = marks;
+        map->count = (int)scan.marks.size();
+        map->names = names;
+    }
+    return map;
 }
 
-const char *cbm_cpp_namespace_names(CBMExtractCtx *ctx) {
-    if (!ctx->cpp_namespace_names && !ts_node_is_null(ctx->root)) {
-        size_t cap = cpp_namespace_names_fill(ctx, NULL, 0) + SKIP_ONE;
-        char *list =
-            static_cast<char *>(cbm_arena_alloc(ctx->scratch ? ctx->scratch : ctx->arena, cap));
-        if (!list) {
-            return NULL;
+/* The path the namespace blocks around `node` spell in its own view, the
+ * inline ones left out. */
+static std::string cpp_written_namespace_path(TSNode node, const char *source) {
+    std::string path;
+    for (TSNode up = ts_node_parent(node); !ts_node_is_null(up); up = ts_node_parent(up)) {
+        if (strcmp(ts_node_type(up), "namespace_definition") != 0) {
+            continue;
         }
-        list[0] = '\0';
-        cpp_namespace_names_fill(ctx, list, cap);
-        ctx->cpp_namespace_names = list;
+        std::string own;
+        bool is_inline = false;
+        for (TSNode cur = up; !ts_node_is_null(cur);) {
+            TSNode nested = {};
+            uint32_t n = ts_node_child_count(cur);
+            for (uint32_t i = 0; i < n; i++) {
+                TSNode child = ts_node_child(cur, i);
+                const char *kind = ts_node_type(child);
+                if (strcmp(kind, "inline") == 0) {
+                    is_inline = true;
+                } else if (strcmp(kind, "nested_namespace_specifier") == 0) {
+                    nested = child;
+                } else if (strcmp(kind, "namespace_identifier") == 0) {
+                    uint32_t start = ts_node_start_byte(child);
+                    if (!is_inline) {
+                        own += "." + std::string(source + start, ts_node_end_byte(child) - start);
+                    }
+                    is_inline = false;
+                }
+            }
+            cur = nested;
+        }
+        path = own + path;
     }
-    return ctx->cpp_namespace_names;
+    return path;
+}
+
+const CBMNamespaceScope *cbm_cpp_namespace_at(const CBMNamespaceMap *map, TSNode node,
+                                              const char *source, const CBMTestSpanMap *view) {
+    if (!map || map->count == 0) {
+        return NULL;
+    }
+    const CBMNamespaceMark *end = map->marks + map->count;
+    if (!view) {
+        const CBMNamespaceMark *next = std::upper_bound(
+            map->marks, end, ts_node_start_byte(node),
+            [](uint32_t byte, const CBMNamespaceMark &m) { return byte < m.start_byte; });
+        return next > map->marks ? next[-1].scope : NULL;
+    }
+    uint32_t row = ts_node_start_point(node).row + TS_LINE_OFFSET;
+    if (row > (uint32_t)view->line_count || !view->in_main_file[row]) {
+        return NULL;
+    }
+    uint32_t line = view->raw_line_by_line[row];
+    const CBMNamespaceMark *first = std::lower_bound(
+        map->marks, end, line, [](const CBMNamespaceMark &m, uint32_t l) { return m.line < l; });
+    const CBMNamespaceScope *before = first > map->marks ? first[-1].scope : NULL;
+    if (first == end || first->line != line) {
+        return before;
+    }
+    /* A block opens or closes on this very line: the one the view spells, else
+     * (a macro expanded the name) the deepest. */
+    const std::string written = cpp_written_namespace_path(node, source);
+    const size_t module_len = strlen(map->module_qn);
+    const CBMNamespaceScope *best = before;
+    auto path_of = [module_len](const CBMNamespaceScope *scope) {
+        return std::string_view(scope && scope->qn ? scope->qn + module_len : "");
+    };
+    if (path_of(before) == written) {
+        return before;
+    }
+    for (const CBMNamespaceMark *m = first; m < end && m->line == line; m++) {
+        if (path_of(m->scope) == written) {
+            return m->scope;
+        }
+        if (path_of(m->scope).size() > path_of(best).size()) {
+            best = m->scope;
+        }
+    }
+    return best;
+}
+
+const CBMNamespaceMap *cbm_cpp_namespaces(CBMExtractCtx *ctx) {
+    if (!ctx->cpp_namespaces && (ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA)) {
+        ctx->cpp_namespaces = cbm_cpp_namespace_map(ctx->scratch ? ctx->scratch : ctx->arena,
+                                                    ctx->source, ctx->source_len, ctx->module_qn);
+    }
+    return ctx->cpp_namespaces;
+}
+
+const char *cbm_cpp_namespace_qn(CBMExtractCtx *ctx, TSNode node) {
+    const CBMNamespaceScope *scope =
+        cbm_cpp_namespace_at(cbm_cpp_namespaces(ctx), node, ctx->source, ctx->pp_test_spans);
+    return scope && scope->qn ? cbm_arena_strdup(ctx->arena, scope->qn) : NULL;
 }
 
 /* The scope node that names the class of a templated out-of-line definition:
@@ -741,45 +1157,80 @@ char *cbm_cpp_declarator_scope_path(CBMArena *a, TSNode node, const char *source
     return path;
 }
 
-/* True when `node` sits in a block of the namespace named by the `len` bytes
- * at `name`. */
-static bool cpp_in_namespace_named(TSNode node, const char *source, const char *name, size_t len) {
-    for (TSNode up = ts_node_parent(node); !ts_node_is_null(up); up = ts_node_parent(up)) {
-        if (strcmp(ts_node_type(up), "namespace_definition") != 0) {
-            continue;
+char *cbm_cpp_plain_scope_path(CBMArena *a, const CBMNamespaceMap *map, char *path) {
+    if (!map || !map->aliases[0] || !path) {
+        return path;
+    }
+    std::string plain;
+    const char *seg = path;
+    while (*seg) {
+        const size_t len = strcspn(seg, ".<");
+        const char *alias = map->aliases;
+        while (*alias && (strlen(alias) != len || memcmp(alias, seg, len) != 0)) {
+            alias += strlen(alias) + SKIP_ONE;
+            alias += strlen(alias) + SKIP_ONE;
         }
-        TSNode ns = ts_node_child_by_field_name(up, TS_FIELD("name"));
-        if (!ts_node_is_null(ns) && ts_node_end_byte(ns) - ts_node_start_byte(ns) == len &&
-            memcmp(source + ts_node_start_byte(ns), name, len) == 0) {
+        if (seg[len] == '<' || (!*alias && !cpp_namespace_listed(map->names, seg, len))) {
+            break; /* a class: the rest is its members */
+        }
+        const std::string_view target =
+            *alias ? std::string_view(alias + len + SKIP_ONE) : std::string_view(seg, len);
+        if (!target.empty()) {
+            plain += plain.empty() ? "" : ".";
+            plain += target;
+        }
+        seg += len + (seg[len] == '.' ? SKIP_ONE : 0);
+    }
+    if (*seg) {
+        plain += plain.empty() ? "" : ".";
+        plain += seg;
+    }
+    char *result = cbm_arena_strdup(a, plain.c_str());
+    return result ? result : path;
+}
+
+/* `scope` holds a block of the namespace named by the `len` bytes at `name`. */
+static bool cpp_in_namespace_named(const CBMNamespaceScope *scope, const char *name, size_t len) {
+    for (const char *p = scope ? scope->entity : ""; *p;) {
+        size_t n = strcspn(p, ":");
+        if (n == len && memcmp(p, name, len) == 0) {
             return true;
         }
+        p += n;
+        p += strspn(p, ":");
     }
     return false;
 }
 
-// C++/CUDA: out-of-line method definitions name the function with a qualified
-// declarator (`Foo::bar`, `Outer::Inner::bar`, `ns::Foo::bar`). Return the class
-// path the definition belongs to ("Foo", "Outer.Inner"), or NULL when it is a
-// free function: an unqualified name, or one qualified by namespaces only
-// (`void ns::g()`). Without this, an out-of-line definition -- whose class body
-// lives declaration-only in a header -- would be recorded as a free Function
-// with no link to its class (upstream 3444fca2, 4d720b23).
+// C++/CUDA: out-of-line definitions name the function with a qualified
+// declarator (`Foo::bar`, `Outer::Inner::bar`, `ns::Foo::bar`, `ns::g`). Return
+// that scope path ("Foo", "ns.Foo", "ns"; cbm_cpp_plain_scope_path), which goes under
+// the namespace that holds the definition, or NULL when the name is unqualified.
+// *names_class tells a method from a free function qualified by namespaces only.
+// Without this, an out-of-line definition -- whose class body lives
+// declaration-only in a header -- would be recorded as a free Function with no
+// link to its class (upstream 3444fca2, 4d720b23).
 //
-// FORK: this fork's definition QNs carry no C++ namespace, so the segments up to
-// the last one the file opens as a namespace are dropped, where upstream keeps
-// them. A namespace only a header opens is not known here: `ns::g` in such a
-// file still reads as a method of a class `ns`. Revisit both when class QNs get
-// their namespaces.
-char *cbm_cpp_out_of_line_parent_class(CBMExtractCtx *ctx, TSNode node) {
+// FORK: a namespace only a header opens is not known here: `ns::g` in such a
+// file still reads as a method of a class `ns`. (Upstream relabels it in the
+// pipeline, cbm_pipeline_label_cpp_namespace_functions.)
+char *cbm_cpp_out_of_line_scope(CBMExtractCtx *ctx, TSNode node, bool *names_class) {
+    *names_class = false;
     char *path = cbm_cpp_declarator_scope_path(ctx->arena, node, ctx->source);
     if (!path || !path[0]) {
         return NULL;
     }
-    const char *namespaces = cbm_cpp_namespace_names(ctx);
-    if (!namespaces || !namespaces[0]) {
+    const CBMNamespaceMap *map = cbm_cpp_namespaces(ctx);
+    path = cbm_cpp_plain_scope_path(ctx->arena, map, path);
+    if (!path[0]) {
+        return NULL;
+    }
+    *names_class = true;
+    if (!map || !map->names[0]) {
         return path;
     }
-    char *owner = path;
+    const CBMNamespaceScope *written_in =
+        cbm_cpp_namespace_at(map, node, ctx->source, ctx->pp_test_spans);
     const char *prev = NULL;
     size_t prev_len = 0;
     int angles = 0;
@@ -796,12 +1247,9 @@ char *cbm_cpp_out_of_line_parent_class(CBMExtractCtx *ctx, TSNode node) {
         size_t len = (size_t)(p - seg);
         /* A name repeated (`Foo::Foo::f`), or the name of the namespace the
          * definition is written in, is the class of that name. */
-        bool names_class = (prev && prev_len == len && memcmp(prev, seg, len) == 0) ||
-                           !cpp_namespace_listed(namespaces, seg, len) ||
-                           cpp_in_namespace_named(node, ctx->source, seg, len);
-        if (!names_class) {
-            owner = *p ? p + SKIP_ONE : p;
-        }
+        *names_class = (prev && prev_len == len && memcmp(prev, seg, len) == 0) ||
+                       !cpp_namespace_listed(map->names, seg, len) ||
+                       cpp_in_namespace_named(written_in, seg, len);
         if (!*p) {
             break;
         }
@@ -809,7 +1257,12 @@ char *cbm_cpp_out_of_line_parent_class(CBMExtractCtx *ctx, TSNode node) {
         prev_len = len;
         seg = p + SKIP_ONE;
     }
-    return owner[0] ? owner : NULL;
+    return path;
+}
+
+const char *cbm_scoped_fqn(CBMExtractCtx *ctx, const char *enclosing_qn, const char *name) {
+    return enclosing_qn ? cbm_arena_sprintf(ctx->arena, "%s.%s", enclosing_qn, name)
+                        : cbm_fqn_compute(ctx->arena, ctx->project, ctx->rel_path, name);
 }
 
 // R: resolve function_definition name from parent binary_operator lhs.
@@ -5735,14 +6188,14 @@ static const char *c_declaration_key(CBMExtractCtx *ctx, TSNode node, TSNode dec
         if (class_scope && cbm_outside_class_text(ctx, parent, node, ctx->language, ctx->source)) {
             continue;
         }
-        if (class_scope || strcmp(kind, "namespace_definition") == 0) {
-            member = member || class_scope;
+        if (class_scope) {
+            member = true;
             TSNode scope = ts_node_child_by_field_name(parent, TS_FIELD("name"));
             if (ts_node_is_null(scope)) {
                 local = true;
             } else {
                 std::string scope_name = c_node_string(ctx, scope);
-                if (class_scope && !ts_node_is_null(template_node) &&
+                if (!ts_node_is_null(template_node) &&
                     ts_node_eq(ts_node_parent(parent), template_node)) {
                     if (strcmp(ts_node_type(scope), "type_identifier") != 0) {
                         return nullptr; // Partial and explicit specializations are separate.
@@ -5765,6 +6218,13 @@ static const char *c_declaration_key(CBMExtractCtx *ctx, TSNode node, TSNode dec
         return nullptr; // A member-function template inside an ordinary class.
     }
     std::string qualified;
+    /* The namespaces of the entity: an inline one is none and `a::b` equals b
+     * nested in a, as in the qualified names. */
+    if (const CBMNamespaceScope *space =
+            cbm_cpp_namespace_at(cbm_cpp_namespaces(ctx), node, ctx->source, ctx->pp_test_spans)) {
+        qualified = space->entity[0] ? std::string(space->entity) + "::" : "";
+        local = local || space->anonymous;
+    }
     for (auto it = scopes.rbegin(); it != scopes.rend(); ++it) {
         qualified += *it + "::";
     }
@@ -5972,8 +6432,10 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
     /* Python: the only enclosing scope that reaches here is the def a nested
      * def sits in (py_push_def_body), so `def index()` inside create_app is
      * proj.mod.create_app.index (upstream #1548). */
+    /* C++/CUDA: the namespace that holds the function (upstream e1bf7cc6). */
+    const bool cpp = ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA;
     if (ctx->enclosing_class_qn &&
-        (ctx->language == CBM_LANG_NIX || ctx->language == CBM_LANG_PYTHON)) {
+        (cpp || ctx->language == CBM_LANG_NIX || ctx->language == CBM_LANG_PYTHON)) {
         def.qualified_name = cbm_arena_sprintf(a, "%s.%s", ctx->enclosing_class_qn, qn_name);
     }
     def.label = "Function";
@@ -6070,14 +6532,16 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
     // definition is recorded as a free Function. Promote it to a Method whose QN
     // is scoped to its class and whose parent_class links it back (matching the
     // class node QN computed the same way) so DEFINES_METHOD edges resolve.
-    if ((ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA) &&
-        strcmp(ts_node_type(func_node), "function_definition") == 0) {
-        char *scope_name = cbm_cpp_out_of_line_parent_class(ctx, func_node);
-        if (scope_name && scope_name[0]) {
-            const char *class_qn = cbm_fqn_compute(a, ctx->project, ctx->rel_path, scope_name);
-            def.qualified_name = cbm_arena_sprintf(a, "%s.%s", class_qn, name);
-            def.label = "Method";
-            def.parent_class = class_qn;
+    if (cpp && strcmp(ts_node_type(func_node), "function_definition") == 0) {
+        bool names_class = false;
+        const char *scope_name = cbm_cpp_out_of_line_scope(ctx, func_node, &names_class);
+        if (scope_name) {
+            const char *scope_qn = cbm_scoped_fqn(ctx, ctx->enclosing_class_qn, scope_name);
+            def.qualified_name = cbm_arena_sprintf(a, "%s.%s", scope_qn, name);
+            if (names_class) {
+                def.label = "Method";
+                def.parent_class = scope_qn;
+            }
         }
     }
 
@@ -10168,12 +10632,11 @@ static bool is_template_class_node(TSNode node, CBMLanguage lang) {
  *
  * Upstream carries a shared `cbm_is_namespace_scope_kind(lang, kind)` covering
  * C++/CUDA `namespace_definition` and TypeScript `internal_module`, and this
- * wrapper delegates to it (upstream 26c0d4c4). This fork has NOT adopted that
- * shared predicate: C++ namespaces are not def-side scopes here, and TypeScript
- * `internal_module` is already a member of ts_class_types, so it is qualified
- * through the class path below. Nix is therefore the only case, and it needs the
- * node rather than the kind string because the decision depends on the binding's
- * VALUE. When the shared predicate is adopted, delegate to it here first. */
+ * wrapper delegates to it (upstream 26c0d4c4). In this fork the C++ scope of a
+ * node comes from the text (cbm_cpp_namespace_qn), TypeScript `internal_module`
+ * is already a member of ts_class_types, so it is qualified through the class
+ * path below, and Nix needs the node rather than the kind string because the
+ * decision depends on the binding's VALUE. */
 static bool is_namespace_scope_kind(CBMLanguage lang, const char *kind, TSNode node) {
     /* Nix: a binding whose value is an attribute set is a named scope that is not
      * itself a definition — the same shape as a C++ namespace. `setA = { fn = …; }`
@@ -10731,8 +11194,15 @@ static void walk_defs(CBMExtractCtx *ctx, TSNode root, const CBMLangSpec *spec, 
     while (s.top > 0) {
         walk_defs_frame_t frame = s.data[--s.top];
         TSNode node = frame.node;
-        ctx->enclosing_class_qn = frame.enclosing_class_qn;
         const char *kind = ts_node_type(node);
+        ctx->enclosing_class_qn = frame.enclosing_class_qn;
+        /* C++/CUDA: outside every class, the namespace of the definition is its
+         * scope (upstream e1bf7cc6). */
+        if (!ctx->enclosing_class_qn &&
+            (cbm_kind_in_set(node, spec->function_node_types) ||
+             cbm_kind_in_set(node, spec->class_node_types) || strcmp(kind, "ERROR") == 0)) {
+            ctx->enclosing_class_qn = cbm_cpp_namespace_qn(ctx, node);
+        }
 
         /* Kotlin: recover class/object declarations the grammar lost inside an
          * ERROR node (companion-object-with-delegation, inner-class-with-base).
@@ -10864,8 +11334,9 @@ static void walk_defs(CBMExtractCtx *ctx, TSNode root, const CBMLangSpec *spec, 
         }
 
         if (cbm_kind_in_set(node, spec->class_node_types)) {
+            const char *outer = ctx->enclosing_class_qn;
             extract_class_def(ctx, node, spec);
-            const char *new_enclosing = compute_class_qn(ctx, node, frame.enclosing_class_qn);
+            const char *new_enclosing = compute_class_qn(ctx, node, outer);
             push_after_class_text(node, &s, frame.enclosing_class_qn, ctx);
             push_class_body_children(node, spec, &s, new_enclosing, ctx);
             if (ctx->language == CBM_LANG_PYTHON && new_enclosing != frame.enclosing_class_qn) {

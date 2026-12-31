@@ -188,9 +188,10 @@ static void free_import_map(const char **keys, const char **vals, int count) {
 /* Resolve a class/type name through the registry. Returns borrowed QN or NULL. */
 static const char *resolve_as_class(const cbm_registry_t *reg, const char *name,
                                     const char *module_qn, const char **imp_keys,
-                                    const char **imp_vals, int imp_count, CBMLanguage lang) {
-    cbm_resolution_t res =
-        cbm_registry_resolve_base_lang(reg, name, module_qn, imp_keys, imp_vals, imp_count, lang);
+                                    const char **imp_vals, int imp_count, CBMLanguage lang,
+                                    const char *class_qn) {
+    cbm_resolution_t res = cbm_registry_resolve_base_lang(reg, name, module_qn, imp_keys, imp_vals,
+                                                          imp_count, lang, class_qn);
     if (!res.qualified_name || res.qualified_name[0] == '\0') {
         return NULL;
     }
@@ -488,7 +489,7 @@ static void sem_process_def_edges(cbm_pipeline_ctx_t *ctx, const CBMDefinition *
                 ctx->registry, ctx->gbuf, def->qualified_name, def->base_classes[b], fi->language);
             if (!base_qn) {
                 base_qn = resolve_as_class(ctx->registry, def->base_classes[b], module_qn, imp_keys,
-                                           imp_vals, imp_count, fi->language);
+                                           imp_vals, imp_count, fi->language, def->qualified_name);
                 if (!base_qn || cbm_python_external_base_contradicts(
                                     fi->language, &result->imports, def->base_classes[b], base_qn,
                                     ctx->gbuf, ctx->project_name, fi->rel_path)) {
@@ -554,12 +555,12 @@ static int resolve_impl_traits(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
             continue;
         }
         const char *trait_qn = resolve_as_class(ctx->registry, it->trait_name, module_qn, imp_keys,
-                                                imp_vals, imp_count, lang);
+                                                imp_vals, imp_count, lang, NULL);
         if (!trait_qn) {
             continue;
         }
         const char *struct_qn = resolve_as_class(ctx->registry, it->struct_name, module_qn,
-                                                 imp_keys, imp_vals, imp_count, lang);
+                                                 imp_keys, imp_vals, imp_count, lang, NULL);
         if (!struct_qn) {
             continue;
         }

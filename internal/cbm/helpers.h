@@ -203,13 +203,17 @@ bool cbm_elixir_def_head_is(TSNode signature, TSNode node);
 // gap #3 (and #438 for the C-declarator case).
 TSNode cbm_resolve_func_name(TSNode node, CBMLanguage lang);
 
-// For an out-of-line C++/CUDA method definition (`void Foo::bar() {...}`), the
-// class path ("Foo", "Outer.Inner") from the qualified declarator, or NULL for
-// a free function, one qualified by namespaces only included. Defined in
-// extract_defs.cpp. Shared so the unified (call-scope) extractor computes the
-// SAME class-qualified enclosing QN as the def extractor: drift dropped the
-// class qualifier from in-body calls (#554/#621).
-char *cbm_cpp_out_of_line_parent_class(CBMExtractCtx *ctx, TSNode node);
+// For an out-of-line C++/CUDA definition (`void Foo::bar() {...}`), the scope
+// path of the qualified declarator ("Foo", "ns.Outer.Inner", "ns"), or NULL for
+// an unqualified one; *names_class: its last segment is a class, not a
+// namespace. Defined in extract_defs.cpp. Shared so the unified (call-scope)
+// extractor computes the SAME enclosing QN as the def extractor: drift dropped
+// the class qualifier from in-body calls (#554/#621).
+char *cbm_cpp_out_of_line_scope(CBMExtractCtx *ctx, TSNode node, bool *names_class);
+
+/* `name` under the class or namespace `enclosing_qn`, or under the file's
+ * module when that is NULL. */
+const char *cbm_scoped_fqn(CBMExtractCtx *ctx, const char *enclosing_qn, const char *name);
 
 /* The qualifier a C++/CUDA function definition is declared with, joined by '.'
  * ("Foo", "ns.Foo"), namespaces included; NULL when the name is unqualified.
@@ -217,9 +221,17 @@ char *cbm_cpp_out_of_line_parent_class(CBMExtractCtx *ctx, TSNode node);
  * arguments (Vec<int>). */
 char *cbm_cpp_declarator_scope_path(CBMArena *a, TSNode node, const char *source);
 
-/* The namespace names of the file (CBMExtractCtx.cpp_namespace_names),
- * collected on the first call. NULL on allocation failure. */
-const char *cbm_cpp_namespace_names(CBMExtractCtx *ctx);
+/* `path` as QNs spell it: a namespace alias of the file replaced by its target,
+ * an inline namespace left out (so the result can be empty). */
+char *cbm_cpp_plain_scope_path(CBMArena *a, const CBMNamespaceMap *map, char *path);
+
+/* The namespaces of the file (CBMExtractCtx.cpp_namespaces), read on the first
+ * call. NULL in other languages and on allocation failure. */
+const CBMNamespaceMap *cbm_cpp_namespaces(CBMExtractCtx *ctx);
+/* C++/CUDA: the namespace QN ("<module>.a.b") a definition at `node` outside
+ * every class goes under, NULL for none and in other languages (upstream
+ * e1bf7cc6). */
+const char *cbm_cpp_namespace_qn(CBMExtractCtx *ctx, TSNode node);
 
 /* Go: resolve a method_declaration's receiver parameter_list down to the bare
  * receiver type_identifier (unwrapping pointer_type / generic_type). Shared by

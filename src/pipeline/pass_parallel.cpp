@@ -691,9 +691,10 @@ static bool is_checked_exception(const char *name) {
 
 static const char *resolve_as_class(const cbm_registry_t *reg, const char *name,
                                     const char *module_qn, const char **imp_keys,
-                                    const char **imp_vals, int imp_count, CBMLanguage lang) {
-    cbm_resolution_t res =
-        cbm_registry_resolve_base_lang(reg, name, module_qn, imp_keys, imp_vals, imp_count, lang);
+                                    const char **imp_vals, int imp_count, CBMLanguage lang,
+                                    const char *class_qn) {
+    cbm_resolution_t res = cbm_registry_resolve_base_lang(reg, name, module_qn, imp_keys, imp_vals,
+                                                          imp_count, lang, class_qn);
     if (!res.qualified_name || res.qualified_name[0] == '\0') {
         return NULL;
     }
@@ -1453,7 +1454,7 @@ static int register_and_link_def(cbm_pipeline_ctx_t *ctx, const CBMDefinition *d
     if (def->parent_class && strcmp(def->label, "Method") == 0) {
         const cbm_gbuf_node_t *parent = cbm_gbuf_find_by_qn(ctx->gbuf, def->parent_class);
         if (!parent) {
-            parent = cbm_pipeline_resolve_method_parent(ctx->gbuf, def->parent_class);
+            parent = cbm_pipeline_resolve_method_parent(ctx->gbuf, def->parent_class, lang);
         }
         if (parent && def_node) {
             cbm_gbuf_insert_edge(ctx->gbuf, parent->id, def_node->id, "DEFINES_METHOD", "{}");
@@ -3625,7 +3626,8 @@ static void resolve_def_inherits(resolve_ctx_t *rc, resolve_worker_state_t *ws,
         const char *bqn = cbm_registry_resolve_python_class_body_base(
             rc->registry, rc->main_gbuf, def->qualified_name, def->base_classes[b], fs->lang);
         if (!bqn) {
-            bqn = resolve_as_class(rc->registry, def->base_classes[b], mq, ik, iv, ic, fs->lang);
+            bqn = resolve_as_class(rc->registry, def->base_classes[b], mq, ik, iv, ic, fs->lang,
+                                   def->qualified_name);
             /* Same external-base gate as the sequential semantic pass. */
             if (!bqn || cbm_python_external_base_contradicts(
                             fs->lang, fs->imports, def->base_classes[b], bqn, rc->main_gbuf,
@@ -3734,9 +3736,9 @@ static void resolve_file_semantic(resolve_ctx_t *rc, resolve_worker_state_t *ws,
             continue;
         }
         const char *tqn = resolve_as_class(rc->registry, it->trait_name, module_qn, imp_keys,
-                                           imp_vals, imp_count, lang);
+                                           imp_vals, imp_count, lang, NULL);
         const char *sqn = resolve_as_class(rc->registry, it->struct_name, module_qn, imp_keys,
-                                           imp_vals, imp_count, lang);
+                                           imp_vals, imp_count, lang, NULL);
         if (!tqn || !sqn) {
             continue;
         }

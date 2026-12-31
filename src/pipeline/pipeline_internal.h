@@ -342,9 +342,12 @@ bool cbm_pipeline_rust_crate_in_tree(const char *name);
  * match a node (out-of-line / cross-file definitions: Go methods declared in a
  * different file from the receiver type, C++ methods split across .h/.cpp).
  * Falls back to a by-name lookup over type-like nodes, returning a match ONLY
- * when it is unique — so an ambiguous name never mis-attributes the method. */
+ * when it is unique — so an ambiguous name never mis-attributes the method.
+ * C++ first takes the one type whose QN is `parent_qn` with more namespaces in
+ * it: `using namespace app; void Disk::Sync() {}` names `<module>.Disk` where
+ * the header of that module declares `<module>.app.Disk`. */
 const cbm_gbuf_node_t *cbm_pipeline_resolve_method_parent(const cbm_gbuf_t *gb,
-                                                          const char *parent_qn);
+                                                          const char *parent_qn, CBMLanguage lang);
 
 /* PHP vendor evidence (#1186). On a run whose namespace map covers every
  * project file, cbm_pipeline_php_classify_imports records on `result` the
