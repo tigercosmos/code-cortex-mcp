@@ -2375,6 +2375,17 @@ static TSNode unwrap_await_callee(TSNode node) {
     return ts_node_named_child(node, 0);
 }
 
+/* Does the file's import table bind `name`? */
+static bool ts_import_binds(TSLSPContext *ctx, const char *name) {
+    for (int i = ts_import_first(ctx, name); i >= 0; i = ts_import_next(ctx, name, i)) {
+        const char *local = ctx->import_local_names ? ctx->import_local_names[i] : NULL;
+        if (local && ctx->import_module_qns && ctx->import_module_qns[i] &&
+            strcmp(local, name) == 0)
+            return true;
+    }
+    return false;
+}
+
 static void resolve_call_at(TSLSPContext* ctx, TSNode call_node) {
     TSNode fn = unwrap_await_callee(
         ts_node_child_by_field_name(call_node, "function", TS_LSP_FIELD_LEN("function")));
@@ -2473,8 +2484,14 @@ static void resolve_call_at(TSLSPContext* ctx, TSNode call_node) {
             }
         }
 
+        /* An imported name is the import: a module cannot also declare it at its
+         * top level, so a module-local definition of that name is a member or a
+         * nested function (`{ merge: (..) => merge(..) }` beside
+         * `import { merge }`), not what the call binds (upstream 8854835d). */
+        const bool imported = ts_import_binds(ctx, name);
+
         // Module-local function: prefer by-types when args are typed.
-        if (ctx->module_qn) {
+        if (ctx->module_qn && !imported) {
             const CBMRegisteredFunc* f = NULL;
             if (typed_arg_n > 0) {
                 f = cbm_registry_lookup_symbol_by_types(ctx->registry, ctx->module_qn,
@@ -2842,12 +2859,75 @@ static void resolve_jsx_element(TSLSPContext* ctx, TSNode element_node) {
     ts_emit_unresolved_call(ctx, tag_name, "jsx_component_not_in_registry");
 }
 
+/* The QN of the definition the extractor made for the function `name` names: a
+ * function declared inside a function, or a member of an object literal. Both are
+ * definitions of their own, `module.name`; NULL when `name` is no plain name or no
+ * such definition is registered. */
+static const char *ts_nested_def_qn(TSLSPContext *ctx, TSNode name) {
+    if (!node_kind_is(name, "identifier") && !node_kind_is(name, "property_identifier"))
+        return NULL;
+    char *text = node_text(ctx, name);
+    if (!text)
+        return NULL;
+    const char *qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, text);
+    return qn && cbm_registry_lookup_func(ctx->registry, qn) ? qn : NULL;
+}
+
+/* Walk `node` as the function definition it declares or holds, and say whether it
+ * was one (upstream f6145270, 24e239ba):
+ *
+ *   const inner = (..) => {..}    function inner() {}      inside a function
+ *   { resolve() {..} }            { run: (..) => .. }      at any depth
+ *
+ * The calls in such a body belong to that definition, not to the function around
+ * it, and still see the outer scope. Never inside a class: the extractor makes no
+ * definition of an arrow nested in a method, and the method owns its calls. Nor
+ * for a `function` expression held by a variable, which is none either. */
+static bool ts_walk_nested_definition(TSLSPContext *ctx, TSNode node, const char *kind) {
+    if (ctx->enclosing_class_qn || !ctx->module_qn)
+        return false;
+    TSNode name = {0};
+    TSNode fn = {0};
+    if (strcmp(kind, "pair") == 0) {
+        name = ts_node_child_by_field_name(node, "key", TS_LSP_FIELD_LEN("key"));
+        fn = ts_node_child_by_field_name(node, "value", TS_LSP_FIELD_LEN("value"));
+    } else if (strcmp(kind, "method_definition") == 0) {
+        /* A class body never comes here: its methods are walked by the
+         * class_declaration branch, and a class expression's have a parent of
+         * another kind. */
+        if (!node_kind_is(ts_node_parent(node), "object"))
+            return false;
+        name = ts_node_child_by_field_name(node, "name", TS_LSP_FIELD_LEN("name"));
+        fn = node;
+    } else if (!ctx->enclosing_func_qn) {
+        return false;
+    } else if (strcmp(kind, "function_declaration") == 0) {
+        name = ts_node_child_by_field_name(node, "name", TS_LSP_FIELD_LEN("name"));
+        fn = node;
+    } else if (strcmp(kind, "variable_declarator") == 0) {
+        name = ts_node_child_by_field_name(node, "name", TS_LSP_FIELD_LEN("name"));
+        fn = ts_node_child_by_field_name(node, "value", TS_LSP_FIELD_LEN("value"));
+    } else {
+        return false;
+    }
+    if (!ts_node_eq(fn, node) && !node_kind_is(fn, "arrow_function"))
+        return false;
+    const char *qn = ts_nested_def_qn(ctx, name);
+    if (!qn)
+        return false;
+    process_function_body(ctx, fn, qn, NULL);
+    return true;
+}
+
 static void process_node(TSLSPContext* ctx, TSNode node) {
     if (!ctx || ts_node_is_null(node)) return;
     const char* kind = ts_node_type(node);
 
     // Scope-affecting statements bind first, then we recurse.
     ts_process_statement(ctx, node);
+
+    if (ts_walk_nested_definition(ctx, node, kind))
+        return;
 
     if (strcmp(kind, "call_expression") == 0) {
         resolve_call_at(ctx, node);
@@ -3221,10 +3301,11 @@ static void process_function_body(TSLSPContext* ctx, TSNode func_node, const cha
  * components, arrow helpers) as functions named module.X — the QN extract_defs
  * gives them. Pass 2 used to walk only function declarations and classes, so a
  * JSX tag or call inside an arrow component had no LSP resolution (upstream
- * ef551460). Only the body is walked: the name is NOT bound into the module
+ * ef551460). The members of a top-level object literal are walked the same way.
+ * Only the body is walked: the name is NOT bound into the module
  * root scope (upstream 3867625c — a root-scope binding of an exported const
  * shadows the same-module component/call resolution). */
-static void process_top_level_variable_arrows(TSLSPContext *ctx, TSNode declaration) {
+static void process_top_level_variables(TSLSPContext *ctx, TSNode declaration) {
     if (!ctx || ts_node_is_null(declaration) || !ctx->module_qn)
         return;
 
@@ -3236,6 +3317,13 @@ static void process_top_level_variable_arrows(TSLSPContext *ctx, TSNode declarat
 
         TSNode name = ts_node_child_by_field_name(declarator, "name", TS_LSP_FIELD_LEN("name"));
         TSNode value = ts_node_child_by_field_name(declarator, "value", TS_LSP_FIELD_LEN("value"));
+        if (node_kind_is(value, "object")) {
+            /* The methods of a top-level object literal are definitions with
+             * calls of their own (`export const Impl = { process(..) {..} }`).
+             * Its other values run in no function: no call there is attributed. */
+            process_node(ctx, value);
+            continue;
+        }
         if (!node_kind_is(name, "identifier") || !node_kind_is(value, "arrow_function"))
             continue;
 
@@ -3273,7 +3361,7 @@ void ts_lsp_process_file(TSLSPContext* ctx, TSNode root) {
         const char* kind = ts_node_type(child);
 
         if (strcmp(kind, "lexical_declaration") == 0 || strcmp(kind, "variable_declaration") == 0) {
-            process_top_level_variable_arrows(ctx, child);
+            process_top_level_variables(ctx, child);
         } else if (strcmp(kind, "function_declaration") == 0) {
             TSNode name = ts_node_child_by_field_name(child, "name", TS_LSP_FIELD_LEN("name"));
             if (ts_node_is_null(name) || !ctx->module_qn) continue;
@@ -3300,7 +3388,7 @@ void ts_lsp_process_file(TSLSPContext* ctx, TSNode root) {
                     process_function_body(ctx, inner, fqn, NULL);
                 } else if (strcmp(ik, "lexical_declaration") == 0 ||
                            strcmp(ik, "variable_declaration") == 0) {
-                    process_top_level_variable_arrows(ctx, inner);
+                    process_top_level_variables(ctx, inner);
                 } else if (strcmp(ik, "class_declaration") == 0) {
                     process_node(ctx, inner);
                 }
